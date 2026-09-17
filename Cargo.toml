@@ -1,0 +1,11 @@
+[package]
+name = "velos-infer"
+version = "0.1.0"
+edition = "2024"
+description = "A blazingly fast, Rust-native LLM inference server"
+license = "Apache-2.0"
+
+# No external dependencies yet — the minimal abstractions are self-contained.
+# Re-add the HAL when the OP layer issues real kernels:
+#   hal_api = { path = "../velos-kernel/crates/hal_api" }
+[dependencies]
