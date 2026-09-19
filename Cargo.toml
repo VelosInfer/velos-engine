@@ -8,14 +8,24 @@ license = "Apache-2.0"
 # Depend on the kernel repo as source, via `path` to the sibling checkout you
 # already have (equivalent to "use the code in the git working copy", with no
 # publish step and no submodule fetch). `hal_api` is the interface ("header");
-# `hal_api_cpu` is the reference CPU backend the engine runs against — a real,
-# correct, single-threaded implementation, not a hand-written mock.
+# the backends are optional and selected by feature (see [features]) so a
+# default build compiles only the light CPU backend, never CUDA/cudarc/nvcc.
 #
 # CI note: to build without a guaranteed sibling checkout, swap these to a `git`
 # dependency (`git = "…velos-kernel", branch = "develop"`). Cargo checks out git
 # submodules recursively, so that first fetch pulls `third_party/flashinfer`;
 # add `update = none` to that submodule in the kernel repo's `.gitmodules` to
-# skip it. `hal_api_cpu` never compiles the CUDA backend regardless.
+# skip it.
 [dependencies]
 hal_api = { path = "../velos-kernel/crates/hal_api" }
-hal_api_cpu = { path = "../velos-kernel/crates/backends/cpu" }
+hal_api_cpu = { path = "../velos-kernel/crates/backends/cpu", optional = true }
+hal_api_cuda = { path = "../velos-kernel/crates/backends/cuda", optional = true }
+
+[features]
+default = ["backend-cpu"]
+# Reference CPU backend: real, correct, single-threaded. Light — only `hal_api`.
+backend-cpu = ["dep:hal_api_cpu"]
+# CUDA driver plumbing (cudarc, dlopen'd libcuda — no toolkit needed to build).
+backend-cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
+# Adds FlashInfer attention kernels (needs the prebuilt nvcc archive).
+backend-cuda-flashinfer = ["backend-cuda", "hal_api_cuda/flashinfer"]
