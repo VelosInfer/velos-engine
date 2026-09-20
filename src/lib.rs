@@ -25,6 +25,8 @@ use std::sync::Arc;
 
 use hal_api::Registry;
 
+pub mod memory;
+
 #[cfg(not(any(feature = "backend-cpu", feature = "backend-cuda")))]
 compile_error!(
     "enable at least one backend feature: `backend-cpu` (default) or `backend-cuda`"

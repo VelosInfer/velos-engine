@@ -1,0 +1,11 @@
+//! Engine-side tensor memory management: activation arena + per-layer scratch,
+//! built on the `hal_api` allocator. Excludes KV cache (separate pool).
+//! Design memo: `docs/tensor-memory.md`.
+
+mod arena;
+mod dtype;
+mod ring;
+
+pub use arena::{DeviceArena, Frame, Tensor};
+pub use dtype::dtype_bytes;
+pub use ring::ScratchRing;
