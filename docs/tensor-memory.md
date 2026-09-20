@@ -89,10 +89,31 @@ real run:   register/select 真 backend;
 ## 7. 正确性规则 / 坑
 
 - **残差 liveness**：block 输入要活到 `residual_add`；由 `io` 帧 + 借用检查保证，别“每算子后即回收”。
-- **地址稳定**：CUDA graph capture 要求 replay 指针固定 → 必须静态 arena，禁止 realloc。
+- **地址稳定**：CUDA graph capture 要求 replay 指针固定 → 必须静态 arena，禁止 realloc（详见下节）。
 - **多流回收**：做 overlap 时被在途异步算子引用的缓冲，回收要绑 event 或每流一块 arena；初版单计算流 + 按层 reset 是安全的。
 - **对齐**：按 `preferred_alignment()`；slab 向 `allocation_granularity()` 取整。
 - **后端无关**：全部建在 `DeviceAllocator` + `DevicePtr.byte_offset` 偏移之上，CPU/CUDA 一套代码。
+
+### CUDA graph 适配
+
+这套“预留 slab + 确定性偏移 + rewind + ping-pong”对 graph capture 天然友好——capture 的三条硬要求逐条满足：
+
+- **地址跨 replay 稳定**：graph 把 kernel 的指针实参烤死、replay 重发。bump 是纯偏移算术，只要每次 forward 的**分配序列(哪些 tensor / 大小 / 顺序)一致**，偏移就一致 → 地址逐 step 相同；rewind 退回同一 mark，下一 step 再得同一批地址。**确定性 bump = 稳定地址**。
+- **capture 区内零真分配**：slab 在 init 期一次性 reserve，forward 只做偏移；真实 malloc/free（`with_capacity`/`Drop`）都在 capture 之外。
+- **capture 中不 host 同步**：rewind 是纯 host cursor 写，不发设备 op、不 sync。
+
+关键：replay 时 host 代码不再跑，只有 graph 用烤死的指针重放；cursor/ping-pong 记账只在 **capture 那一次**发生。所以只要在**桶形状**下 capture，烤进去的就是那组规范地址。
+
+必须守住的条件：
+
+- **分配序列逐 step 一致**：层数 / shape / `frame.tensor()` 顺序固定；变长 seq padding 到桶、MoE 固定 capacity——**与 §5 sizing 的“数据无关”同一套纪律**。换桶就重新 capture。
+- **`swap` 无害**：只改“当前指向哪个固定地址”，不搬数据、不改地址。
+- **绝不退回“每 tensor malloc/free”**：否则地址漂、graph 失效。
+
+`ScratchRing` 与 capture 的边界：
+
+- 单计算流 decode graph 通常**不用 ring**，arena + ping-pong 直接整段 capture。
+- 要用 ring：`record_event`/`wait_event`(流侧)可被 capture 成图内依赖，但**事件须记录在同一段 capture 内**；跨 step 复用交给 **graph 级双缓冲 / replay 间串行**，而非 ring 的 host 侧 begin/end。`Event::synchronize()`(host 等)在 capture 中禁用——ring 用 wait/record、不用 synchronize，这点是对的。
 
 ## 8. 与现有代码的关系
 

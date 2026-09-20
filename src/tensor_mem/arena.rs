@@ -257,31 +257,24 @@ mod tests {
             return;
         }
         let stream = ctx.default_stream().clone();
-        let exec = Executor::new(ctx.clone(), stream);
+        let exec = Executor::new(ctx.clone(), stream.clone());
         let mut arena = DeviceArena::with_capacity(ctx.clone(), 4096).unwrap();
 
         let frame = arena.frame();
         let mut x = frame.tensor(DType::F32, &[HID]);
         let w = frame.tensor(DType::F32, &[HID]);
 
-        // CPU backend: host address = DevicePtr.base + byte_offset.
-        let host = |t: &Tensor<'_>| -> *mut f32 {
-            let p = t.ptr();
-            (p.base + p.byte_offset as u64) as *mut f32
-        };
-        let (xp, wp) = (host(&x), host(&w));
+        // Backend-agnostic seed/read: staging + stream copies, no device deref.
         let xv = [1.0f32, 2.0, 3.0, 4.0];
         let wv = [1.0f32; HID];
-        unsafe {
-            std::ptr::copy_nonoverlapping(xv.as_ptr(), xp, HID);
-            std::ptr::copy_nonoverlapping(wv.as_ptr(), wp, HID);
-        }
+        crate::testutil::upload(&ctx, &*stream, x.ptr(), &xv);
+        crate::testutil::upload(&ctx, &*stream, w.ptr(), &wv);
 
         // out and input alias x exactly — the in-place path.
         let (out, input) = x.as_inout();
         exec.rms_norm(out, input, w.as_ref(), 1e-6).expect("rms_norm runs");
 
-        let got = unsafe { std::slice::from_raw_parts(xp as *const f32, HID) };
+        let got = crate::testutil::download(&ctx, &*stream, x.ptr(), HID);
         let inv = 1.0 / (xv.iter().map(|v| v * v).sum::<f32>() / HID as f32 + 1e-6).sqrt();
         for i in 0..HID {
             assert!((got[i] - xv[i] * inv).abs() < 1e-5, "{} vs {}", got[i], xv[i] * inv);

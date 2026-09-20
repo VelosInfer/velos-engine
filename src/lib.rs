@@ -25,7 +25,12 @@ use std::sync::Arc;
 
 use hal_api::Registry;
 
-pub mod memory;
+pub mod models;
+pub mod nn;
+pub mod tensor_mem;
+
+#[cfg(test)]
+mod testutil;
 
 #[cfg(not(any(feature = "backend-cpu", feature = "backend-cuda")))]
 compile_error!(
@@ -97,23 +102,17 @@ mod tests {
         let stream = ctx.default_stream().clone();
         let exec = Executor::new(ctx.clone(), stream.clone());
 
-        // Host-pinned staging (host-addressable on every backend) + device
-        // buffers (moved via the stream, never dereferenced on the host).
+        // Device buffers only; host<->device transfer goes through the
+        // backend-agnostic test helpers (pinned staging + stream copies).
         let alloc = ctx.allocator();
         let bytes = |n: usize| n * std::mem::size_of::<f32>();
-        let pin = |n| alloc.allocate(bytes(n), 64, MemoryKind::HostPinned).unwrap();
         let dev = |n| alloc.allocate(bytes(n), 64, MemoryKind::Device).unwrap();
-        let (h_in, h_w, h_out) = (pin(ROWS * HID), pin(HID), pin(ROWS * HID));
         let (d_in, d_w, d_out) = (dev(ROWS * HID), dev(HID), dev(ROWS * HID));
 
         let input_vals = [1.0f32, 2.0, 3.0, 4.0, 2.0, 2.0, 2.0, 2.0];
         let weight_vals = [1.0f32, 1.0, 1.0, 1.0];
-        unsafe {
-            std::ptr::copy_nonoverlapping(input_vals.as_ptr(), h_in.ptr.base as *mut f32, ROWS * HID);
-            std::ptr::copy_nonoverlapping(weight_vals.as_ptr(), h_w.ptr.base as *mut f32, HID);
-        }
-        stream.copy_h2d(d_in.ptr, h_in.ptr, bytes(ROWS * HID)).unwrap();
-        stream.copy_h2d(d_w.ptr, h_w.ptr, bytes(HID)).unwrap();
+        crate::testutil::upload(&ctx, &*stream, d_in.ptr, &input_vals);
+        crate::testutil::upload(&ctx, &*stream, d_w.ptr, &weight_vals);
 
         let input = TensorRef { ptr: d_in.ptr, desc: desc(&[ROWS, HID]), device, lifetime: PhantomData };
         let weight = TensorRef { ptr: d_w.ptr, desc: desc(&[HID]), device, lifetime: PhantomData };
@@ -121,11 +120,8 @@ mod tests {
         let info = exec.rms_norm(out, input, weight, 1e-6).expect("rms_norm runs");
         assert!(info.variant.is_some(), "backend reports which variant ran");
 
-        stream.copy_d2h(h_out.ptr, d_out.ptr, bytes(ROWS * HID)).unwrap();
-        stream.synchronize().expect("work completes");
-
         // Compare to a plain-Rust reference of the same contract.
-        let got = unsafe { std::slice::from_raw_parts(h_out.ptr.base as *const f32, ROWS * HID) };
+        let got = crate::testutil::download(&ctx, &*stream, d_out.ptr, ROWS * HID);
         for r in 0..ROWS {
             let row = &input_vals[r * HID..(r + 1) * HID];
             let inv = 1.0 / (row.iter().map(|v| v * v).sum::<f32>() / HID as f32 + 1e-6).sqrt();
@@ -136,7 +132,7 @@ mod tests {
         }
 
         unsafe {
-            for a in [h_in, h_w, h_out, d_in, d_w, d_out] {
+            for a in [d_in, d_w, d_out] {
                 alloc.deallocate(a).unwrap();
             }
         }
