@@ -6,12 +6,12 @@ use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::Workspace;
 use hal_api::ops::attention::{KvLayout, PagedAttnWorkspace, PagedPrefillData, PagedPrefillShape, PagedRagged};
-use hal_api::tensor::{DevicePtr, TensorRef};
+use hal_api::tensor::TensorRef;
 
 use crate::nn::{Ctx, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::rms_norm;
+use super::{all_reduce, rms_norm};
 
 /// Pre-RMSNorm then (mock) paged-prefill attention, producing `[tokens, hidden]`.
 /// Builds a single-request paged batch; the CPU mock fills only the output, so
@@ -37,12 +37,16 @@ impl Module for AttentionModule<'_> {
         let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
         let n = rms_norm(ctx.exec, frame, &h, self.norm_w, self.eps)?;
 
+        // Tensor-parallel: each rank owns a slice of the heads.
+        let num_qo_heads = ctx.spec.shard(self.qo_heads as usize) as u32;
+        let num_kv_heads = ctx.spec.shard(self.kv_heads as usize) as u32;
+
         let num_pages = 1usize;
         let shape = PagedPrefillShape {
             total_qo_rows: tokens as u32,
             batch_size: 1,
-            num_qo_heads: self.qo_heads,
-            num_kv_heads: self.kv_heads,
+            num_qo_heads,
+            num_kv_heads,
             head_dim: self.head_dim,
             page_size: self.page_size,
             causal: true,
@@ -63,9 +67,19 @@ impl Module for AttentionModule<'_> {
             page_size: self.page_size,
             layout: KvLayout::Nhd,
         };
-        let zero = Workspace { ptr: DevicePtr { base: 0, byte_offset: 0 }, size: 0, lifetime: PhantomData };
-        let ws = PagedAttnWorkspace { device_int: zero, device_float: zero, host_int: zero };
-        let prepared = ctx.exec.prepare_paged_prefill(&shape, &ragged, ws)?;
+        // Query the backend for the persistent scratch this shape needs, then
+        // allocate it from the arena — so the sizing pass counts it too.
+        let sizes = ctx.exec.prepare_paged_prefill_workspace_size(&shape, &ragged)?;
+        let di = frame.tensor(DType::U8, &[sizes.device_int_bytes]);
+        let df = frame.tensor(DType::U8, &[sizes.device_float_bytes]);
+        let hi = frame.tensor(DType::U8, &[sizes.host_int_bytes]);
+        let ws = PagedAttnWorkspace {
+            device_int: Workspace { ptr: di.ptr(), size: sizes.device_int_bytes, lifetime: PhantomData },
+            device_float: Workspace { ptr: df.ptr(), size: sizes.device_float_bytes, lifetime: PhantomData },
+            host_int: Workspace { ptr: hi.ptr(), size: sizes.host_int_bytes, lifetime: PhantomData },
+        };
+        // Handle only; the plan's LaunchInfo (variant/timing) is unused here.
+        let (prepared, _) = ctx.exec.prepare_paged_prefill(&shape, &ragged, ws)?;
 
         let kbuf = frame.tensor(DType::F32, &[tokens, hidden]);
         let vbuf = frame.tensor(DType::F32, &[tokens, hidden]);
@@ -84,6 +98,13 @@ impl Module for AttentionModule<'_> {
         };
         ctx.exec.paged_prefill(&shape, &ragged, &data, &prepared)?;
         drop(data); // release the &mut borrow of `out` before returning it
+
+        // Row-parallel out-proj epilogue: all-reduce across the tp group.
+        let out = if ctx.spec.tp > 1 {
+            all_reduce(ctx.exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
+        } else {
+            out
+        };
         Ok(out)
     }
 

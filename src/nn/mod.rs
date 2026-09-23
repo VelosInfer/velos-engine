@@ -9,6 +9,8 @@
 pub mod blocks;
 mod layer;
 mod module;
+mod parallel;
 
 pub use layer::{Layer, Model};
 pub use module::{Ctx, Module};
+pub use parallel::ParallelSpec;

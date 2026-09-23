@@ -3,15 +3,25 @@
 //! there is no per-op wrapper layer.
 
 use hal_api::error::Result;
+use hal_api::ops::collective::Communicator;
 use hal_api::Executor;
 
 use crate::tensor_mem::{Frame, Tensor};
 
-/// Side context threaded to every module. Just the executor for now; mask /
-/// positions / KV metadata join it as ops need them.
+use super::ParallelSpec;
+
+/// Side context threaded to every module. The executor plus the SPMD parallel
+/// layout this rank runs under (identical across ranks). mask / positions / KV
+/// metadata join it as ops need them.
 pub struct Ctx<'c> {
     /// The per-stream op surface every module issues through.
     pub exec: &'c Executor,
+    /// Tensor/expert parallel layout — drives local shard sizes and where
+    /// collectives are inserted.
+    pub spec: ParallelSpec,
+    /// TP-group communicator, threaded into row-parallel all-reduces. Present
+    /// whenever `spec.tp > 1`; `None` on a single card (no collective is issued).
+    pub comm: Option<&'c dyn Communicator>,
 }
 
 /// A composable sub-block (attention / MLP / MoE / …). One imperative `forward`

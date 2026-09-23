@@ -10,7 +10,7 @@ use hal_api::tensor::TensorRef;
 use crate::nn::{Ctx, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::rms_norm;
+use super::{all_reduce, rms_norm};
 
 /// Pre-RMSNorm then a (mock) grouped GEMM back to `[tokens, hidden]`.
 pub struct MlpModule<'w> {
@@ -37,6 +37,13 @@ impl Module for MlpModule<'_> {
         let mut out = frame.tensor(DType::F32, &[tokens, hidden]);
         let _ = &n; // pre-norm result would feed `a` in a real GEMM
         ctx.exec.grouped_gemm(out.as_mut(), a, b, GroupedForm::Contiguous { m_indices: m_indices.as_ref() })?;
+
+        // Row-parallel down-proj epilogue: all-reduce across the tp group.
+        let out = if ctx.spec.tp > 1 {
+            all_reduce(ctx.exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
+        } else {
+            out
+        };
         Ok(out)
     }
 
