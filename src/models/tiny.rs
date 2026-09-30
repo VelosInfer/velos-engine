@@ -1,9 +1,19 @@
 //! A custom small model as a worked example: heterogeneous layers assembled from
 //! the shared block pool. Even layers are `[Attention, MLP]`; odd layers are
 //! `[MLP]` only — to show that a factory can build each layer differently.
+//!
+//! Each layer is a [`Qwen3TransformerLayer`] — a pre-norm decoder block that
+//! does `h = h + attn(ln(h))` then `h = h + mlp(ln(h))` internally. The one
+//! thing the tiny example varies is whether a layer has attention at all
+//! (`attention: None` on odd layers), which the block takes as a parameter. The
+//! attention sub-layer is [`Qwen3Attention`], assembled SGLang-style:
+//! `input_layernorm`, then the `forward_prepare_native` QKV pipeline (fused
+//! projection → split → QK-norm → RoPE, via
+//! [`QkvPrepare`](crate::nn::blocks::QkvPrepare)) before the attention launch.
 
-use crate::nn::blocks::{AttentionModule, MlpModule};
-use crate::nn::{Layer, Model, Module};
+use crate::nn::blocks::qwen3::{Qwen3Attention, Qwen3TransformerLayer};
+use crate::nn::blocks::MlpModule;
+use crate::nn::{Model, Module};
 
 use super::{ModelConfig, ModelFactory, Weights};
 
@@ -16,41 +26,20 @@ impl ModelFactory for TinyModel {
     }
 
     fn build<'w>(&self, cfg: &ModelConfig, weights: &Weights<'w>) -> Model<'w> {
-        // Pull pre-norm weights left-to-right as blocks are assembled.
-        let mut wi = 0usize;
-        let mut next = || {
-            let t = weights.norm[wi];
-            wi += 1;
-            t
-        };
+        debug_assert_eq!(weights.layers.len(), cfg.n_layers, "weights must cover every layer");
 
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
-            let modules: Vec<Box<dyn Module + 'w>> = if l % 2 == 0 {
-                vec![
-                    Box::new(AttentionModule {
-                        norm_w: next(),
-                        eps: cfg.eps,
-                        qo_heads: cfg.qo_heads,
-                        kv_heads: cfg.kv_heads,
-                        head_dim: cfg.head_dim,
-                        page_size: cfg.page_size,
-                    }),
-                    Box::new(MlpModule { norm_w: next(), eps: cfg.eps }),
-                ]
-            } else {
-                vec![Box::new(MlpModule { norm_w: next(), eps: cfg.eps })]
-            };
-            layers.push(Layer::new(modules));
+        let mut layers: Vec<Box<dyn Module + 'w>> = Vec::with_capacity(weights.layers.len());
+        for lw in &weights.layers {
+            // The bundles go straight through: the blocks consume the same
+            // `AttentionWeights` / `MlpWeights` the loader filled in.
+            let attention = lw.attention.map(|weights| Qwen3Attention { weights, cfg: cfg.decoder });
+            layers.push(Box::new(Qwen3TransformerLayer {
+                attention,
+                mlp: MlpModule { weights: lw.mlp, cfg: cfg.decoder },
+            }));
         }
         Model::new(layers)
     }
-}
-
-/// Pre-norm weights this model needs for `n_layers`, in factory-consumption
-/// order: 2 per even layer (attention + MLP), 1 per odd layer (MLP).
-pub fn norm_weight_count(n_layers: usize) -> usize {
-    (0..n_layers).map(|l| if l % 2 == 0 { 2 } else { 1 }).sum()
 }
 
 // <!-- APPEND-TEST -->
@@ -65,10 +54,13 @@ mod tests {
     use hal_api::device::{DeviceId, OpGroup};
     use hal_api::dtype::DType;
     use hal_api::ops::collective::{CommId, Communicator};
+    use hal_api::ops::position::RopeParams;
     use hal_api::{Executor, Registry};
 
-    use crate::nn::{Ctx, ParallelSpec};
-    use crate::tensor_mem::DeviceArena;
+    use crate::models::{AttentionWeights, LayerWeights, MlpWeights};
+    use crate::nn::blocks::{DecoderConfig, QkvPrepare};
+    use crate::nn::{Ctx, Inputs, ParallelSpec};
+    use crate::tensor_mem::{DeviceArena, Tensor};
 
     /// Records the op name of everything the executor issues, so a test can
     /// prove the post-hook chain sees launches and `prepare` alike.
@@ -83,17 +75,103 @@ mod tests {
 
     #[test]
     fn tiny_model_single_card() {
-        exercise(ParallelSpec::single());
+        exercise(ParallelSpec::single(), false);
     }
     #[test]
     fn tiny_model_under_tp2() {
         // tp=2: one OS thread per rank, joined into a real Collective group.
         // Runs on both backends — the CPU reference reduces across threads on
         // its single device, a GPU build across NCCL ranks (needs >= 2 GPUs).
-        exercise(ParallelSpec::tp(2));
+        exercise(ParallelSpec::tp(2), false);
+    }
+    /// The gated attention path (`attn_out ⊙ σ(gate)`, Qwen3-Next): single card,
+    /// since the gate re-spelling needs `hidden == qo_heads * head_dim`.
+    #[test]
+    fn tiny_model_gated_single_card() {
+        exercise(ParallelSpec::single(), true);
     }
 
-    fn exercise(spec: ParallelSpec) {
+    /// SGLang `forward_prepare_native` as a block: fused QKV projection → split
+    /// → QK-norm → RoPE. Runs on both backends (Norm + Matmul + Position),
+    /// with and without the attention-output gate.
+    #[test]
+    fn qkv_prepare_forward_prepare_native() {
+        const T: usize = 4;
+        const HID: usize = 16;
+        const QO: u32 = 2;
+        const KV: u32 = 2;
+        const HD: u32 = 4;
+
+        crate::register();
+        let Ok(backend) = Registry::global().select_best() else {
+            eprintln!("no backend; skipping");
+            return;
+        };
+        let Some(&dev) = backend.devices().unwrap_or_default().first() else {
+            eprintln!("no device; skipping");
+            return;
+        };
+        let ctx = backend.open(dev).expect("open device context");
+        for g in [OpGroup::Norm, OpGroup::Matmul, OpGroup::Position, OpGroup::Transform, OpGroup::Quant] {
+            if !ctx.capabilities().op_groups.contains(&g) {
+                eprintln!("backend missing {g:?}; skipping");
+                return;
+            }
+        }
+
+        let stream = ctx.default_stream().clone();
+        let exec = Executor::new(ctx.clone(), stream.clone());
+        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
+        let frame = arena.frame();
+
+        // Shared weights + positions (per-head QK-norm weight is [head_dim]).
+        // bf16, matching the activation chain the block derives from `hidden`.
+        let qn = frame.tensor(DType::Bf16, &[HD as usize]);
+        let kn = frame.tensor(DType::Bf16, &[HD as usize]);
+        let pos = frame.tensor(DType::I32, &[T]);
+        let ones = vec![1.0f32; HD as usize];
+        crate::testutil::upload_bf16(&ctx, &*stream, qn.ptr(), &ones);
+        crate::testutil::upload_bf16(&ctx, &*stream, kn.ptr(), &ones);
+        crate::testutil::upload_i32(&ctx, &*stream, pos.ptr(), &(0..T as i32).collect::<Vec<_>>());
+
+        let cx = Ctx { exec: &exec, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
+        // Partial rotary: only the first half of each head is rotated.
+        let rope = RopeParams { rotary_dim: (HD as usize) / 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false };
+
+        for gated in [false, true] {
+            let hidden = frame.tensor(DType::Bf16, &[T, HID]);
+            let hv: Vec<f32> = (0..T * HID).map(|i| (i as f32 * 0.1).sin()).collect();
+            crate::testutil::upload_bf16(&ctx, &*stream, hidden.ptr(), &hv);
+
+            let cfg = DecoderConfig {
+                hidden: HID,
+                qo_heads: QO,
+                kv_heads: KV,
+                head_dim: HD,
+                page_size: 16,
+                eps: 1e-6,
+                rope,
+                attn_output_gate: gated,
+            };
+            // The fused projection weight this config produces — sized by the
+            // block's own width arithmetic, so it matches the split.
+            let wq = QkvPrepare::widths(&cfg, ParallelSpec::single());
+            let qkv_proj = crate::testutil::placeholder_fp8_weight(&frame, wq.fused, HID);
+
+            let prep = QkvPrepare { qkv_proj, q_norm_w: qn.as_ref(), k_norm_w: kn.as_ref(), cfg };
+            let out = prep.forward(pos.as_ref(), &hidden, &frame, &cx).expect("qkv prepare runs");
+
+            assert_eq!(&out.q.desc().shape.dims[..3], &[T, QO as usize, HD as usize], "q shape");
+            assert_eq!(&out.k.desc().shape.dims[..3], &[T, KV as usize, HD as usize], "k shape");
+            assert_eq!(&out.v.desc().shape.dims[..3], &[T, KV as usize, HD as usize], "v shape");
+            assert_eq!(out.gate.is_some(), gated, "gate present iff attn_output_gate");
+            if let Some(g) = &out.gate {
+                assert_eq!(&g.desc().shape.dims[..3], &[T, QO as usize, HD as usize], "gate shape");
+            }
+        }
+    }
+
+    fn exercise(spec: ParallelSpec, gated: bool) {
         crate::register();
         let Ok(backend) = Registry::global().select_best() else {
             eprintln!("no backend; skipping");
@@ -108,11 +186,22 @@ mod tests {
         // Probe capabilities once. tp>1 additionally needs the Collective group;
         // both backends now report it (CPU reduces across threads, GPU via NCCL).
         let probe = backend.open(probe_dev).expect("open probe context");
-        for g in [OpGroup::Norm, OpGroup::Matmul, OpGroup::Attention] {
+        for g in [
+            OpGroup::Norm,
+            OpGroup::Matmul,
+            OpGroup::Attention,
+            OpGroup::Position,
+            OpGroup::Transform,
+            OpGroup::Quant,
+        ] {
             if !probe.capabilities().op_groups.contains(&g) {
                 eprintln!("backend missing {g:?}; skipping");
                 return;
             }
+        }
+        if gated && !probe.capabilities().op_groups.contains(&OpGroup::Elementwise) {
+            eprintln!("backend has no Elementwise group; skipping the gated path");
+            return;
         }
         let comm_id: Option<CommId> = if spec.tp > 1 {
             if !probe.capabilities().op_groups.contains(&OpGroup::Collective) {
@@ -137,7 +226,7 @@ mod tests {
                 .map(|rank| {
                     let backend = backend.clone();
                     let device = devices[rank % devices.len()];
-                    scope.spawn(move || run_rank(backend, device, spec, rank as i32, comm_id))
+                    scope.spawn(move || run_rank(backend, device, spec, rank as i32, comm_id, gated))
                 })
                 .collect();
             for h in handles {
@@ -154,6 +243,7 @@ mod tests {
         spec: ParallelSpec,
         rank: i32,
         comm_id: Option<CommId>,
+        gated: bool,
     ) {
         const T: usize = 4;
         const H: usize = 8;
@@ -178,30 +268,77 @@ mod tests {
 
         let cfg = ModelConfig {
             n_layers: 3,
-            hidden: H,
-            qo_heads: 2,
-            kv_heads: 2,
-            head_dim: 4,
-            page_size: 16,
-            eps: 1e-6,
+            decoder: DecoderConfig {
+                hidden: H,
+                // 4 * 4 = 16 != hidden(8): the attention head shard is wider than
+                // the residual stream, so the o_proj must map it back down.
+                qo_heads: 4,
+                kv_heads: 2,
+                head_dim: 4,
+                page_size: 16,
+                eps: 1e-6,
+                // Partial rotary: only the first half of each head is rotated.
+                rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
+                attn_output_gate: gated,
+            },
         };
-        let hidden = frame.tensor(DType::F32, &[T, H]);
-        let wt: Vec<_> = (0..norm_weight_count(cfg.n_layers)).map(|_| frame.tensor(DType::F32, &[H])).collect();
+        let hd = cfg.decoder.head_dim as usize;
+
+        // bf16 activations and weights, matching the checkpoint's `dtype`. The
+        // weights mirror the model's structure: even layers have attention, odd
+        // ones MLP only; every sub-layer has a pre-norm.
+        let hidden = frame.tensor(DType::Bf16, &[T, H]);
+        let positions = frame.tensor(DType::I32, &[T]);
+        let qw = QkvPrepare::widths(&cfg.decoder, spec);
+
+        let mut norm_ts: Vec<Tensor> = Vec::new();
+        let mut qk_ts: Vec<Tensor> = Vec::new();
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for l in 0..cfg.n_layers {
+            let attention = if l % 2 == 0 {
+                let input_norm = frame.tensor(DType::Bf16, &[H]);
+                let qn = frame.tensor(DType::Bf16, &[hd]);
+                let kn = frame.tensor(DType::Bf16, &[hd]);
+                let a = AttentionWeights {
+                    input_norm: crate::testutil::view(&input_norm),
+                    qkv_proj: crate::testutil::placeholder_fp8_weight(&frame, qw.fused, H),
+                    o_proj: crate::testutil::placeholder_fp8_weight(&frame, H, qw.q_size),
+                    q_norm: crate::testutil::view(&qn),
+                    k_norm: crate::testutil::view(&kn),
+                };
+                norm_ts.push(input_norm);
+                qk_ts.push(qn);
+                qk_ts.push(kn);
+                Some(a)
+            } else {
+                None
+            };
+            let mlp_norm = frame.tensor(DType::Bf16, &[H]);
+            let mlp = MlpWeights { norm: crate::testutil::view(&mlp_norm) };
+            norm_ts.push(mlp_norm);
+            layers.push(LayerWeights { attention, mlp });
+        }
+        let weights = Weights { layers };
 
         // Backend-agnostic seeding: staging + stream copies, no device deref.
         let input: Vec<f32> = (0..T * H).map(|i| (i as f32 * 0.1).sin()).collect();
-        crate::testutil::upload(&ctx, &*stream, hidden.ptr(), &input);
+        crate::testutil::upload_bf16(&ctx, &*stream, hidden.ptr(), &input);
+        crate::testutil::upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
         let ones = vec![1.0f32; H];
-        for w in &wt {
-            crate::testutil::upload(&ctx, &*stream, w.ptr(), &ones);
+        for w in &norm_ts {
+            crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &ones);
         }
-        let weights = Weights { norm: wt.iter().map(|t| t.as_ref()).collect() };
+        let qk_ones = vec![1.0f32; hd];
+        for w in &qk_ts {
+            crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &qk_ones);
+        }
 
         let model = TinyModel.build(&cfg, &weights);
         assert_eq!(model.n_layers(), cfg.n_layers);
 
-        let cx = Ctx { exec: &exec, spec, comm: comm.as_deref() };
-        let out = model.forward(hidden, &frame, &cx).expect("tiny model runs end-to-end");
+        let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+        let inputs = Inputs { positions: positions.as_ref() };
+        let out = model.forward(hidden, &frame, &cx, &inputs).expect("tiny model runs end-to-end");
         assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
 
         // The post-hook chain saw the whole op stream, prepare and launches.
@@ -214,6 +351,35 @@ mod tests {
             ops.iter().any(|&op| op == "rms_norm" || op == "paged_prefill"),
             "[rank {rank}] post hook observed launches: {ops:?}",
         );
+        // The SGLang QKV pipeline ran: dynamic activation quantization, the dense
+        // projection, the split repack and the RoPE launch.
+        assert!(
+            ops.iter().any(|&op| op == "quantize"),
+            "[rank {rank}] attention layer quantized the activation: {ops:?}",
+        );
+        assert!(
+            ops.iter().any(|&op| op == "quant_gemm"),
+            "[rank {rank}] attention layer ran the dense QKV projection: {ops:?}",
+        );
+        assert!(
+            ops.iter().any(|&op| op == "materialize"),
+            "[rank {rank}] attention layer split the fused projection: {ops:?}",
+        );
+        assert!(
+            ops.iter().any(|&op| op == "rope"),
+            "[rank {rank}] attention layer applied RoPE: {ops:?}",
+        );
+        // The residual connection is in the stream.
+        assert!(
+            ops.iter().any(|&op| op == "add"),
+            "[rank {rank}] sub-layers are wrapped in a residual add: {ops:?}",
+        );
+        if gated {
+            assert!(
+                ops.iter().any(|&op| op == "sigmoid_and_mul"),
+                "[rank {rank}] gated attention applied attn_out ⊙ σ(gate): {ops:?}",
+            );
+        }
         if spec.tp > 1 {
             assert!(
                 ops.iter().any(|&op| op == "all_reduce"),

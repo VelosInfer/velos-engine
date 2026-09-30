@@ -1,21 +1,63 @@
 //! The **block pool**: reusable sub-blocks a model factory assembles from.
 //! Each is a [`Module`](crate::nn::Module) whose body issues real kernels via
-//! `hal_api::Executor`. Add a block here to grow the pool.
+//! `hal_api::Executor`.
+//!
+//! Generic pieces live directly here (the MLP, the SGLang `QkvPrepare`, the
+//! `linear` / `rms_norm` / `residual_add` helpers, and the shared vocabulary —
+//! the `Weight` type, the [`DecoderConfig`] knobs and the sub-layer weight
+//! bundles [`AttentionWeights`] / [`MlpWeights`]).
+//! Architecture-specific blocks live in a **family namespace** — e.g.
+//! [`qwen3`] — named for the model they implement, so a new architecture adds
+//! its own namespace (plus a factory entry in [`crate::models`]) rather than
+//! growing a pile of generic-looking blocks that only one model can use.
 
-mod attention;
 mod mlp;
 mod qkv_prepare;
+pub mod qwen3;
 
-pub use attention::AttentionModule;
 pub use mlp::MlpModule;
-pub use qkv_prepare::{QkvGate, QkvPrepare};
+pub use qkv_prepare::{QkvGate, QkvPrepare, QkvWidths};
 
-use hal_api::error::Result;
+use hal_api::dtype::DType;
+use hal_api::error::{KernelError, Result};
 use hal_api::ops::collective::{Communicator, ReduceOp};
+use hal_api::ops::position::RopeParams;
+use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
+use hal_api::shape::{Shape, MAX_RANK};
 use hal_api::tensor::TensorRef;
-use hal_api::Executor;
+use hal_api::{Capabilities, Executor};
 
 use crate::tensor_mem::{Frame, Tensor};
+
+use super::Ctx;
+
+/// The checkpoint knobs a decoder block reads — shape, norm epsilon and the
+/// rotary schedule.
+///
+/// This is the **common subset** every decoder sub-layer shares, so a family
+/// block embeds one `cfg` instead of re-declaring the same fields, and a
+/// factory passes `cfg.decoder` rather than re-listing them. A family that needs
+/// more (sliding window, softcap, a second rope, …) adds it beside its own block;
+/// what is genuinely per-model does not belong here.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderConfig {
+    /// Hidden width (the residual stream).
+    pub hidden: usize,
+    /// Query/output attention heads (global; sharded by `ctx.spec`).
+    pub qo_heads: u32,
+    /// Key/value heads (global; sharded by `ctx.spec`).
+    pub kv_heads: u32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Tokens per KV page.
+    pub page_size: u32,
+    /// RMSNorm epsilon, shared by the layer norms and the QK-norm.
+    pub eps: f32,
+    /// Rotary schedule for the RoPE launch.
+    pub rope: RopeParams,
+    /// Whether the query projection carries a fused output gate.
+    pub attn_output_gate: bool,
+}
 
 /// Materialises a (possibly strided) `view` into a fresh, **contiguous** arena
 /// tensor — the engine-side preparation the kernel `Transform` group leaves to
@@ -79,6 +121,156 @@ pub(crate) fn all_reduce<'f>(
     Ok(h)
 }
 
+/// `a + b` into a fresh tensor — the residual add a decoder layer's sub-layers
+/// share.
+pub(crate) fn residual_add<'f, 'a>(
+    frame: &'f Frame<'a>,
+    ctx: &Ctx<'_>,
+    a: &Tensor<'_>,
+    b: &Tensor<'_>,
+) -> Result<Tensor<'f>> {
+    let mut out = frame.tensor_like(b);
+    ctx.exec.add(out.as_mut(), a.as_ref(), b.as_ref())?;
+    Ok(out)
+}
+
+/// FP8 block-scale tile width: the `1×128` activation / `128×128` weight recipe
+/// the FP8 kernels use, and the unit the scale buffers are sized in.
+const BLK: usize = 128;
+
+/// The weight of a dense projection — its variant selects the GEMM.
+///
+/// A real weight is either plain float (the un-quantized
+/// [`gemm`](hal_api::Executor::gemm)) or FP8 block-scale (the quantized
+/// [`quant_gemm`](hal_api::Executor::quant_gemm)). The **caller** prepares it —
+/// `linear` only runs the GEMM over whatever weight it is handed. `Float`
+/// covers every plain float dtype (f32/f16/bf16), so an un-quantized bf16
+/// checkpoint layer is a `Float` weight.
+#[derive(Clone, Copy)]
+pub enum Weight<'w> {
+    /// A plain float weight `[n, k]` — the un-quantized `gemm`.
+    Float(TensorRef<'w>),
+    /// An FP8 block-scale weight `[n, k]` — the quantized `quant_gemm`.
+    Fp8(QuantizedTensorRef<'w>),
+}
+
+/// The weights a **full-attention** decoder sub-layer loads — the shared bundle
+/// its block consumes, so the block holds one field instead of re-declaring the
+/// same five, and a factory hands the loader's bundle straight through.
+///
+/// This is the common subset (input norm + fused QKV + out projection + the two
+/// QK-norms). A family whose attention carries more — projection biases, a
+/// separate gate projection, an MLA latent, … — adds those beside its own
+/// bundle; what is genuinely per-model does not belong here.
+#[derive(Clone, Copy)]
+pub struct AttentionWeights<'w> {
+    /// Input layernorm weight `[hidden]`.
+    pub input_norm: TensorRef<'w>,
+    /// Fused QKV projection weight `[fused, hidden]` — the TP shard this rank
+    /// owns ([`QkvPrepare::widths`] gives the shape).
+    pub qkv_proj: Weight<'w>,
+    /// Attention output projection weight `[hidden, q_size]` (row-parallel;
+    /// `q_size` is [`QkvPrepare::widths`]'s `q_size`).
+    pub o_proj: Weight<'w>,
+    /// Query QK-norm weight `[head_dim]`.
+    pub q_norm: TensorRef<'w>,
+    /// Key QK-norm weight `[head_dim]`.
+    pub k_norm: TensorRef<'w>,
+}
+
+/// The weights a decoder **MLP** sub-layer loads — here just its pre-norm. A
+/// real MLP adds its gate/up/down projections beside its own bundle.
+#[derive(Clone, Copy)]
+pub struct MlpWeights<'w> {
+    /// Pre-norm weight `[hidden]`.
+    pub norm: TensorRef<'w>,
+}
+
+/// A dense projection `out = x · Wᵀ` into a fresh `[tokens, n]` activation — the
+/// shared dense Linear. `x` supplies the token count, the reduction width `k` and
+/// the activation dtype; `weight` supplies the output width `n` and the GEMM kind
+/// (float `gemm` vs FP8 `quant_gemm`).
+///
+/// The FP8 path quantizes the activation dynamically here (`quantize` →
+/// `quant_gemm`), so `x` stays float. The weight is the caller's: a block passes
+/// a real [`Weight`] (a loaded weight, or [`placeholder_fp8_weight`] until the
+/// loader exists). `caps` is the bound device's capability report — the
+/// activation's block-scale layout is read from it rather than hardcoded, since
+/// the backend's quantized GEMM is what consumes it.
+pub(crate) fn linear<'f, 'a>(
+    exec: &Executor,
+    frame: &'f Frame<'a>,
+    x: TensorRef<'_>,
+    weight: Weight<'_>,
+    caps: &Capabilities,
+) -> Result<Tensor<'f>> {
+    let (tokens, k) = (x.desc.shape.dims[0], x.desc.shape.dims[1]);
+    match weight {
+        Weight::Float(w) => {
+            let n = w.desc.shape.dims[0];
+            let mut out = frame.tensor(x.desc.dtype, &[tokens, n]);
+            exec.gemm(out.as_mut(), x, w)?;
+            Ok(out)
+        }
+        Weight::Fp8(w) => {
+            let n = w.logical_shape.dims[0];
+            let mut out = frame.tensor(x.desc.dtype, &[tokens, n]);
+            // Dynamic activation quantization (`activation_scheme = "dynamic"`):
+            // pack the float activation into FP8 e4m3 with per-token `1×128` block
+            // scales — the payload `quant_gemm` reads.
+            let scheme = QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: 1, cols: BLK } };
+            // The layout the backend's quantized GEMM reads, straight from what it
+            // advertises: `RowMajor` on the CPU reference, `MnMajorTmaAligned` on
+            // the DeepGEMM SM90 path (`sfa`).
+            let layout = scale_layout_for(caps, scheme).ok_or_else(|| KernelError::UnsupportedConfig {
+                op: "linear",
+                detail: format!("backend does not advertise a block-scale layout for {scheme:?}"),
+            })?;
+            let kblocks = k.div_ceil(BLK);
+            let mut packed = frame.tensor(DType::F8E4M3, &[tokens, k]);
+            let mut scales = frame.tensor(DType::F32, &[layout.num_scales(tokens, kblocks)]);
+            exec.quantize(
+                QuantizedTensorMut {
+                    packed: packed.as_mut(),
+                    scales: scales.as_mut(),
+                    zero_points: None,
+                    scheme,
+                    pack: PackFormat::Linear,
+                    scale_layout: layout,
+                    logical_shape: shape(&[tokens, k]),
+                },
+                x,
+            )?;
+            let a = QuantizedTensorRef {
+                packed: packed.as_ref(),
+                scales: scales.as_ref(),
+                zero_points: None,
+                group_bias: None,
+                scheme,
+                pack: PackFormat::Linear,
+                scale_layout: layout,
+                logical_shape: shape(&[tokens, k]),
+            };
+            exec.quant_gemm(out.as_mut(), a, w)?;
+            Ok(out)
+        }
+    }
+}
+
+/// The block-scale layout the backend advertises for `scheme` — what a producer
+/// must write for the backend's quantized GEMM to read the scales correctly.
+/// `None` when the backend does not accept the scheme at all.
+fn scale_layout_for(caps: &Capabilities, scheme: QuantScheme) -> Option<ScaleLayout> {
+    caps.quant_schemes.iter().find(|s| s.scheme == scheme).map(|s| s.scale_layout)
+}
+
+/// Fixed-capacity `Shape` from extents.
+fn shape(dims: &[usize]) -> Shape {
+    let mut s = Shape { rank: dims.len() as u8, dims: [0; MAX_RANK] };
+    s.dims[..dims.len()].copy_from_slice(dims);
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +280,7 @@ mod tests {
     use hal_api::backend::DeviceContext;
     use hal_api::device::OpGroup;
     use hal_api::dtype::DType;
+    use hal_api::element::bf16;
     use hal_api::shape::{DimRange, Layout};
     use hal_api::stream::Stream;
     use hal_api::{Executor, Registry};
@@ -201,5 +394,73 @@ mod tests {
                 assert_eq!(v_got[t * HD + d], vals[t * fused + q_part + kv_size + d], "v[{t},0,{d}]");
             }
         }
+    }
+
+    /// The plain-float `linear` path (`Weight::Float` → `gemm`) computes
+    /// `x · Wᵀ` for a bf16 weight — checked against a host oracle.
+    #[test]
+    fn linear_float_matches_a_host_oracle() {
+        const T: usize = 3;
+        const K: usize = 4;
+        const N: usize = 2;
+
+        let Some((ctx, stream)) = open_ctx() else { return };
+        if !ctx.capabilities().op_groups.contains(&OpGroup::Matmul) {
+            eprintln!("backend has no Matmul group; skipping");
+            return;
+        }
+        let exec = Executor::new(ctx.clone(), stream.clone());
+        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let frame = arena.frame();
+
+        let x = frame.tensor(DType::Bf16, &[T, K]);
+        let w = frame.tensor(DType::Bf16, &[N, K]);
+        // Pre-round to bf16 so the host oracle is bit-exact with the kernel.
+        let xv: Vec<f32> = (0..T * K).map(|i| bf16::from_f32((i as f32 * 0.3).sin()).to_f32()).collect();
+        let wv: Vec<f32> = (0..N * K).map(|i| bf16::from_f32((i as f32 * 0.7).cos()).to_f32()).collect();
+        crate::testutil::upload_bf16(&ctx, &*stream, x.ptr(), &xv);
+        crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &wv);
+
+        let out = linear(&exec, &frame, x.as_ref(), Weight::Float(w.as_ref()), ctx.capabilities())
+            .expect("float linear runs");
+        assert_eq!(&out.desc().shape.dims[..2], &[T, N], "out is [tokens, n]");
+        assert_eq!(out.desc().dtype, DType::Bf16, "out takes the activation dtype");
+
+        let got = crate::testutil::download_bf16(&ctx, &*stream, out.ptr(), T * N);
+        for t in 0..T {
+            for ni in 0..N {
+                let acc: f32 = (0..K).map(|c| xv[t * K + c] * wv[ni * K + c]).sum();
+                assert_eq!(got[t * N + ni], bf16::from_f32(acc).to_f32(), "out[{t},{ni}]");
+            }
+        }
+    }
+
+    /// The quantized `linear` path (`Weight::Fp8` → dynamic `quantize` +
+    /// `quant_gemm`) runs over a real weight descriptor — placeholder contents,
+    /// real shapes and scales. `K` spans two `128`-wide blocks, so the
+    /// `[tokens, ⌈k/128⌉]` scale grid is exercised, not just a single block.
+    #[test]
+    fn linear_fp8_path_runs_with_a_quantized_weight() {
+        const T: usize = 3;
+        const K: usize = 256;
+        const N: usize = 2;
+
+        let Some((ctx, stream)) = open_ctx() else { return };
+        for g in [OpGroup::Matmul, OpGroup::Quant] {
+            if !ctx.capabilities().op_groups.contains(&g) {
+                eprintln!("backend missing {g:?}; skipping");
+                return;
+            }
+        }
+        let exec = Executor::new(ctx.clone(), stream.clone());
+        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let frame = arena.frame();
+
+        let x = frame.tensor(DType::Bf16, &[T, K]);
+        let w = crate::testutil::placeholder_fp8_weight(&frame, N, K);
+
+        let out = linear(&exec, &frame, x.as_ref(), w, ctx.capabilities()).expect("fp8 linear runs");
+        assert_eq!(&out.desc().shape.dims[..2], &[T, N], "out is [tokens, n]");
+        assert_eq!(out.desc().dtype, DType::Bf16, "out takes the activation dtype");
     }
 }

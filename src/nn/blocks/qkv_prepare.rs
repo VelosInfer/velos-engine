@@ -1,0 +1,163 @@
+//! QKV-prepare block: the pre-attention projection pipeline, mirroring SGLang's
+//! `forward_prepare_native` — fused QKV projection, split (with an optional
+//! attention-output gate), per-head QK-norm, then RoPE — producing the
+//! `(q, k, v, gate)` an attention launch consumes.
+
+use hal_api::error::Result;
+use hal_api::shape::DimRange;
+use hal_api::tensor::TensorRef;
+
+use crate::nn::{Ctx, ParallelSpec};
+use crate::tensor_mem::{Frame, Tensor};
+
+use super::{contiguous, linear, DecoderConfig, Weight};
+
+/// The split projection outputs: `q`/`k`/`v` as `[tokens, heads, head_dim]`
+/// (heads already TP-sharded), plus `gate` when `attn_output_gate` is set.
+pub struct QkvGate<'f> {
+    /// Query projection, RoPE-applied — `[tokens, local_qo_heads, head_dim]`.
+    pub q: Tensor<'f>,
+    /// Key projection, RoPE-applied — `[tokens, local_kv_heads, head_dim]`.
+    pub k: Tensor<'f>,
+    /// Value projection — `[tokens, local_kv_heads, head_dim]`.
+    pub v: Tensor<'f>,
+    /// Output gate (`attn_output_gate`), the query block's second head_dim
+    /// half — `[tokens, local_qo_heads, head_dim]`, or `None`.
+    pub gate: Option<Tensor<'f>>,
+}
+
+// <!-- APPEND -->
+
+/// Pre-attention QKV projection + RoPE, following SGLang's
+/// `forward_prepare_native`.
+///
+/// `cfg.attn_output_gate` selects the Qwen3-Next-style path where the query half
+/// of the projection is twice as wide and splits — **non-interleaved**, the two
+/// `head_dim` halves are contiguous (`torch.chunk`, not element interleave) —
+/// into `q` and a `gate` kept for the attention output's `fused_sigmoid_mul`.
+/// `qkv_proj` is the fused projection's weight (a dense `quant_gemm` or plain
+/// float); QK-norm and RoPE are the real `Norm` / `Position` ops.
+pub struct QkvPrepare<'w> {
+    /// Fused QKV projection weight `[fused, hidden]` — the TP-sharded shard this
+    /// rank owns. [`QkvPrepare::widths`] gives the exact `fused`.
+    pub qkv_proj: Weight<'w>,
+    /// Per-head QK-norm weight for the query, `[head_dim]`.
+    pub q_norm_w: TensorRef<'w>,
+    /// Per-head QK-norm weight for the key, `[head_dim]`.
+    pub k_norm_w: TensorRef<'w>,
+    /// The decoder knobs this pipeline reads — head counts, `head_dim`, the
+    /// QK-norm `eps`, the rotary schedule and the gate flag.
+    pub cfg: DecoderConfig,
+}
+
+/// The local (TP-sharded) widths a [`QkvPrepare`] config's fused projection
+/// produces — the shape a `qkv_proj` weight must match, and the widths the split
+/// carves. A weight loader (or a test standing in for one) uses this to size the
+/// projection weight without re-deriving the arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QkvWidths {
+    /// Query width per rank (`local_qo_heads * head_dim`) — also the attention
+    /// output width, so the `o_proj` weight's `k`.
+    pub q_size: usize,
+    /// Key/value width per rank (`local_kv_heads * head_dim`).
+    pub kv_size: usize,
+    /// Query block of the fused projection: `q_size`, doubled when the output
+    /// gate is on (SGLang's `split([q_size * 2, kv_size, kv_size])`).
+    pub q_part: usize,
+    /// Total fused width `q_part + 2 * kv_size` — the `qkv_proj` weight's `n`.
+    pub fused: usize,
+}
+
+impl QkvPrepare<'_> {
+    /// The local widths this config's fused projection produces; see
+    /// [`QkvWidths`].
+    pub fn widths(cfg: &DecoderConfig, spec: ParallelSpec) -> QkvWidths {
+        let hd = cfg.head_dim as usize;
+        let q_size = spec.shard(cfg.qo_heads as usize) * hd;
+        let kv_size = spec.shard(cfg.kv_heads as usize) * hd;
+        let q_part = if cfg.attn_output_gate { 2 * q_size } else { q_size };
+        QkvWidths { q_size, kv_size, q_part, fused: q_part + kv_size + kv_size }
+    }
+
+    /// Runs projection → split → QK-norm → RoPE. `positions` is the `[tokens]`
+    /// i32 absolute position of each token (the `positions` arg upstream).
+    pub fn forward<'f, 'a>(
+        &self,
+        positions: TensorRef<'_>,
+        h: &Tensor<'f>,
+        frame: &'f Frame<'a>,
+        ctx: &Ctx<'_>,
+    ) -> Result<QkvGate<'f>> {
+        let dims = h.desc().shape;
+        let tokens = dims.dims[0];
+        let cfg = self.cfg;
+        let hd = cfg.head_dim as usize;
+
+        // Tensor-parallel: each rank owns a slice of the heads.
+        let QkvWidths { q_size, kv_size, q_part, fused, .. } = Self::widths(&cfg, ctx.spec);
+        let (local_qo, local_kv) = (q_size / hd, kv_size / hd);
+
+        // qkv_proj: one dense projection `[tokens, hidden] → [tokens, fused]` —
+        // the shared dense Linear (`out = x · W_qkvᵀ`).
+        let qkv = linear(ctx.exec, frame, h.as_ref(), self.qkv_proj, ctx.capabilities)?;
+
+        // split([q_part, kv_size, kv_size], dim=-1): carve each shard out of the
+        // fused projection as a strided view and pack it to contiguous memory —
+        // `contiguous` derives the target desc and allocates it. With a gate, a
+        // query head is `2 * head_dim` wide and `q` is its first `head_dim` half,
+        // `gate` the second — the non-interleaved `torch.chunk` split.
+        let base = qkv.as_ref();
+        let (mut q, gate) = if cfg.attn_output_gate {
+            let q = contiguous(
+                ctx.exec,
+                frame,
+                base.as_strided(&[tokens, local_qo, hd], &[fused as isize, (2 * hd) as isize, 1]),
+            )?;
+            let gate = contiguous(
+                ctx.exec,
+                frame,
+                base.slice(1, DimRange { start: hd, end: hd + 1 })
+                    .as_strided(&[tokens, local_qo, hd], &[fused as isize, (2 * hd) as isize, 1]),
+            )?;
+            (q, Some(gate))
+        } else {
+            let q = contiguous(
+                ctx.exec,
+                frame,
+                base.as_strided(&[tokens, local_qo, hd], &[fused as isize, hd as isize, 1]),
+            )?;
+            (q, None)
+        };
+        let mut k = contiguous(
+            ctx.exec,
+            frame,
+            base.slice(1, DimRange { start: q_part, end: q_part + kv_size })
+                .as_strided(&[tokens, local_kv, hd], &[fused as isize, hd as isize, 1]),
+        )?;
+        let v = contiguous(
+            ctx.exec,
+            frame,
+            base.slice(1, DimRange { start: q_part + kv_size, end: fused })
+                .as_strided(&[tokens, local_kv, hd], &[fused as isize, hd as isize, 1]),
+        )?;
+
+        // _apply_qk_norm: RMSNorm over head_dim, per (token, head), in place.
+        {
+            let (out, inp) = q.as_inout();
+            ctx.exec.rms_norm(out, inp, self.q_norm_w, cfg.eps)?;
+        }
+        {
+            let (out, inp) = k.as_inout();
+            ctx.exec.rms_norm(out, inp, self.k_norm_w, cfg.eps)?;
+        }
+
+        // rotary_emb: RoPE on q and k in one launch (they share the schedule).
+        {
+            let (q_out, q_in) = q.as_inout();
+            let (k_out, k_in) = k.as_inout();
+            ctx.exec.rope(q_out, k_out, q_in, k_in, positions, cfg.rope)?;
+        }
+
+        Ok(QkvGate { q, k, v, gate })
+    }
+}
