@@ -1,11 +1,11 @@
-//! A custom small model as a worked example: heterogeneous layers assembled from
-//! the shared block pool. Even layers are `[Attention, MLP]`; odd layers are
-//! `[MLP]` only — to show that a factory can build each layer differently.
+//! The worked example: a Qwen3.5 **full-attention** layer at the checkpoint's
+//! own shapes, assembled from the shared block pool. The tests run a single
+//! layer — enough to exercise the whole attention pipeline end to end, and the
+//! shape a GPU run is checked against for precision.
 //!
-//! Each layer is a [`Qwen3TransformerLayer`] — a pre-norm decoder block that
-//! does `h = h + attn(ln(h))` then `h = h + mlp(ln(h))` internally. The one
-//! thing the tiny example varies is whether a layer has attention at all
-//! (`attention: None` on odd layers), which the block takes as a parameter. The
+//! The layer is a [`Qwen3TransformerLayer`] — a pre-norm decoder block that does
+//! `h = h + attn(ln(h))` then `h = h + mlp(ln(h))` internally; a factory can
+//! build each layer differently (`attention: None` gives an MLP-only layer). The
 //! attention sub-layer is [`Qwen3Attention`], assembled SGLang-style:
 //! `input_layernorm`, then the `forward_prepare_native` QKV pipeline (fused
 //! projection → split → QK-norm → RoPE, via
@@ -65,9 +65,9 @@ mod tests {
     use crate::sizing::measure;
     use crate::tensor_mem::{DeviceArena, Frame};
 
-    /// Tokens and hidden width the tiny model runs at.
+    /// Tokens the test runs, and the checkpoint's hidden width.
     const T: usize = 4;
-    const H: usize = 8;
+    const H: usize = 2048;
 
     /// Records the op name of everything the executor issues, so a test can
     /// prove the post-hook chain sees launches and `prepare` alike.
@@ -91,8 +91,8 @@ mod tests {
         // its single device, a GPU build across NCCL ranks (needs >= 2 GPUs).
         exercise(ParallelSpec::tp(2), false);
     }
-    /// The gated attention path (`attn_out ⊙ σ(gate)`, Qwen3-Next): single card,
-    /// since the gate re-spelling needs `hidden == qo_heads * head_dim`.
+    /// The gated attention path (`attn_out ⊙ σ(gate)`) — what the checkpoint
+    /// sets (`attn_output_gate: true`).
     #[test]
     fn tiny_model_gated_single_card() {
         exercise(ParallelSpec::single(), true);
@@ -270,7 +270,7 @@ mod tests {
         // outside the per-forward one. The positions are batch data, staged here
         // too: the dry run below cannot stage, since its counting arena has
         // placeholder pointers.
-        let mut persistent = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let mut persistent = DeviceArena::with_capacity(ctx.clone(), weights_bytes(&cfg(gated), spec)).unwrap();
         let pframe = persistent.frame();
         let weights = tiny_weights(&pframe, spec, gated, &ctx, &*stream);
         let positions = pframe.tensor(DType::I32, &[T]);
@@ -359,23 +359,45 @@ mod tests {
         }
     }
 
-    /// The tiny model's config: 3 layers, and a 4x4 head shard wider than the
-    /// hidden stream (8), so the `o_proj` must map it back down.
+    /// A Qwen3.5 **full-attention** layer's config, taken from the checkpoint's
+    /// `config.json` (`text_config`): 2048 hidden, 16 query / 2 KV heads of 256
+    /// lanes (so the head shard, 4096, is wider than `hidden` and the `o_proj`
+    /// maps it back down), gated output, partial rotary.
+    ///
+    /// One layer: enough to exercise the whole attention pipeline, and the shape
+    /// a GPU run is checked against.
     fn cfg(gated: bool) -> ModelConfig {
         ModelConfig {
-            n_layers: 3,
+            n_layers: 1,
             decoder: DecoderConfig {
                 hidden: H,
-                qo_heads: 4,
+                qo_heads: 16,
                 kv_heads: 2,
-                head_dim: 4,
+                head_dim: 256,
                 page_size: 16,
                 eps: 1e-6,
-                // Partial rotary: only the first half of each head is rotated.
-                rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
+                // `partial_rotary_factor` 0.25 of the 256 lanes, NeoX layout (what
+                // Qwen uses). M-RoPE is not modelled yet.
+                rope: RopeParams { rotary_dim: 64, rope_theta: 1e7, rope_scale: 1.0, interleave: false },
                 attn_output_gate: gated,
             },
         }
+    }
+
+    /// Bytes the persistent weight arena must hold. A checkpoint's weights dwarf
+    /// the activations, and `measure` sizes only the activations — so this one is
+    /// derived from the shapes the config produces rather than guessed (a loader
+    /// owns this memory in production). The slack covers the arena's per-tensor
+    /// 64-byte alignment.
+    fn weights_bytes(c: &ModelConfig, spec: ParallelSpec) -> usize {
+        let d = c.decoder;
+        let (h, hd) = (d.hidden, d.head_dim as usize);
+        let w = QkvPrepare::widths(&d, spec);
+        // One FP8 projection: packed bytes + one f32 per 128x128 block.
+        let fp8 = |n: usize, k: usize| n * k + 4 * (n.div_ceil(128) * k.div_ceil(128));
+        let attention = h * 2 + hd * 4 + fp8(w.fused, h) + fp8(h, w.q_size);
+        let mlp = h * 2;
+        c.n_layers * (attention + mlp) + 4096
     }
 
     /// The tiny model's weights, in the **persistent** arena (outside the
