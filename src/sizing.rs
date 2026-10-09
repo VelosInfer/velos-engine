@@ -1,40 +1,46 @@
 //! Init-time memory sizing via a dry run.
 //!
-//! [`measure`] binds a **dry-run** [`Executor`](hal_api::Executor::sizing) to the
-//! real context — ops are skipped (no compute), so the forward can run against a
-//! *counting* [`DeviceArena`] with dummy pointers — and returns the arena
-//! high-water mark. Feed that to [`DeviceArena::with_capacity`] for the real run.
-//! Workspace sizes come from the backend's `*_workspace_size` queries (which the
-//! dry-run executor still runs for real), never guessed here.
+//! [`measure`] drives the model's forward against a **dry-run**
+//! [`Executor`](hal_api::Executor::sizing) — ops are skipped (no compute), so it
+//! can run against a *counting* [`DeviceArena`] with dummy pointers — and returns
+//! the arena high-water mark. Feed that to [`DeviceArena::with_capacity`] for the
+//! real run. Workspace sizes come from the backend's `*_workspace_size` queries
+//! (which the dry-run executor still runs for real), never guessed here.
 
 use std::sync::Arc;
 
 use hal_api::backend::DeviceContext;
 use hal_api::error::Result;
-use hal_api::{Capabilities, Executor};
+use hal_api::ops::collective::Communicator;
+use hal_api::Executor;
 
-use crate::nn::ParallelSpec;
+use crate::nn::{Ctx, ParallelSpec};
 use crate::tensor_mem::{DeviceArena, Frame};
 
-/// Runs `body` once against a dry-run executor + a counting arena, and returns
-/// the peak bytes the forward touched.
+/// Sizes the arena for one forward, and returns the peak bytes it touched.
 ///
-/// `body` is the forward driver: it owns the frame's allocations (all counted),
-/// builds the [`Ctx`](crate::nn::Ctx) — including the per-forward `positions`
-/// it is responsible for — and runs the model, issuing ops through `exec`
-/// (skipped under dry run). Sizing stays out of the model's input plumbing by
-/// handing the driver the pieces rather than a ready-made `Ctx`.
+/// The model is built **once**, by the caller; `forward` *is* its forward —
+/// allocate the batch's tensors from `frame` and run the model through `ctx`.
+/// `measure` supplies only the ambient side (a dry-run executor, a counting
+/// arena, and the [`Ctx`] they make up), so a model needs no bespoke sizing body
+/// — and the same `forward` then runs the real pass, which is what keeps the
+/// measurement from drifting from what the real run touches.
+///
+/// `forward` takes `&Ctx` rather than the pieces, so staging a batch, building
+/// the [`Ctx`], and the forward itself are spelled once.
 pub fn measure(
     real: &Arc<dyn DeviceContext>,
     spec: ParallelSpec,
-    body: impl FnOnce(&Frame<'_>, &Executor, ParallelSpec, &Capabilities) -> Result<()>,
+    comm: Option<&dyn Communicator>,
+    forward: impl Fn(&Frame<'_>, &Ctx<'_>) -> Result<()>,
 ) -> Result<usize> {
     let exec = Executor::sizing(real.clone(), real.default_stream().clone());
     let align = real.allocator().preferred_alignment();
     let mut arena = DeviceArena::counting(real.device(), align);
     {
         let frame = arena.frame();
-        body(&frame, &exec, spec, real.capabilities())?;
+        let cx = Ctx { exec: &exec, spec, comm, capabilities: real.capabilities() };
+        forward(&frame, &cx)?;
     }
     Ok(arena.high_water())
 }
@@ -51,7 +57,7 @@ mod tests {
     use crate::models::tiny::TinyModel;
     use crate::models::{AttentionWeights, LayerWeights, MlpWeights, ModelConfig, ModelFactory, Weights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
-    use crate::nn::{Ctx, Inputs};
+    use crate::nn::Inputs;
 
     const T: usize = 4;
     const H: usize = 8;
@@ -74,15 +80,10 @@ mod tests {
         }
     }
 
-    // The forward driver: allocate the per-forward `positions` input, build the
-    // `Ctx` + `Inputs`, then run the model. Mirrors what a worker does on the real
-    // path, so the dry-run allocation sequence matches the real run's.
-    fn build_and_forward(frame: &Frame<'_>, exec: &Executor, spec: ParallelSpec, caps: &Capabilities) -> Result<()> {
+    /// The model's weights, in the persistent arena — allocated once, outside the
+    /// per-forward arena that `measure` sizes.
+    fn weights<'f>(frame: &'f Frame<'_>, spec: ParallelSpec) -> Weights<'f> {
         let c = cfg();
-        let positions = frame.tensor(DType::I32, &[T]);
-        let cx = Ctx { exec, spec, comm: None, capabilities: caps };
-
-        let hidden = frame.tensor(DType::Bf16, &[T, H]);
         let hd = c.decoder.head_dim as usize;
         let qw = QkvPrepare::widths(&c.decoder, spec);
 
@@ -99,13 +100,7 @@ mod tests {
             let mlp = MlpWeights { norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])) };
             layers.push(LayerWeights { attention, mlp });
         }
-        let weights = Weights { layers };
-
-        let model = TinyModel.build(&c, &weights);
-        let inputs = Inputs { positions: positions.as_ref() };
-        let out = model.forward(hidden, frame, &cx, &inputs)?;
-        assert_eq!(&out.desc().shape.dims[..2], &[T, H]);
-        Ok(())
+        Weights { layers }
     }
 
     #[test]
@@ -133,9 +128,28 @@ mod tests {
                 return;
             }
         }
+        let spec = ParallelSpec::single();
+
+        // Weights are persistent — the model is built **once** — so they live in
+        // their own arena, outside the per-forward one `measure` sizes.
+        let mut weights_arena = DeviceArena::with_capacity(real.clone(), 1 << 16).unwrap();
+        let weights_frame = weights_arena.frame();
+        let model = TinyModel.build(&cfg(), &weights(&weights_frame, spec));
+
+        // The one description of a forward: allocate the batch's tensors from the
+        // frame, then run the model. `measure` drives it dry; the real run below
+        // drives it for real — the same closure, so they cannot drift apart.
+        let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
+            let hidden = frame.tensor(DType::Bf16, &[T, H]);
+            let positions = frame.tensor(DType::I32, &[T]);
+            let inputs = Inputs { positions: positions.as_ref() };
+            let out = model.forward(hidden, frame, cx, &inputs)?;
+            assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+            Ok(())
+        };
 
         // 1) Dry run to size the arena.
-        let bytes = measure(&real, ParallelSpec::single(), build_and_forward).unwrap();
+        let bytes = measure(&real, spec, None, &forward).unwrap();
         assert!(bytes > 0, "a non-trivial forward must need some memory");
 
         // 2) Real run in an arena sized exactly to the measurement — must not OOM.
@@ -143,8 +157,8 @@ mod tests {
         let mut arena = DeviceArena::with_capacity(real.clone(), bytes).unwrap();
         {
             let frame = arena.frame();
-            build_and_forward(&frame, &exec, ParallelSpec::single(), real.capabilities())
-                .expect("real run fits the measured capacity");
+            let cx = Ctx { exec: &exec, spec, comm: None, capabilities: real.capabilities() };
+            forward(&frame, &cx).expect("real run fits the measured capacity");
         }
         assert_eq!(arena.high_water(), bytes, "real run's peak matches the dry-run measurement");
     }

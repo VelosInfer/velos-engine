@@ -50,17 +50,24 @@ mod tests {
 
     use std::sync::Arc;
 
-    use hal_api::backend::KernelBackend;
+    use hal_api::backend::{DeviceContext, KernelBackend};
     use hal_api::device::{DeviceId, OpGroup};
     use hal_api::dtype::DType;
+    use hal_api::error::Result;
     use hal_api::ops::collective::{CommId, Communicator};
     use hal_api::ops::position::RopeParams;
+    use hal_api::stream::Stream;
     use hal_api::{Executor, Registry};
 
     use crate::models::{AttentionWeights, LayerWeights, MlpWeights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
     use crate::nn::{Ctx, Inputs, ParallelSpec};
-    use crate::tensor_mem::{DeviceArena, Tensor};
+    use crate::sizing::measure;
+    use crate::tensor_mem::{DeviceArena, Frame};
+
+    /// Tokens and hidden width the tiny model runs at.
+    const T: usize = 4;
+    const H: usize = 8;
 
     /// Records the op name of everything the executor issues, so a test can
     /// prove the post-hook chain sees launches and `prepare` alike.
@@ -236,7 +243,8 @@ mod tests {
     }
 
     /// One tensor-parallel rank: open its own context, join the group (when
-    /// sharded), and run the tiny model forward end-to-end on its shard.
+    /// sharded), size the arena by a dry run of the same forward, then run the
+    /// tiny model end-to-end on its shard in exactly that much memory.
     fn run_rank(
         backend: Arc<dyn KernelBackend>,
         device: DeviceId,
@@ -245,9 +253,6 @@ mod tests {
         comm_id: Option<CommId>,
         gated: bool,
     ) {
-        const T: usize = 4;
-        const H: usize = 8;
-
         let ctx = backend.open(device).expect("open device context");
         // Join the TP group before any other work, so all ranks rendezvous
         // before diverging; `None` on a single card (no collective issued).
@@ -259,87 +264,53 @@ mod tests {
         });
 
         let stream = ctx.default_stream().clone();
+
+        // Weights are persistent — the model is built **once** and reused by the
+        // sizing dry run and the real run — so they live in their own arena,
+        // outside the per-forward one. The positions are batch data, staged here
+        // too: the dry run below cannot stage, since its counting arena has
+        // placeholder pointers.
+        let mut persistent = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let pframe = persistent.frame();
+        let weights = tiny_weights(&pframe, spec, gated, &ctx, &*stream);
+        let positions = pframe.tensor(DType::I32, &[T]);
+        crate::testutil::upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
+        let model = TinyModel.build(&cfg(gated), &weights);
+        assert_eq!(model.n_layers(), cfg(gated).n_layers);
+
+        // The one description of a forward: allocate the batch's tensors from the
+        // frame, then run the model. `measure` drives it dry, the real run drives
+        // it for real — the same closure, so the sizing cannot drift from the run.
+        let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
+            let hidden = frame.tensor(DType::Bf16, &[T, H]);
+            let inputs = Inputs { positions: positions.as_ref() };
+            let out = model.forward(hidden, frame, cx, &inputs)?;
+            assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+            Ok(())
+        };
+
+        // Size the arena by dry-running that forward, then reuse the measurement
+        // — no hand-guessed capacity.
+        let bytes = measure(&ctx, spec, comm.as_deref(), &forward).expect("dry-run sizing of the tiny model");
+        assert!(bytes > 0, "[rank {rank}] a non-trivial forward must need some memory");
+
         let mut exec = Executor::new(ctx.clone(), stream.clone());
         // A post hook proves the forward's whole op stream is observable.
         let counter = Arc::new(OpCounter::default());
         exec.add_post_hook(counter.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
-        let frame = arena.frame();
-
-        let cfg = ModelConfig {
-            n_layers: 3,
-            decoder: DecoderConfig {
-                hidden: H,
-                // 4 * 4 = 16 != hidden(8): the attention head shard is wider than
-                // the residual stream, so the o_proj must map it back down.
-                qo_heads: 4,
-                kv_heads: 2,
-                head_dim: 4,
-                page_size: 16,
-                eps: 1e-6,
-                // Partial rotary: only the first half of each head is rotated.
-                rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
-                attn_output_gate: gated,
-            },
-        };
-        let hd = cfg.decoder.head_dim as usize;
-
-        // bf16 activations and weights, matching the checkpoint's `dtype`. The
-        // weights mirror the model's structure: even layers have attention, odd
-        // ones MLP only; every sub-layer has a pre-norm.
-        let hidden = frame.tensor(DType::Bf16, &[T, H]);
-        let positions = frame.tensor(DType::I32, &[T]);
-        let qw = QkvPrepare::widths(&cfg.decoder, spec);
-
-        let mut norm_ts: Vec<Tensor> = Vec::new();
-        let mut qk_ts: Vec<Tensor> = Vec::new();
-        let mut layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
-            let attention = if l % 2 == 0 {
-                let input_norm = frame.tensor(DType::Bf16, &[H]);
-                let qn = frame.tensor(DType::Bf16, &[hd]);
-                let kn = frame.tensor(DType::Bf16, &[hd]);
-                let a = AttentionWeights {
-                    input_norm: crate::testutil::view(&input_norm),
-                    qkv_proj: crate::testutil::placeholder_fp8_weight(&frame, qw.fused, H),
-                    o_proj: crate::testutil::placeholder_fp8_weight(&frame, H, qw.q_size),
-                    q_norm: crate::testutil::view(&qn),
-                    k_norm: crate::testutil::view(&kn),
-                };
-                norm_ts.push(input_norm);
-                qk_ts.push(qn);
-                qk_ts.push(kn);
-                Some(a)
-            } else {
-                None
-            };
-            let mlp_norm = frame.tensor(DType::Bf16, &[H]);
-            let mlp = MlpWeights { norm: crate::testutil::view(&mlp_norm) };
-            norm_ts.push(mlp_norm);
-            layers.push(LayerWeights { attention, mlp });
+        // Exactly the measured capacity: an under-count would trip the arena's
+        // own OOM assert, so this doubles as a sizing check.
+        let mut arena = DeviceArena::with_capacity(ctx.clone(), bytes).unwrap();
+        {
+            let frame = arena.frame();
+            let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+            forward(&frame, &cx).expect("tiny model runs end-to-end");
         }
-        let weights = Weights { layers };
-
-        // Backend-agnostic seeding: staging + stream copies, no device deref.
-        let input: Vec<f32> = (0..T * H).map(|i| (i as f32 * 0.1).sin()).collect();
-        crate::testutil::upload_bf16(&ctx, &*stream, hidden.ptr(), &input);
-        crate::testutil::upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
-        let ones = vec![1.0f32; H];
-        for w in &norm_ts {
-            crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &ones);
-        }
-        let qk_ones = vec![1.0f32; hd];
-        for w in &qk_ts {
-            crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &qk_ones);
-        }
-
-        let model = TinyModel.build(&cfg, &weights);
-        assert_eq!(model.n_layers(), cfg.n_layers);
-
-        let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
-        let inputs = Inputs { positions: positions.as_ref() };
-        let out = model.forward(hidden, &frame, &cx, &inputs).expect("tiny model runs end-to-end");
-        assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+        assert_eq!(
+            arena.high_water(),
+            bytes,
+            "[rank {rank}] the real run's peak matches the dry-run measurement",
+        );
 
         // The post-hook chain saw the whole op stream, prepare and launches.
         let ops = counter.0.lock().unwrap();
@@ -386,5 +357,68 @@ mod tests {
                 "[rank {rank}] tp>1 issues a real all_reduce: {ops:?}",
             );
         }
+    }
+
+    /// The tiny model's config: 3 layers, and a 4x4 head shard wider than the
+    /// hidden stream (8), so the `o_proj` must map it back down.
+    fn cfg(gated: bool) -> ModelConfig {
+        ModelConfig {
+            n_layers: 3,
+            decoder: DecoderConfig {
+                hidden: H,
+                qo_heads: 4,
+                kv_heads: 2,
+                head_dim: 4,
+                page_size: 16,
+                eps: 1e-6,
+                // Partial rotary: only the first half of each head is rotated.
+                rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
+                attn_output_gate: gated,
+            },
+        }
+    }
+
+    /// The tiny model's weights, in the **persistent** arena (outside the
+    /// per-forward one `measure` sizes), with the norm weights staged. They mirror
+    /// the model's structure: even layers have attention, odd ones MLP only; every
+    /// sub-layer has a pre-norm.
+    fn tiny_weights<'f>(
+        frame: &'f Frame<'_>,
+        spec: ParallelSpec,
+        gated: bool,
+        ctx: &Arc<dyn DeviceContext>,
+        stream: &dyn Stream,
+    ) -> Weights<'f> {
+        let c = cfg(gated);
+        let hd = c.decoder.head_dim as usize;
+        let qw = QkvPrepare::widths(&c.decoder, spec);
+        let ones = vec![1.0f32; H];
+        let qk_ones = vec![1.0f32; hd];
+
+        let mut layers = Vec::with_capacity(c.n_layers);
+        for l in 0..c.n_layers {
+            let attention = if l % 2 == 0 {
+                let input_norm = frame.tensor(DType::Bf16, &[H]);
+                let qn = frame.tensor(DType::Bf16, &[hd]);
+                let kn = frame.tensor(DType::Bf16, &[hd]);
+                crate::testutil::upload_bf16(ctx, stream, input_norm.ptr(), &ones);
+                crate::testutil::upload_bf16(ctx, stream, qn.ptr(), &qk_ones);
+                crate::testutil::upload_bf16(ctx, stream, kn.ptr(), &qk_ones);
+                Some(AttentionWeights {
+                    input_norm: crate::testutil::view(&input_norm),
+                    qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
+                    o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
+                    q_norm: crate::testutil::view(&qn),
+                    k_norm: crate::testutil::view(&kn),
+                })
+            } else {
+                None
+            };
+            let mlp_norm = frame.tensor(DType::Bf16, &[H]);
+            crate::testutil::upload_bf16(ctx, stream, mlp_norm.ptr(), &ones);
+            let mlp = MlpWeights { norm: crate::testutil::view(&mlp_norm) };
+            layers.push(LayerWeights { attention, mlp });
+        }
+        Weights { layers }
     }
 }
