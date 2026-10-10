@@ -61,8 +61,7 @@ mod tests {
 
     use crate::models::{AttentionWeights, LayerWeights, MlpWeights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
-    use crate::nn::{Ctx, Inputs, ParallelSpec};
-    use crate::sizing::measure;
+    use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
 
     /// Tokens the test runs, and the checkpoint's hidden width.
@@ -279,27 +278,54 @@ mod tests {
         assert_eq!(model.n_layers(), cfg(gated).n_layers);
 
         // The one description of a forward: allocate the batch's tensors from the
-        // frame, then run the model. `measure` drives it dry, the real run drives
-        // it for real — the same closure, so the sizing cannot drift from the run.
+        // frame, then run the model. The same closure runs both passes below —
+        // once with the executor in sizing mode, once for real — so the sizing
+        // cannot drift from the run.
         let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
             let hidden = frame.tensor(DType::Bf16, &[T, H]);
-            let inputs = Inputs { positions: positions.as_ref() };
-            let out = model.forward(hidden, frame, cx, &inputs)?;
-            assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
-            Ok(())
+            // The engine builds this batch's paged-attention state once (the
+            // ragged metadata + the prefill plan, both shared by every attention
+            // layer) and threads it in via `Inputs`.
+            let batch = ForwardBatch::stub_single_request(frame, cx, &cfg(gated).decoder, positions.as_ref(), T)?;
+            batch.with_inputs(cx, |inputs| {
+                let out = model.forward(hidden, frame, cx, inputs)?;
+                assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+                Ok(())
+            })
         };
 
-        // Size the arena by dry-running that forward, then reuse the measurement
-        // — no hand-guessed capacity.
-        let bytes = measure(&ctx, spec, comm.as_deref(), &forward).expect("dry-run sizing of the tiny model");
-        assert!(bytes > 0, "[rank {rank}] a non-trivial forward must need some memory");
-
+        // One executor drives both passes; its sizing switch is flipped between
+        // them. The measurement and the real run therefore issue through the very
+        // same executor (and the same hooks), which is what keeps them from
+        // drifting apart — and the caller, not a wrapper, decides when each pass
+        // runs and what arena it runs against.
         let mut exec = Executor::new(ctx.clone(), stream.clone());
-        // A post hook proves the forward's whole op stream is observable.
+        // A post hook proves the real pass's whole op stream is observable. Sizing
+        // vetoes each op before the post chain, so the counter records only the
+        // real pass.
         let counter = Arc::new(OpCounter::default());
         exec.add_post_hook(counter.clone());
-        // Exactly the measured capacity: an under-count would trip the arena's
-        // own OOM assert, so this doubles as a sizing check.
+
+        // Pass 1 — size the arena: flip to sizing mode and dry-run the forward
+        // against a counting allocator. Every op is a no-op (shapes and workspace
+        // sizes are still computed), so the counting arena's placeholder pointers
+        // are never dereferenced; its high-water is the capacity the real run needs.
+        exec.set_sizing(true);
+        let bytes = {
+            let mut counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
+            {
+                let frame = counting.frame();
+                let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+                forward(&frame, &cx).expect("dry-run sizing of the tiny model");
+            }
+            counting.high_water()
+        };
+        assert!(bytes > 0, "[rank {rank}] a non-trivial forward must need some memory");
+
+        // Pass 2 — the real run: flip sizing off and run the same forward in an
+        // arena sized exactly to the measurement. An under-count would trip the
+        // arena's own OOM assert, so this doubles as a sizing check.
+        exec.set_sizing(false);
         let mut arena = DeviceArena::with_capacity(ctx.clone(), bytes).unwrap();
         {
             let frame = arena.frame();

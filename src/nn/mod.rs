@@ -10,10 +10,16 @@
 //!   factory stacks.
 
 pub mod blocks;
+mod batch;
+mod kv_meta;
 mod model;
 mod module;
 mod parallel;
+mod prefill_plan;
 
+pub use batch::ForwardBatch;
+pub use kv_meta::KvMeta;
 pub use model::Model;
 pub use module::{Ctx, Inputs, Module};
 pub use parallel::ParallelSpec;
+pub use prefill_plan::PrefillPlan;

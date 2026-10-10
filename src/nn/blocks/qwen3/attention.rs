@@ -6,12 +6,8 @@
 
 use core::marker::PhantomData;
 
-use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::memory::Workspace;
-use hal_api::ops::attention::{
-    KvLayout, PagedAttnWorkspace, PagedPrefillData, PagedPrefillShape, PagedRagged,
-};
+use hal_api::ops::attention::PagedPrefillData;
 use hal_api::tensor::TensorRef;
 
 use crate::nn::blocks::{all_reduce, linear, rms_norm, AttentionWeights, DecoderConfig, QkvPrepare};
@@ -63,49 +59,24 @@ impl Module for Qwen3Attention<'_> {
         let local_qo = ctx.spec.shard(cfg.qo_heads as usize);
         let local_kv = ctx.spec.shard(cfg.kv_heads as usize);
 
-        // A single-request, single-page prefill: the current tokens are their
-        // own KV (no cross-request cache), so `k`/`v` are addressed as a
-        // one-page `Nhd` cache — page stride 0, then the packed slot / kv-head
-        // strides of `[tokens, kv_heads, head_dim]`.
-        let num_pages = 1usize;
-        let shape = PagedPrefillShape {
-            total_qo_rows: tokens as u32,
-            batch_size: 1,
-            num_qo_heads: local_qo as u32,
-            num_kv_heads: local_kv as u32,
-            head_dim: cfg.head_dim,
-            page_size: cfg.page_size,
-            causal: true,
-        };
-        let qo_host = [0i32, tokens as i32];
-        let kvp_host = [0i32, num_pages as i32];
-        let qo_indptr = frame.tensor(DType::I32, &[2]);
-        let page_indptr = frame.tensor(DType::I32, &[2]);
-        let page_indices = frame.tensor(DType::I32, &[num_pages]);
-        let last_page_len = frame.tensor(DType::I32, &[1]);
-        let ragged = PagedRagged {
-            qo_indptr_host: &qo_host,
-            kv_page_indptr_host: &kvp_host,
-            qo_indptr: qo_indptr.ptr(),
-            page_indptr: page_indptr.ptr(),
-            page_indices: page_indices.ptr(),
-            last_page_len: last_page_len.ptr(),
-            page_size: cfg.page_size,
-            layout: KvLayout::Nhd,
-        };
-        // Query the backend for the persistent scratch this shape needs, then
-        // allocate it from the arena — so the sizing pass counts it too.
-        let sizes = ctx.exec.prepare_paged_prefill_workspace_size(&shape, &ragged)?;
-        let di = frame.tensor(DType::U8, &[sizes.device_int_bytes]);
-        let df = frame.tensor(DType::U8, &[sizes.device_float_bytes]);
-        let hi = frame.tensor(DType::U8, &[sizes.host_int_bytes]);
-        let ws = PagedAttnWorkspace {
-            device_int: Workspace { ptr: di.ptr(), size: sizes.device_int_bytes, lifetime: PhantomData },
-            device_float: Workspace { ptr: df.ptr(), size: sizes.device_float_bytes, lifetime: PhantomData },
-            host_int: Workspace { ptr: hi.ptr(), size: sizes.host_int_bytes, lifetime: PhantomData },
-        };
-        // Handle only; the plan's LaunchInfo (variant/timing) is unused here.
-        let (prepared, _) = ctx.exec.prepare_paged_prefill(&shape, &ragged, ws)?;
+        // The paged-prefill plan — the scheduler handle plus the batch shape it
+        // was planned for — is built once per forward by the engine and threaded
+        // in through `inputs` (see `PrefillPlan`): both the ragged batch state and
+        // the per-rank attention shape are identical for every attention layer in
+        // a homogeneous model, so there is nothing per-layer to prepare here. This
+        // sub-layer only reads the plan and launches against it.
+        //
+        // The backend's `ShapeFingerprint` guards row/page counts but not head
+        // counts, so this assert catches a plan prepared for a different attention
+        // shape than this layer's — i.e. a model that should have one plan per
+        // distinct shape handing a layer the wrong one.
+        let ragged = &inputs.ragged;
+        let shape = &inputs.prefill_shape;
+        debug_assert_eq!(
+            (shape.num_qo_heads, shape.num_kv_heads, shape.head_dim, shape.page_size),
+            (local_qo as u32, local_kv as u32, cfg.head_dim, cfg.page_size),
+            "prefill plan prepared for a different attention shape than this layer's",
+        );
 
         // Attention writes this rank's head shard `[tokens, local_qo * head_dim]`;
         // the fused projection's output width is independent of `hidden`.
@@ -123,7 +94,7 @@ impl Module for Qwen3Attention<'_> {
             lse: None,
             sm_scale: 0.0,
         };
-        ctx.exec.paged_prefill(&shape, &ragged, &data, &prepared)?;
+        ctx.exec.paged_prefill(shape, ragged, &data, inputs.prefill)?;
         drop(data); // release the &mut borrow of `attn`
 
         // Gated attention (Qwen3-Next): `attn_out ⊙ σ(gate)`, at the head-shard

@@ -3,9 +3,10 @@
 //! `hal_api::Executor` directly — there is no per-op wrapper layer.
 
 use hal_api::error::Result;
+use hal_api::ops::attention::{PagedPrefillShape, PagedRagged};
 use hal_api::ops::collective::Communicator;
 use hal_api::tensor::TensorRef;
-use hal_api::{Capabilities, Executor};
+use hal_api::{Capabilities, Executor, PreparedAttn};
 
 use crate::tensor_mem::{Frame, Tensor};
 
@@ -32,13 +33,29 @@ pub struct Ctx<'c> {
 }
 
 /// The **per-forward** inputs — the batch's runtime data, distinct from the
-/// ambient [`Ctx`]. Grows with the model (attention mask, KV metadata, …); the
-/// buffers live in the per-forward frame.
+/// ambient [`Ctx`]: the token positions and the paged-attention ragged
+/// metadata. Grows with the model (attention mask, …); the buffers live in the
+/// per-forward frame.
 pub struct Inputs<'i> {
     /// `[tokens]` `i32` absolute position of each token — the `positions` arg
     /// SGLang threads into `forward_prepare_native`, consumed by the attention
     /// layer's RoPE launch.
     pub positions: TensorRef<'i>,
+    /// This forward's paged-prefill ragged metadata — the `indptr` arrays and
+    /// block table (host + device copies). Built once per forward by the engine
+    /// (see [`KvMeta`](super::KvMeta)) and shared by every attention layer,
+    /// which only reads it; this is the borrowed view it hands them.
+    pub ragged: PagedRagged<'i>,
+    /// The per-rank attention shape the [`prefill`](Self::prefill) handle was
+    /// prepared for. Carried so the launch passes the exact shape the scheduler
+    /// planned, and so each attention layer reads one source of truth for its
+    /// head-shard counts rather than recomputing them.
+    pub prefill_shape: PagedPrefillShape,
+    /// This forward's paged-prefill plan handle — the scheduler's work partition,
+    /// built once per forward (see [`PrefillPlan`](super::PrefillPlan)) and reused
+    /// by every attention launch while the batch shape is unchanged. Borrowed, so
+    /// the plan it came from must outlive the forward that reads it.
+    pub prefill: &'i PreparedAttn<'i>,
 }
 
 /// A composable sub-block (attention / MLP / MoE / …). One imperative `forward`

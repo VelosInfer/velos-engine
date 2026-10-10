@@ -1,3 +1,9 @@
+# Standalone workspace root: `velos-engine` is its own package and is not a
+# member of any parent workspace. Without this, Cargo walks up the directory
+# tree and (incorrectly) tries to attach this package to an unrelated manifest
+# found higher up (e.g. a stray `~/Cargo.toml`).
+[workspace]
+
 [package]
 name = "velos-infer"
 version = "0.1.0"
