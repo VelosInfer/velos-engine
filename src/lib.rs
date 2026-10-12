@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use hal_api::Registry;
 
+pub mod kv_cache;
 pub mod models;
 pub mod nn;
 pub mod sizing;
