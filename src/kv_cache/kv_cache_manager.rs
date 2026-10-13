@@ -8,7 +8,7 @@
 use hal_api::error::Result;
 
 use super::cache_spec::Page;
-use super::kv_cache_pool::{MemBacking, KvCachePool};
+use super::kv_cache_pool::KvCachePool;
 
 /// One sequence's cache state — its (sequence × type) progress, in two
 /// truths:
@@ -46,17 +46,18 @@ impl KvPageTable {
 }
 
 /// The model's KV cache: the type table IS the pool list — one
-/// [`KvCachePool`] per cache type, each with its own reservation; physical
-/// interchanges through the shared backing. The manager holds the
-/// per-sequence states and (future) prefix-cache state; it knows no type
-/// and no family — see [`KvPageTable`] for why the state needs neither.
+/// [`KvCachePool`] per cache type, each owning its `VmmManager` (all against the
+/// same device context's VMM — that sharing is the cross-type physical
+/// interchange). The manager holds the per-sequence states and (future)
+/// prefix-cache state; it knows no type and no family — see [`KvPageTable`]
+/// for why the state needs neither.
 pub struct KvCacheManager {
     pools: Vec<KvCachePool>,
 }
 
 impl KvCacheManager {
     /// Assembles the model's type table; each pool was built with its spec
-    /// and its own reservation against the shared backing.
+    /// and its own `VmmManager` (same device context, separate reservations).
     pub fn new(pools: Vec<KvCachePool>) -> Self {
         todo!("interface review pending")
     }
@@ -92,9 +93,28 @@ impl KvCacheManager {
     ///
     /// Extension points reserved here: prefix-cache hits (ref++ into the
     /// owned list instead of allocating — same site); rolling-family
-    /// boundary checkpoints — a step-5 POLICY read of `pool.family()`,
-    /// which does not shape the state.
-    pub fn reserve(&mut self, state: &mut KvPageTable, backing: &mut dyn MemBacking, n: usize) -> Result<()> {
+    /// boundary checkpoints — a step-5 POLICY need; with `family()` removed
+    /// (zero consumers after the family-blind refactor) that is the
+    /// sanctioned explicit trait extension, not a reason to keep a dead
+    /// read now.
+    pub fn reserve(&mut self, state: &mut KvPageTable, n: usize) -> Result<()> {
+        todo!("interface review pending")
+    }
+
+    /// Returns a finished sequence's pages to the pools — the counterpart of
+    /// [`Self::reserve`], and exactly as family-blind: one uniform loop
+    /// (each pool's owned list → `pool.free`), no match anywhere. Pure
+    /// accounting on the fast path (page refs −−, unit acquires returned via
+    /// `vmm.release`); reclaiming the freed physical is the scheduler's
+    /// separate [`Self::reclaim`](KvCachePool::reclaim) call, paced by its
+    /// own policy. After this the table holds zero tokens and no pages.
+    ///
+    /// Extension points reserved (same sites as `reserve`): the ROLLING
+    /// family's boundary checkpoint is step-5 POLICY that must run BEFORE
+    /// release (releasing without checkpointing loses the window history);
+    /// a prefix-cache hit takes the other exit — the tree node acquires
+    /// (`ensure` + ref++) instead of the pages being freed.
+    pub fn release(&mut self, state: &mut KvPageTable) {
         todo!("interface review pending")
     }
 }

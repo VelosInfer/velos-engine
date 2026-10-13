@@ -10,76 +10,98 @@ use std::sync::Arc;
 
 use hal_api::error::Result;
 
-use super::cache_spec::{CacheSpec, Family, LayoutKind, PartSpec, Page};
+use super::cache_spec::{CacheSpec, LayoutKind, PartSpec, Page};
+use super::vmm::VmmManager;
 
-/// The step-1 physical contract (review stand-in; the real adapter wraps
-/// `hal_api::memory::VirtualMemory` and replaces this trait without touching
-/// anything above): reserve address space once, commit/unmap fixed-size
-/// MappingUnits on a grid.
+/// The kernel-addressing facts for one (layer, part) — UNIFORM across
+/// arrangements, so the ModelRunner composes operands without branching on
+/// the arrangement:
 ///
-/// One backing is shared by every pool of the model — that sharing IS the
-/// cross-type physical interchange: a unit an empty pool unmapped becomes
-/// available to any other pool's next commit.
-pub trait MemBacking {
-    /// Reserves `bytes` of address space; returns the byte range granted.
-    /// The base never moves for the pool's whole lifetime.
-    fn reserve(&mut self, bytes: usize) -> Result<Range<usize>>;
-    /// Commits a MappingUnit at a granularity-aligned grid offset.
-    /// A refusal is a RECOVERABLE error (the caller evicts and retries).
-    fn commit(&mut self, offset: usize, bytes: usize) -> Result<()>;
-    /// Unmaps a fully-empty MappingUnit, returning its physical.
-    fn unmap(&mut self, offset: usize, bytes: usize) -> Result<()>;
-    /// The device granularity — unit sizes must be its multiple.
-    fn granularity(&self) -> usize;
+/// `addr = base + offset + page × page_stride + in-page bytes`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Operand {
+    /// The part's base within the reservation — LayerMajor: its region
+    /// base; TokenMajor: its offset inside one page's record.
+    pub offset: usize,
+    /// This part's page-to-page stride — LayerMajor: the region stride;
+    /// TokenMajor: the record size.
+    pub page_stride: usize,
 }
 
-/// Byte spans of every (layer, part), built ONCE at construction from the
-/// spec's composition and [`LayoutKind`]; runtime is table lookups only.
-/// Each region's stride covers ONE PAGE of that part (`units_per_page`
-/// semantic units packed together — the NHD `[pages, page_tokens, heads,
-/// head_dim]` shape).
-///
-/// - **LayerMajor**: each (layer, part) is a contiguous region of
-///   `capacity × stride` bytes, ordered layer 0's parts, layer 1's, ...;
-///   the kernel's per-layer operand is `base + region_offset(l, p)` and
-///   the token stride is `units_per_page × part bytes` (NHD-natural);
-/// - **TokenMajor**: all of one page's (layer, part) pieces are contiguous
-///   in a record; records back to back — one contiguous extent per page
-///   (single-range swap/evict); the kernel's page stride becomes
-///   `page_bytes` (non-standard — see the pending GPU-verification item).
-pub struct Layout {
-    /// Region per (layer, part), in layout order.
-    regions: Vec<Region>,
-    /// One page's total bytes across all layers and parts (padding included).
-    /// LayerMajor: Σ region strides; TokenMajor: the record size.
-    page_bytes: usize,
-    /// The arrangement this layout was built for.
+/// How pages deploy across the reservation — ONE implementation per
+/// arrangement; the concrete type IS the layout kind (the CacheSpec
+/// principle applied to geometry: all differences below this trait, the
+/// pool and its callers stay branch-free). Built ONCE at construction from
+/// the spec's composition; runtime is table lookups and derived views.
+pub trait Layout: Send + Sync {
+    /// One page's total bytes across all layers and parts (padding
+    /// included) — the pool's accounting unit.
+    fn page_bytes(&self) -> usize;
+
+    /// Page `q`'s deployment view: the VA ranges its data occupies — the
+    /// management/transfer interface (`ensure`, `prewarm`, future swap).
+    /// LayerMajor returns one slice per region (the scatter list); a
+    /// single-element return IS the contiguous case (TokenMajor's page is
+    /// one record) — consumers' single-copy fast path is just
+    /// `len() == 1`, no variant to match on.
+    fn slices(&self, page: Page) -> Vec<Range<usize>>;
+
+    /// The addressing facts for one (layer, part) (see [`Operand`]) — what
+    /// the ModelRunner composes kernel operands from.
+    fn operand(&self, layer: usize, part: usize) -> Operand;
+}
+
+/// Builds the arrangement the spec declares — the ONE dispatch (construction
+/// time only); from here on everything is trait calls with no branch.
+pub fn build_layout(
     kind: LayoutKind,
+    layers: usize,
+    parts: &[PartSpec],
+    units_per_page: usize,
+    capacity_pages: usize,
+) -> Arc<dyn Layout> {
+    match kind {
+        LayoutKind::LayerMajor => {
+            Arc::new(LayerMajorLayout::new(layers, parts, units_per_page, capacity_pages))
+        }
+        LayoutKind::TokenMajor => {
+            Arc::new(TokenMajorLayout::new(layers, parts, units_per_page, capacity_pages))
+        }
+    }
+}
+
+/// Layer-major deployment: each (layer, part) is a contiguous region of
+/// `capacity × stride` bytes, layer 0's parts first, layer 1's, ... — the
+/// kernel-ecosystem default (per-layer operands are NHD-natural;
+/// FlashInfer-native). Pages cut VERTICALLY: page q's data is one
+/// `stride`-byte slice inside EVERY region, so `slices` returns the
+/// scatter list (one range per region).
+pub struct LayerMajorLayout {
+    /// One region per (layer, part), in layout order.
+    regions: Vec<Region>,
+    /// Σ region strides — one page's total bytes.
+    page_bytes: usize,
 }
 
 /// One (layer, part) region of the reservation.
 struct Region {
-    layer: usize,
-    part: usize,
-    /// Region base within the reservation (LayerMajor), or the part's offset
-    /// within one page's record (TokenMajor).
+    /// Region base within the reservation.
     offset: usize,
-    /// Bytes per page in this region: `align_up(units_per_page × unit
+    /// Bytes per page in this region: `align_up(units_per_page × part
     /// bytes)` — units packed CONTIGUOUSLY (unpadded) inside the page,
     /// padding only at the page level. This makes the in-page token stride
     /// exactly `kv_heads × head_dim` (NHD-natural), so the kernel strides
     /// derived from this table (`page = stride/elem`, `token =
     /// stride/units_per_page/elem`) match the shape-derived ones from the
-    /// spec; the region stays the byte-truth authority either way.
+    /// spec.
     stride: usize,
 }
 
-impl Layout {
-    /// Builds the arrangement the spec asks for, from one semantic unit's
-    /// parts replicated across `layers` and packed `units_per_page` per page
-    /// (all layers homogeneous — see [`CacheSpecCore`]).
-    pub fn build(
-        kind: LayoutKind,
+impl LayerMajorLayout {
+    /// From one semantic unit's `parts` replicated across `layers`, packed
+    /// `units_per_page` per page (all layers homogeneous — see
+    /// [`CacheSpecCore`]).
+    pub fn new(
         layers: usize,
         parts: &[PartSpec],
         units_per_page: usize,
@@ -87,95 +109,151 @@ impl Layout {
     ) -> Self {
         todo!("interface review pending")
     }
+}
 
-    /// The arrangement this layout was built for.
-    pub fn kind(&self) -> LayoutKind {
+impl Layout for LayerMajorLayout {
+    fn page_bytes(&self) -> usize {
         todo!("interface review pending")
     }
 
-    /// One page's total bytes across all layers and parts (padding included)
-    /// — the pool's physical-accounting unit.
-    pub fn page_bytes(&self) -> usize {
+    /// One `stride`-byte slice per region, at `offset + q × stride` — the
+    /// scatter list (pages cut vertically through every region).
+    fn slices(&self, page: Page) -> Vec<Range<usize>> {
         todo!("interface review pending")
     }
 
-    /// Byte offset of one (layer, part) — the kernel operand base is
-    /// `reservation_base + region_offset(layer, part)` under either
-    /// arrangement (LayerMajor: a region base; TokenMajor: the in-record
-    /// offset, with page addressing at `page_bytes` stride).
-    pub fn region_offset(&self, layer: usize, part: usize) -> usize {
+    /// `(offset, stride)` straight from the region table.
+    fn operand(&self, layer: usize, part: usize) -> Operand {
         todo!("interface review pending")
     }
 }
 
-/// State of one MappingUnit grid cell — the physical-side ledger.
-///
-/// The index is the unit's grid position (`offset ÷ unit_bytes`); the array
-/// is fixed-length at init (reservation ÷ unit_bytes cells — capacity,
-/// page_bytes and unit_bytes are all init-fixed), so lookups are O(1) and
-/// the order is the grid order. `Mapped` with `live == 0` is the reclaim
-/// candidate; units with live entries are never unmapped (回收钉扎).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum UnitState {
-    /// No physical committed at this grid offset.
-    Unmapped,
-    /// Physical committed; `live` = allocated pages touching this unit.
-    Mapped { live: u32 },
+/// Token-major deployment: one page = ONE contiguous record holding all of
+/// its (layer, part) slices, records back to back — `slices` returns a
+/// single range (the single-copy swap/evict path). The kernel's page
+/// stride becomes `page_bytes` (non-standard token/page strides — the
+/// pending GPU-verification item of `kv-cache-options.md`).
+pub struct TokenMajorLayout {
+    /// Each (layer, part)'s offset inside one page's record, in layout
+    /// order. (`capacity` is LayerMajor's concern — region SIZES — and is
+    /// accepted only for constructor uniformity.)
+    offsets: Vec<usize>,
+    /// The record size — one page, and the page-to-page stride of every
+    /// part.
+    page_bytes: usize,
 }
 
-/// State of one page (the pool's internal bookkeeping).
+impl TokenMajorLayout {
+    /// From one semantic unit's `parts` replicated across `layers`, packed
+    /// `units_per_page` per record.
+    pub fn new(
+        layers: usize,
+        parts: &[PartSpec],
+        units_per_page: usize,
+        _capacity_pages: usize,
+    ) -> Self {
+        todo!("interface review pending")
+    }
+}
+
+impl Layout for TokenMajorLayout {
+    fn page_bytes(&self) -> usize {
+        todo!("interface review pending")
+    }
+
+    /// A single range — `[q × page_bytes, (q + 1) × page_bytes)`: the page
+    /// IS one record (the single-copy path is the one-element return).
+    fn slices(&self, page: Page) -> Vec<Range<usize>> {
+        todo!("interface review pending")
+    }
+
+    /// `(in-record offset, page_bytes)` for every part.
+    fn operand(&self, layer: usize, part: usize) -> Operand {
+        todo!("interface review pending")
+    }
+}
+
+/// State of one page IN CIRCULATION (the pool's internal bookkeeping) — page
+/// state AND the free list in ONE structure: the free chain is threaded
+/// through this array itself (an intrusive list — `Free { next }`), so "in
+/// the free list" and "state is Free" are the same fact and cannot disagree.
+/// Pages not yet in circulation are NOT a state — they are the suffix beyond
+/// the `activated` cursor (activation is in-order and never returns, so one
+/// integer says everything the old `Unbacked` variant said).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PageState {
-    /// No MappingUnit backing.
-    Unbacked,
-    /// Backed and free to hand out.
-    Free,
-    /// Handed out.
-    Allocated,
+    /// In the free chain; `next` = the next free page, [`FREE_NIL`] ends the
+    /// chain. Push/pop are O(1) head operations — LIFO, the pending
+    /// confirmation of design step 3.
+    Free { next: Page },
+    /// Handed out; `refs` = holders. TWO kinds of holders exist — an owning
+    /// sequence's page table AND/OR a prefix-cache tree node — the pool
+    /// counts, it does not care who. Every holder also holds its units
+    /// through the vmm's acquire protocol (see [`VmmManager::ensure`]);
+    /// page-level and unit-level counting are two aggregations of the same
+    /// holder events, answering different questions.
+    Allocated { refs: u32 },
 }
 
-/// The per-type pool: owns one reservation, hands out pages, commits
-/// MappingUnits on demand. All type differences enter ONLY through
-/// `spec` — the pool contains no branch on cache kind. The page is the
-/// pool's allocation/accounting unit (`page_bytes` of physical per page);
-/// driver-facing commits still batch at granularity multiples — pages
-/// live INSIDE MappingUnits (compressed pages are sub-granularity).
+/// The free-chain terminator — `Page` is a bare `u32` (no niche for
+/// `Option`), so the chain ends with a sentinel instead.
+pub(crate) const FREE_NIL: Page = u32::MAX;
+
+/// The per-type pool: owns its physical layer (one [`VmmManager`]), hands out
+/// pages. All type differences enter ONLY through `spec` — the pool contains
+/// no branch on cache kind. The page is the pool's allocation/accounting unit
+/// (`page_bytes` per page); the pool speaks ONLY page/VA language — which
+/// MappingUnits cover a growth step is the vmm's business (pages live INSIDE
+/// units; compressed pages are sub-granularity).
 pub struct KvCachePool {
     /// The spec handle: the ONLY place type differences enter. Cloned out
     /// to whoever derives facts (an owned Arc — no borrow conflicts).
     pub(crate) spec: Arc<dyn CacheSpec>,
     /// Construction-time interpretation of `spec.parts()` + `page_tokens` —
-    /// runtime is lookups.
-    pub(crate) layout: Layout,
-    /// VA capacity in pages (the hard cap; the reservation derives from it).
+    /// the deployment descriptor (one impl per arrangement). Cloned out to
+    /// whoever composes kernel operands, like the spec handle.
+    pub(crate) layout: Arc<dyn Layout>,
+    /// Page capacity = `va_bytes / page_bytes`, DERIVED at construction (the
+    /// VA reservation is the input; this is the output — one knob, no
+    /// consistency constraint to violate).
     pub(crate) capacity: usize,
-    /// Bytes per page (layout-derived) — the pool's physical-accounting
-    /// unit; NOT the driver commit granularity (that is `unit_bytes`).
+    /// Bytes per page (layout-derived) — the pool's accounting unit; NOT the
+    /// driver commit granularity (that is the vmm's MappingUnit).
     pub(crate) page_bytes: usize,
-    /// MappingUnit size: granularity-multiple, init-fixed (design step 1) —
-    /// the driver-facing commit granularity; pages pack inside units.
-    pub(crate) unit_bytes: usize,
-    /// Pages per growth step: every region gains ≥ 1 unit.
+    /// Pages per growth step: one `ensure` per step — how many pages become
+    /// usable at once (the vmm maps the whole units covering them).
     pub(crate) growth_pages: usize,
-    /// VA range granted by the backing; the base never moves.
-    pub(crate) reservation: Range<usize>,
-    /// Physical-side ledger: one grid cell per MappingUnit, indexed by grid
-    /// position (fixed length, O(1) lookups) — see [`UnitState`].
-    pub(crate) units: Vec<UnitState>,
-    /// Per-page state; index == page id.
+    /// The pool's physical layer — own reservation, own unit grid. All
+    /// pools' vmms wrap the same `DeviceContext`; that sharing is the
+    /// cross-type physical interchange.
+    pub(crate) vmm: VmmManager,
+    /// Per-page state; index == page id, meaningful only below `activated`.
+    /// The free chain is threaded through it (see [`PageState`]) — there is
+    /// no separate free list.
     pub(crate) state: Vec<PageState>,
-    /// LIFO free stack (design step 3, pending confirmation).
-    pub(crate) free: Vec<Page>,
+    /// The activation cursor — a plain bump: `[0, activated)` is in
+    /// circulation (Free in the chain or Allocated), `[activated, capacity)`
+    /// is virgin. Growth activates the next `growth_pages` batch in order
+    /// (state written + chain head-insert); activation never returns, so
+    /// this one integer replaces the old `Unbacked` variant entirely.
+    pub(crate) activated: usize,
+    /// Head of the free chain ([`FREE_NIL`] = empty) — the only free-list
+    /// state outside `state`.
+    pub(crate) free_head: Page,
+    /// Free-chain length (a chain cannot be counted in O(1)).
+    pub(crate) free_count: usize,
     /// Handed-out page count.
     pub(crate) allocated: usize,
 }
 
 impl KvCachePool {
-    /// Reserves the pool's whole address space and prepares it empty: no
-    /// physical is committed until the first `alloc`. Builds the layout
-    /// from the spec (`parts` packed `page_tokens/ratio` per page) and
-    /// derives the reservation from `capacity_pages × page_bytes`.
-    pub fn new(spec: Arc<dyn CacheSpec>, capacity_pages: usize, backing: &mut dyn MemBacking) -> Result<Self> {
+    /// Assembles the pool around its already-built physical layer: builds
+    /// the layout from the spec (`parts` packed `page_tokens/ratio` per
+    /// page), derives capacity as `vmm.va_bytes() / page_bytes` (floored),
+    /// starts with nothing in circulation (`activated == 0`, chain empty);
+    /// eager physical warm-up is a separate, optional [`Self::prewarm`]
+    /// call — nothing is handed out until the first `alloc`.
+    pub fn new(spec: Arc<dyn CacheSpec>, vmm: VmmManager) -> Result<Self> {
         todo!("interface review pending")
     }
 
@@ -193,19 +271,15 @@ impl KvCachePool {
         todo!("interface review pending")
     }
 
-    /// The family, for the manager's ledger dispatch — delegated to the
-    /// spec's derived read (like [`Self::pages_for`]: no type branch here).
-    pub fn family(&self) -> Family {
-        todo!("interface review pending")
-    }
-
-    /// Reservation base — the address every kernel operand derives from.
+    /// Reservation base (absolute device VA) — the address every kernel
+    /// operand derives from; delegated to the vmm.
     pub fn base(&self) -> usize {
         todo!("interface review pending")
     }
 
-    /// The construction-time layout (page bytes, region offsets).
-    pub fn layout(&self) -> &Layout {
+    /// The deployment descriptor, cloned out to whoever composes kernel
+    /// operands (an owned Arc — no borrow conflicts).
+    pub fn layout(&self) -> Arc<dyn Layout> {
         todo!("interface review pending")
     }
 
@@ -219,39 +293,62 @@ impl KvCachePool {
         todo!("interface review pending")
     }
 
-    /// Backed, unallocated page count.
+    /// Unallocated pages in circulation (the free list's length — backing
+    /// underneath is the vmm's business, invisible here).
     pub fn num_free(&self) -> usize {
         todo!("interface review pending")
     }
 
-    /// Live MappingUnit count.
-    pub fn num_units(&self) -> usize {
-        todo!("interface review pending")
-    }
-
-    /// Hands out `count` pages. Pure accounting on the fast path (free-list
-    /// pops + live counts); MappingUnits are committed only when the list
-    /// runs dry. The pool does not know or care WHY the caller wants them.
+    /// Hands out `count` pages, each with `refs = 1` and one `ensure`
+    /// acquire on its unit set (reuse and activation alike — the vmm maps
+    /// what is missing and +1's every intersecting unit). Pure accounting on
+    /// the fast path; the pool does not know or care WHY the caller wants
+    /// them.
     ///
     /// `Err(OutOfMemory)` is recoverable with two meanings the caller
     /// distinguishes by retrying: the backend refused more physical (evict
     /// and retry) or the page capacity is exhausted (only a rebuild with a
-    /// larger capacity helps).
-    pub fn alloc(&mut self, count: usize, backing: &mut dyn MemBacking) -> Result<Vec<Page>> {
+    /// larger reservation helps).
+    pub fn alloc(&mut self, count: usize) -> Result<Vec<Page>> {
         todo!("interface review pending")
     }
 
-    /// Returns pages to the free list — pure accounting, zero driver calls.
-    /// Double free panics loudly.
+    /// Decrements each page's refcount and returns its holder's acquire to
+    /// the vmm (`release` on the page's unit set) — pure accounting, zero
+    /// driver calls. A page returns to the free list only at ZERO (a
+    /// prefix-shared page just loses one holder); decrementing an
+    /// unallocated page panics loudly. A unit whose count reaches zero is a
+    /// reclaim candidate — the sweep itself is [`Self::reclaim`],
+    /// scheduler-paced. The prefix-hit path (ref++ + `ensure`, not alloc) is
+    /// the step-5 extension point — it arrives with the prefix cache, not
+    /// before.
     pub fn free(&mut self, pages: &[Page]) {
         todo!("interface review pending")
     }
 
-    /// Returns the physical of every fully-empty unit (the step-1 reclaim
-    /// primitive). Caller contract: no enqueued-but-unfinished kernel may
-    /// still read the freed entries — call at a step boundary with the
-    /// stream drained; frequency/anti-thrash policy is the scheduler's.
-    pub fn reclaim(&mut self, backing: &mut dyn MemBacking) -> Result<usize> {
+    /// Returns up to `target_bytes` of this pool's physical to the device —
+    /// pure delegation to `vmm.reclaim`, which sweeps the zero-ref units
+    /// (the step-1 reclaim primitive). Caller contract: no
+    /// enqueued-but-unfinished kernel may still read a swept unit — call at
+    /// a step boundary with the stream drained; frequency/anti-thrash policy
+    /// is the scheduler's.
+    pub fn reclaim(&mut self, target_bytes: usize) -> Result<usize> {
+        todo!("interface review pending")
+    }
+
+    /// Pre-warms the physical for the first `physical_budget / page_bytes`
+    /// pages WITHOUT touching pool state: `premap`s the VA those pages will
+    /// touch, derived from the deployment descriptor's `operand` table
+    /// (`offset + page × page_stride`) — scattered stripes under LayerMajor
+    /// (pages cut vertically: the early-use VA is the HEAD of every region,
+    /// NOT a contiguous prefix, which would land entirely in layer 0), one
+    /// contiguous prefix under TokenMajor. No pages are activated, no refs
+    /// are taken; the first `alloc`s `ensure` simply finds the units
+    /// already mapped (+1 only, zero driver calls). Returns the bytes
+    /// actually pre-warmed (the page count clamped by `capacity`). Eager
+    /// warm-up of the first working set — an engine startup choice,
+    /// distinct from lazy growth.
+    pub fn prewarm(&mut self, physical_budget: usize) -> Result<usize> {
         todo!("interface review pending")
     }
 }

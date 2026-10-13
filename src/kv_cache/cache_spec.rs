@@ -35,6 +35,10 @@ pub struct PartSpec {
 /// The inventory (one layer's `parts`, replicated across `layers`) is the
 /// same either way; only the offset arithmetic differs, so this is a plain
 /// field on the spec, not a family behaviour.
+///
+/// This is the SPEC-side DECLARATION; pool construction maps it to the
+/// runtime deployment descriptor (`Arc<dyn Layout>`, one implementation per
+/// kind — see `build_layout`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LayoutKind {
     /// Each (layer, part) is a contiguous region of `capacity × stride`
@@ -112,21 +116,6 @@ impl CacheSpecCore {
     }
 }
 
-/// The family discriminant: which of the two growth behaviours this spec
-/// implements. A **derived read** of the concrete type — unit variants, no
-/// payload (all parameters stay in the concrete fields), so it duplicates
-/// nothing; the manager dispatches its ledger accounting on it without
-/// wrapping pools in a side enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Family {
-    /// The growing family (`AppendCacheSpec`): data is history,
-    /// prefix-cacheable as-is, no checkpoint needed.
-    Append,
-    /// The rolling family (`RollingCacheSpec`): ring of entries, overwritten
-    /// as the sequence advances; boundaries checkpoint.
-    Rolling,
-}
-
 /// One cache type's self-description: **data + the behaviour that interprets
 /// it**. `KvCachePool` calls these methods and holds no family knowledge —
 /// full / compressed / state semantics stay below this interface, and WHICH
@@ -155,13 +144,16 @@ pub trait CacheSpec: Send + Sync {
     /// How many layers this type covers.
     fn layers(&self) -> usize;
 
+    /// Semantic units packed per page — the layout's packing density
+    /// (what `build_layout` needs; the raw `page_tokens`/`ratio` pair is
+    /// family knowledge: Append = `page_tokens / ratio`; Rolling decides
+    /// per sub-form — token units for swa, one whole-sequence cell for
+    /// state). Derived, like [`Self::pages_for`]: how it comes about stays
+    /// below this trait.
+    fn units_per_page(&self) -> usize;
+
     /// How the composition is arranged in memory (see [`LayoutKind`]).
     fn layout(&self) -> LayoutKind;
-
-    /// The family this spec implements — a derived read of the concrete
-    /// type (see [`Family`]). The manager dispatches its ledger accounting
-    /// on this; all family parameters stay in the concrete fields.
-    fn family(&self) -> Family;
 }
 
 /// The growing family: data is history — append-only, prefix-cacheable
@@ -196,8 +188,12 @@ impl AppendCacheSpec {
 impl RollingCacheSpec {
     /// Builds the spec; `parts` is ONE semantic unit's composition (K/V per
     /// token for swa, the state tensor for state), replicated across
-    /// `layers` and packed `page_tokens` per page (state: `page_tokens`
-    /// irrelevant — one whole-sequence cell per page).
+    /// `layers`. **Convention: the state form passes `page_tokens = 1`** —
+    /// its token axis degenerates (one whole-sequence cell per page), and
+    /// this is also what distinguishes state from a one-page-ring swa
+    /// (`ratio == 1` for both); it makes the family's
+    /// [`units_per_page`](CacheSpec::units_per_page) uniformly
+    /// `page_tokens`.
     pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
         todo!("interface review pending")
     }
@@ -213,11 +209,11 @@ impl CacheSpec for AppendCacheSpec {
     fn layers(&self) -> usize {
         todo!("interface review pending") // forward to core.layers()
     }
+    fn units_per_page(&self) -> usize {
+        todo!("interface review pending") // core.page_tokens / core.ratio
+    }
     fn layout(&self) -> LayoutKind {
         todo!("interface review pending") // forward to core.layout()
-    }
-    fn family(&self) -> Family {
-        todo!("interface review pending") // Family::Append
     }
 }
 
@@ -231,10 +227,10 @@ impl CacheSpec for RollingCacheSpec {
     fn layers(&self) -> usize {
         todo!("interface review pending") // forward to core.layers()
     }
+    fn units_per_page(&self) -> usize {
+        todo!("interface review pending") // core.page_tokens — swa (token entries) and state (page_tokens == 1 by convention) unify on it
+    }
     fn layout(&self) -> LayoutKind {
         todo!("interface review pending") // forward to core.layout()
-    }
-    fn family(&self) -> Family {
-        todo!("interface review pending") // Family::Rolling
     }
 }
