@@ -85,6 +85,13 @@ pub struct CacheSpecCore {
     /// How the composition is arranged (see [`LayoutKind`]); default
     /// [`LayoutKind::LayerMajor`].
     pub layout: LayoutKind,
+    /// The snapshot CADENCE — minimum NEW TOKENS since this type's last
+    /// checkpoint to re-snapshot (0 = every boundary): the knob that
+    /// bounds the replay cost (`matched − r'`). Cost-structure-tied, hence
+    /// per-type: an Append snapshot is free (re-`retain`) → gap 0; a
+    /// Rolling snapshot copies the whole ring (swa's is window-sized) → a
+    /// positive gap trades copy frequency for bounded replay length.
+    pub checkpoint_gap: usize,
 }
 
 impl CacheSpecCore {
@@ -108,12 +115,40 @@ impl CacheSpecCore {
         todo!("interface review pending")
     }
 
+    /// The snapshot cadence (see the field docs).
+    pub fn checkpoint_gap(&self) -> usize {
+        todo!("interface review pending")
+    }
+
     /// Builds the core (LayerMajor default). Asserts the granularity
     /// constraint: compressed types need `page_tokens` to be an integer
     /// multiple of `ratio`.
-    pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
+    pub fn new(
+        ratio: usize,
+        page_tokens: usize,
+        layers: usize,
+        parts: Vec<PartSpec>,
+        checkpoint_gap: usize,
+    ) -> Self {
         todo!("interface review pending")
     }
+}
+
+/// The family discriminant: which of the two growth behaviours this spec
+/// implements — returned as a PURE query; the pool's `preserve` matches on
+/// it (the pool's one branch) to pick share-vs-copy.
+///
+/// - `Append` — the pages ARE history: holders never write another
+///   holder's pages, so adopting them is a re-`retain` (share, no copy);
+/// - `Rolling` — the ring OVERWRITES: any holder that advances writes
+///   into its ring pages, so a COPY is the only way to keep a source
+///   pristine and a holder private.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    /// Growing: data is history — share.
+    Append,
+    /// Rolling: overwrite in place — copy.
+    Rolling,
 }
 
 /// One cache type's self-description: **data + the behaviour that interprets
@@ -152,6 +187,14 @@ pub trait CacheSpec: Send + Sync {
     /// below this trait.
     fn units_per_page(&self) -> usize;
 
+    /// The growth behaviour (see [`Family`]) — a PURE query: the pool's
+    /// `preserve` matches on it to pick share-vs-copy. Never shapes data.
+    fn family(&self) -> Family;
+
+    /// The snapshot cadence — what the manager reads per pool to decide
+    /// refresh-or-carry at a boundary (see [`CacheSpecCore::checkpoint_gap`]).
+    fn checkpoint_gap(&self) -> usize;
+
     /// How the composition is arranged in memory (see [`LayoutKind`]).
     fn layout(&self) -> LayoutKind;
 }
@@ -179,8 +222,16 @@ pub struct RollingCacheSpec {
 impl AppendCacheSpec {
     /// Builds the spec; `parts` is ONE semantic unit's composition (K/V,
     /// compressed aggregates, ...), replicated across `layers` and packed
-    /// `page_tokens/ratio` per page.
-    pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
+    /// `page_tokens/ratio` per page. `checkpoint_gap` is normally 0 here —
+    /// an append snapshot is a free re-`retain`, so every boundary is
+    /// worth one.
+    pub fn new(
+        ratio: usize,
+        page_tokens: usize,
+        layers: usize,
+        parts: Vec<PartSpec>,
+        checkpoint_gap: usize,
+    ) -> Self {
         todo!("interface review pending")
     }
 }
@@ -194,7 +245,17 @@ impl RollingCacheSpec {
     /// (`ratio == 1` for both); it makes the family's
     /// [`units_per_page`](CacheSpec::units_per_page) uniformly
     /// `page_tokens`.
-    pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
+    ///
+    /// `checkpoint_gap` is the copy-frequency/replay-length trade: a
+    /// rolling snapshot copies the whole ring, so a positive gap pays
+    /// fewer copies for a longer bounded replay (`matched − r'`).
+    pub fn new(
+        ratio: usize,
+        page_tokens: usize,
+        layers: usize,
+        parts: Vec<PartSpec>,
+        checkpoint_gap: usize,
+    ) -> Self {
         todo!("interface review pending")
     }
 }
@@ -211,6 +272,12 @@ impl CacheSpec for AppendCacheSpec {
     }
     fn units_per_page(&self) -> usize {
         todo!("interface review pending") // core.page_tokens / core.ratio
+    }
+    fn family(&self) -> Family {
+        todo!("interface review pending") // Family::Append
+    }
+    fn checkpoint_gap(&self) -> usize {
+        todo!("interface review pending") // forward to core.checkpoint_gap (0 — snapshots are free)
     }
     fn layout(&self) -> LayoutKind {
         todo!("interface review pending") // forward to core.layout()
@@ -229,6 +296,12 @@ impl CacheSpec for RollingCacheSpec {
     }
     fn units_per_page(&self) -> usize {
         todo!("interface review pending") // core.page_tokens — swa (token entries) and state (page_tokens == 1 by convention) unify on it
+    }
+    fn family(&self) -> Family {
+        todo!("interface review pending") // Family::Rolling
+    }
+    fn checkpoint_gap(&self) -> usize {
+        todo!("interface review pending") // forward to core.checkpoint_gap — the copy-frequency/​replay-length trade
     }
     fn layout(&self) -> LayoutKind {
         todo!("interface review pending") // forward to core.layout()

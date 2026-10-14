@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use hal_api::error::Result;
+use hal_api::stream::Stream;
 
 use super::cache_spec::{CacheSpec, LayoutKind, PartSpec, Page};
 use super::vmm::VmmManager;
@@ -227,6 +228,13 @@ pub struct KvCachePool {
     /// pools' vmms wrap the same `DeviceContext`; that sharing is the
     /// cross-type physical interchange.
     pub(crate) vmm: VmmManager,
+    /// The stream the pool's own device copies (rolling snapshots) are
+    /// enqueued on — injected at construction, NOT fetched from the vmm:
+    /// copying is data movement, not address-space management, so it
+    /// belongs to the pool, and the caller picks the stream (the default
+    /// stream today; a dedicated copy stream with event gating later is a
+    /// constructor argument, not a signature change).
+    pub(crate) stream: Arc<dyn Stream>,
     /// Per-page state; index == page id, meaningful only below `activated`.
     /// The free chain is threaded through it (see [`PageState`]) — there is
     /// no separate free list.
@@ -247,13 +255,15 @@ pub struct KvCachePool {
 }
 
 impl KvCachePool {
-    /// Assembles the pool around its already-built physical layer: builds
-    /// the layout from the spec (`parts` packed `page_tokens/ratio` per
-    /// page), derives capacity as `vmm.va_bytes() / page_bytes` (floored),
-    /// starts with nothing in circulation (`activated == 0`, chain empty);
-    /// eager physical warm-up is a separate, optional [`Self::prewarm`]
-    /// call — nothing is handed out until the first `alloc`.
-    pub fn new(spec: Arc<dyn CacheSpec>, vmm: VmmManager) -> Result<Self> {
+    /// Assembles the pool around its already-built physical layer and the
+    /// stream its device copies run on: builds the layout from the spec
+    /// (`parts` packed `page_tokens/ratio` per page), derives capacity as
+    /// `vmm.va_bytes() / page_bytes` (floored), starts with nothing in
+    /// circulation (`activated == 0`, chain empty); eager physical warm-up
+    /// is a separate, optional [`Self::prewarm`] call — nothing is handed
+    /// out until the first `alloc`. `stream` must belong to the same device
+    /// as the vmm's context.
+    pub fn new(spec: Arc<dyn CacheSpec>, vmm: VmmManager, stream: Arc<dyn Stream>) -> Result<Self> {
         todo!("interface review pending")
     }
 
@@ -319,11 +329,45 @@ impl KvCachePool {
     /// prefix-shared page just loses one holder); decrementing an
     /// unallocated page panics loudly. A unit whose count reaches zero is a
     /// reclaim candidate — the sweep itself is [`Self::reclaim`],
-    /// scheduler-paced. The prefix-hit path (ref++ + `ensure`, not alloc) is
-    /// the step-5 extension point — it arrives with the prefix cache, not
-    /// before.
+    /// scheduler-paced.
     pub fn free(&mut self, pages: &[Page]) {
         todo!("interface review pending")
+    }
+
+    /// The SHARE branch of [`Self::preserve`] (Append: the pages are
+    /// history, holders never write each other's pages): plain
+    /// acquisition — refs + 1, one `ensure` acquire per page's unit set,
+    /// NO allocation. Only `Allocated` pages can be re-held — acquiring a
+    /// free or never-activated page panics loudly.
+    fn retain(&mut self, pages: &[Page]) -> Result<()> {
+        todo!("interface review pending")
+    }
+
+    /// The ONE adoption verb — how pages and a new holder come together,
+    /// family-correctly (the pool's single branch, on the spec's pure
+    /// [`family`](CacheSpec::family) query):
+    ///
+    /// - **Append ⇒ share**: `retain` — history lives in the pages and is
+    ///   never written again; any number of holders can read the same
+    ///   pages (checkpoint, restore, prefix-hit — all share);
+    /// - **Rolling ⇒ copy**: `alloc` fresh pages + per-slice device copy —
+    ///   SELF-CONTAINED: the pool computes each slice from `layout.slices`,
+    ///   adds its own `vmm.base()` (the copy is intra-reservation — source
+    ///   and destination pages share this pool's address space), and issues
+    ///   `Stream::copy_d2d` on the pool's own `stream` (straight HAL — the
+    ///   vmm is not involved: copying is data movement, not address-space
+    ///   management). A holder that advances
+    ///   WRITES its ring, so a copy is the only way to keep the source
+    ///   pristine (the tree's snapshot) AND the holder private (its own
+    ///   ring). The copy is stream-ordered behind prior work and the
+    ///   caller's step-boundary/drained contract covers its completion.
+    ///
+    /// Returns the pages the caller now holds (the SAME ids when shared,
+    /// fresh copies otherwise). Callers: `manager.capture` (snapshot a
+    /// node's segment), `manager.adopt_joint` (a prefix hit — the rolling
+    /// copy here is what keeps the node's snapshot pristine).
+    pub fn preserve(&mut self, pages: &[Page]) -> Result<Vec<Page>> {
+        todo!("interface review pending") // match spec.family() { Append => retain; same ids. Rolling => alloc + per-slice self.stream.copy_d2d(DevicePtr{base: vmm.base()+slice.start, byte_offset: 0}, …) }
     }
 
     /// Returns up to `target_bytes` of this pool's physical to the device —

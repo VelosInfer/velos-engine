@@ -5,6 +5,8 @@
 #![allow(dead_code)]
 #![allow(unused_variables)]  // skeleton: todo!() bodies do not read params yet
 
+use std::ops::Range;
+
 use hal_api::error::Result;
 
 use super::cache_spec::Page;
@@ -115,6 +117,149 @@ impl KvCacheManager {
     /// a prefix-cache hit takes the other exit — the tree node acquires
     /// (`ensure` + ref++) instead of the pages being freed.
     pub fn release(&mut self, state: &mut KvPageTable) {
+        todo!("interface review pending")
+    }
+
+    // ===== The prefix-cache seam =====
+    //
+    // The manager serves THREE verbs over an opaque [`PrefixSegment`]
+    // handle; a prefix-cache component (chained-hash table OR radix tree —
+    // the manager never knows which) owns the TOPOLOGY (segmentation,
+    // matching, eviction) and treats the handle as a token it only stores
+    // on its nodes and hands back. Dependency is ONE-WAY (prefix → manager);
+    // the manager holds no tree, no hashes, no node links.
+
+    /// CAPTURE one token SEGMENT's pages into a node payload — the prefix
+    /// component calls this when inserting a node for `span`
+    /// (`[span.start, span.end)` of the live sequence). Per pool, via
+    /// `pool.preserve` (family-correct):
+    ///
+    /// - **Append (path reuse)**: the pages covering THIS segment only —
+    ///   `retain`ed, INCREMENTAL (no overlap with the parent node's
+    ///   payload, so the chain/tree stores each page once — no whole-prefix
+    ///   duplication; a match concatenates the path);
+    /// - **Rolling (checkpoint reuse)**: when `span.end` is this pool's
+    ///   cadence boundary (`checkpoint_gap`), a frontier snapshot at
+    ///   `span.end` (the whole ring, copied intra-pool by `pool.preserve`
+    ///   straight through the HAL stream the pool holds — no copier crosses
+    ///   the seam);
+    ///   otherwise this pool contributes nothing to this node (a hit
+    ///   inherits the deepest ancestor's snapshot).
+    ///
+    /// The live sequence keeps its own holds — capture never disturbs it.
+    pub fn capture(&mut self, state: &KvPageTable, span: Range<usize>) -> Result<PrefixSegment> {
+        todo!("interface review pending")
+    }
+
+    /// The per-pool reuse frontier along a matched `path` — the MANAGER's
+    /// own coverage math (walks the path's segments, reading their internal
+    /// pages/span: per pool the deepest segment that contributed a payload).
+    /// Append pools are continuous to `matched` (pages are a function of
+    /// token position); rolling pools stop at their latest checkpoint on the
+    /// path, or 0 if none (that pool blocks a joint hit). A deterministic
+    /// read, no policy — so it lives here, not in the prefix component. The
+    /// scheduler inspects per-pool reuse with it; [`adopt_joint`](Self::adopt_joint)
+    /// consumes its `joint`; a future per-pool adopt builds on `per_pool`.
+    pub fn reuse_frontier(&self, path: &[&PrefixSegment]) -> ReuseFrontier {
+        todo!("interface review pending")
+    }
+
+    /// ADOPT at the JOINT checkpoint point — fills a fresh table from
+    /// `path`, every pool reused to the one common depth
+    /// `r' = reuse_frontier(path).joint`, so the whole state is coherent at
+    /// `r'` with NO per-pool replay beyond it. `r' == 0` (any rolling pool
+    /// lacks a checkpoint on the path) yields a cold table. Returns the
+    /// table seeded at `r'` — `owned` filled per pool, `tokens = r'`.
+    ///
+    /// Per pool, via `pool.preserve`: Append SHARES the assembled segment
+    /// pages up to `r'` (`retain`); Rolling COPIES the deepest snapshot ≤
+    /// `r'` (private ring, the node's snapshot stays pristine). Each adopted
+    /// page gains a holder; the path's nodes keep theirs.
+    ///
+    /// (A per-pool adopt — pools ending at different depths, each rolling
+    /// pool's `[reuse_i..matched]` gap replayed independently — is a future
+    /// variant built on [`ReuseFrontier::per_pool`]; it needs
+    /// `KvPageTable.tokens` to become per-pool first, deferred since the
+    /// divergence is transient — replay reconverges every pool to matched.)
+    pub fn adopt_joint(&mut self, path: &[&PrefixSegment]) -> Result<KvPageTable> {
+        todo!("interface review pending") // r' = self.reuse_frontier(path).joint; fill owned per pool via preserve; tokens = r'
+    }
+
+    /// RELEASE one node's holds (the prefix component evicting a node) —
+    /// consumes the handle so a double release cannot happen: page refs −−
+    /// per pool; shared append pages just lose one holder, exclusive
+    /// rolling copies return to the free list. The freed PHYSICAL is the
+    /// scheduler's separate `reclaim`, as always.
+    pub fn release_segment(&mut self, seg: PrefixSegment) {
+        todo!("interface review pending")
+    }
+}
+
+/// One prefix-cache NODE's payload — the opaque handle crossing the seam
+/// between the manager and whatever prefix structure sits above it (chained
+/// hash OR radix tree). The prefix component stores one per node and never
+/// looks inside; the manager produces ([`capture`](KvCacheManager::capture)),
+/// consumes ([`adopt_joint`](KvCacheManager::adopt_joint)) and frees
+/// ([`release_segment`](KvCacheManager::release_segment)) it.
+///
+/// INCREMENTAL per node (not a whole-prefix snapshot — that duplicated
+/// pages across consecutive nodes): append pools store only THIS segment's
+/// pages, rolling pools store a frontier snapshot only AT cadence
+/// boundaries. A full reuse assembles the path.
+///
+/// **Node boundaries align to the page quantum** `L = LCM(pool page_tokens)`
+/// — a `span` edge must not cut a page (an append page straddling two nodes
+/// would be double-counted / mis-truncated). radix-style node splits land
+/// on L; off-grid uncontrolled boundaries (turn end) leave a tail segment
+/// the engine recomputes. Node token-length is otherwise FREE (a split
+/// point / ragged chunk / turn end make it vary) — the page count per pool
+/// is `pool.pages_for(span)`, unequal across pools and across nodes.
+pub struct PrefixSegment {
+    /// Per pool, this node's contribution: append = the segment's pages
+    /// (fill order); rolling = a frontier snapshot (present only at a
+    /// cadence boundary, else EMPTY — a pool need not contribute to every
+    /// node). Family-blind storage; the increment-vs-snapshot distinction
+    /// lives in how `capture` filled it. An empty inner `Vec` IS the "no
+    /// valid cache for this pool at this node" signal — [`reuse_frontier`]
+    /// (`KvCacheManager::reuse_frontier`) reads it, no separate flag.
+    pages: Vec<Vec<Page>>,
+    /// This node's token segment `[from, to)`.
+    span: Range<usize>,
+}
+
+impl PrefixSegment {
+    /// This node's token segment — the prefix component's own topology key
+    /// (where it split a node); the one thing it reads back. Pages stay
+    /// opaque: reuse math is the manager's ([`reuse_frontier`](KvCacheManager::reuse_frontier)),
+    /// not derived from this handle by the prefix component.
+    pub fn span(&self) -> Range<usize> {
+        todo!("interface review pending")
+    }
+}
+
+/// The per-pool reuse frontier of a matched path (output of
+/// [`reuse_frontier`](KvCacheManager::reuse_frontier)): what the scheduler
+/// reads to decide reuse, and what [`adopt_joint`](KvCacheManager::adopt_joint)
+/// consumes.
+pub struct ReuseFrontier {
+    /// Per pool, the deepest reusable token depth along the path (append →
+    /// `matched`; rolling → its latest checkpoint, or 0 if none). Pool
+    /// order. The future per-pool adopt builds on this directly.
+    per_pool: Vec<usize>,
+    /// The coherent joint depth `min(per_pool)` — where every pool has
+    /// valid cache, so the sequence can start uniformly with no replay
+    /// beyond it. `0` ⇒ some rolling pool has no checkpoint ⇒ cold start.
+    joint: usize,
+}
+
+impl ReuseFrontier {
+    /// Per-pool deepest reusable depth (pool order).
+    pub fn per_pool(&self) -> &[usize] {
+        todo!("interface review pending")
+    }
+
+    /// The coherent joint depth `min(per_pool)` (0 = cold start).
+    pub fn joint(&self) -> usize {
         todo!("interface review pending")
     }
 }

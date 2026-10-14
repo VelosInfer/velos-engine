@@ -24,9 +24,9 @@ mod kv_cache_pool;
 mod vmm;
 
 pub use cache_spec::{
-    AppendCacheSpec, CacheSpec, CacheSpecCore, LayoutKind, PartSpec, RollingCacheSpec, Page,
+    AppendCacheSpec, CacheSpec, CacheSpecCore, Family, LayoutKind, PartSpec, RollingCacheSpec, Page,
 };
-pub use kv_cache_manager::{KvCacheManager, KvPageTable};
+pub use kv_cache_manager::{KvCacheManager, KvPageTable, PrefixSegment, ReuseFrontier};
 pub use kv_cache_pool::{
     build_layout, KvCachePool, LayerMajorLayout, Layout, Operand, TokenMajorLayout,
 };
