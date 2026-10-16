@@ -26,7 +26,7 @@ impl ModelFactory for TinyModel {
     }
 
     fn build<'w>(&self, cfg: &ModelConfig, weights: &Weights<'w>) -> Model<'w> {
-        debug_assert_eq!(weights.layers.len(), cfg.n_layers, "weights must cover every layer");
+        debug_assert_eq!(weights.layers.len(), cfg.n_layers(), "weights must cover every layer");
 
         let mut layers: Vec<Box<dyn Module + 'w>> = Vec::with_capacity(weights.layers.len());
         for lw in &weights.layers {
@@ -59,7 +59,7 @@ mod tests {
     use hal_api::stream::Stream;
     use hal_api::{Executor, Registry};
 
-    use crate::models::{AttentionWeights, LayerWeights, MlpWeights};
+    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
@@ -275,7 +275,7 @@ mod tests {
         let positions = pframe.tensor(DType::I32, &[T]);
         crate::testutil::upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
         let model = TinyModel.build(&cfg(gated), &weights);
-        assert_eq!(model.n_layers(), cfg(gated).n_layers);
+        assert_eq!(model.n_layers(), cfg(gated).n_layers());
 
         // The one description of a forward: allocate the batch's tensors from the
         // frame, then run the model. The same closure runs both passes below —
@@ -394,7 +394,8 @@ mod tests {
     /// a GPU run is checked against.
     fn cfg(gated: bool) -> ModelConfig {
         ModelConfig {
-            n_layers: 1,
+            // Tiny decides attention vs MLP-only from its weights, not from here.
+            layers: vec![LayerKind::FullAttention; 1],
             decoder: DecoderConfig {
                 hidden: H,
                 qo_heads: 16,
@@ -407,6 +408,9 @@ mod tests {
                 rope: RopeParams { rotary_dim: 64, rope_theta: 1e7, rope_scale: 1.0, interleave: false },
                 attn_output_gate: gated,
             },
+            vocab_size: 0,
+            max_position_embeddings: 0,
+            quant: None,
         }
     }
 
@@ -423,7 +427,7 @@ mod tests {
         let fp8 = |n: usize, k: usize| n * k + 4 * (n.div_ceil(128) * k.div_ceil(128));
         let attention = h * 2 + hd * 4 + fp8(w.fused, h) + fp8(h, w.q_size);
         let mlp = h * 2;
-        c.n_layers * (attention + mlp) + 4096
+        c.n_layers() * (attention + mlp) + 4096
     }
 
     /// The tiny model's weights, in the **persistent** arena (outside the
@@ -443,8 +447,8 @@ mod tests {
         let ones = vec![1.0f32; H];
         let qk_ones = vec![1.0f32; hd];
 
-        let mut layers = Vec::with_capacity(c.n_layers);
-        for l in 0..c.n_layers {
+        let mut layers = Vec::with_capacity(c.n_layers());
+        for l in 0..c.n_layers() {
             let attention = if l % 2 == 0 {
                 let input_norm = frame.tensor(DType::Bf16, &[H]);
                 let qn = frame.tensor(DType::Bf16, &[hd]);

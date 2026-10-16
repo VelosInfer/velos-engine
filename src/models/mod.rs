@@ -1,12 +1,21 @@
-//! Per-model **factories**. Each architecture implements [`ModelFactory`],
-//! assembling a [`Model`] from the shared block pool
-//! ([`crate::nn::blocks`]) — layers may differ from one another. Weight loading
-//! (checkpoint → device buffers, a model-specific concern) sits behind
-//! [`Weights`].
+//! Per-model code, one folder per family:
+//!
+//! - [`config`] — the **common** [`ModelConfig`] family-agnostic code reads;
+//! - [`family`] — the [`ModelFamily`] trait and [`family_for`], which maps
+//!   `config.json`'s `model_type` to that family's own parser;
+//! - one module per family (`qwen3_5/`, …) with its config parser and the
+//!   settings only it reads;
+//! - **factories** ([`ModelFactory`]) that assemble a [`Model`] from the shared
+//!   block pool ([`crate::nn::blocks`]) — [`tiny`] is the worked example.
 
+pub mod config;
+pub mod family;
+pub mod qwen3_5;
 pub mod tiny;
 
-use crate::nn::blocks::DecoderConfig;
+pub use config::{ConfigError, LayerKind, ModelConfig, QuantConfig};
+pub use family::{family_for, family_from_file, ModelFamily};
+
 use crate::nn::Model;
 
 /// The sub-layer weight bundles a checkpoint loader fills in. They are defined
@@ -14,20 +23,6 @@ use crate::nn::Model;
 /// here so a loader reads one vocabulary — `models` — without tracking which
 /// family namespace each bundle lives in.
 pub use crate::nn::blocks::{AttentionWeights, MlpWeights};
-
-/// Architecture-level shape config (no data values).
-///
-/// Only what is genuinely per-model sits here; the knobs every decoder
-/// sub-layer shares (hidden width, head counts, `head_dim`, `page_size`, norm
-/// `eps`, the rotary schedule, the attention gate flag) live in
-/// [`DecoderConfig`], so a factory passes `cfg.decoder` to the blocks rather
-/// than re-listing them.
-pub struct ModelConfig {
-    /// Number of decoder layers.
-    pub n_layers: usize,
-    /// The knobs every decoder layer's blocks read.
-    pub decoder: DecoderConfig,
-}
 
 /// One decoder layer's weights: an optional attention sub-layer plus the MLP.
 pub struct LayerWeights<'w> {

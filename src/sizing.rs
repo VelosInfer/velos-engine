@@ -39,7 +39,7 @@ mod tests {
     use hal_api::{Executor, Registry};
 
     use crate::models::tiny::TinyModel;
-    use crate::models::{AttentionWeights, LayerWeights, MlpWeights, ModelConfig, ModelFactory, Weights};
+    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights, ModelConfig, ModelFactory, Weights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
@@ -49,7 +49,7 @@ mod tests {
 
     fn cfg() -> ModelConfig {
         ModelConfig {
-            n_layers: 3,
+            layers: vec![LayerKind::FullAttention; 3],
             decoder: DecoderConfig {
                 hidden: H,
                 // Wider head shard than the residual stream, so the o_proj is in the
@@ -62,6 +62,9 @@ mod tests {
                 rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
                 attn_output_gate: false,
             },
+            vocab_size: 0,
+            max_position_embeddings: 0,
+            quant: None,
         }
     }
 
@@ -73,8 +76,8 @@ mod tests {
         let qw = QkvPrepare::widths(&c.decoder, spec);
 
         // The weights mirror the model's structure: even layers have attention.
-        let mut layers = Vec::with_capacity(c.n_layers);
-        for l in 0..c.n_layers {
+        let mut layers = Vec::with_capacity(c.n_layers());
+        for l in 0..c.n_layers() {
             let attention = (l % 2 == 0).then(|| AttentionWeights {
                 input_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
                 qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
