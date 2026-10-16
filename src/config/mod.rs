@@ -1,14 +1,46 @@
-//! The **common** model config: what family-agnostic code (KV cache, scheduler,
-//! sizing, parallel checks, the block pool) reads, whichever model is loaded.
+//! Model config: the base everything else reads — the block pool, KV cache,
+//! scheduler, sizing, weight loading and the model families.
 //!
-//! Each family parses its own `config.json` (see [`super::family`]) and fills
-//! this in; what only one family needs stays in that family's own config and
-//! never comes through here. A field belongs here only when family-agnostic
-//! code reads it — add fields as such readers appear.
+//! - [`ModelConfig`] is the **common** part: what family-agnostic code reads,
+//!   whichever model is loaded. A field belongs here only when such code reads
+//!   it — add fields as readers appear.
+//! - Each family parses its own `config.json` into this plus the settings only
+//!   it reads, in its own module here ([`qwen3_5`]); the family object that
+//!   uses them lives in [`crate::models`].
+
+pub mod qwen3_5;
 
 use std::fmt;
 
-use crate::nn::blocks::DecoderConfig;
+use hal_api::ops::position::RopeParams;
+
+/// The checkpoint knobs a decoder block reads — shape, norm epsilon and the
+/// rotary schedule.
+///
+/// This is the **common subset** every decoder sub-layer shares, so a family
+/// block embeds one `cfg` instead of re-declaring the same fields, and a
+/// factory passes `cfg.decoder` rather than re-listing them. A family that needs
+/// more (sliding window, softcap, a second rope, …) adds it beside its own block;
+/// what is genuinely per-model does not belong here.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderConfig {
+    /// Hidden width (the residual stream).
+    pub hidden: usize,
+    /// Query/output attention heads (global; sharded by `ctx.spec`).
+    pub qo_heads: u32,
+    /// Key/value heads (global; sharded by `ctx.spec`).
+    pub kv_heads: u32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Tokens per KV page.
+    pub page_size: u32,
+    /// RMSNorm epsilon, shared by the layer norms and the QK-norm.
+    pub eps: f32,
+    /// Rotary schedule for the RoPE launch.
+    pub rope: RopeParams,
+    /// Whether the query projection carries a fused output gate.
+    pub attn_output_gate: bool,
+}
 
 /// What kind of token mixer a decoder layer uses — decides, e.g., whether the
 /// layer owns paged KV cache (full attention) or a recurrent state (linear).

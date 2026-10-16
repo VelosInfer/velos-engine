@@ -8,7 +8,8 @@ use hal_api::shape::{Shape, MAX_RANK};
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{all_reduce, rms_norm, DecoderConfig, MlpWeights};
+use super::{all_reduce, rms_norm, MlpWeights};
+use crate::config::DecoderConfig;
 
 /// Pre-RMSNorm then a (mock) dense FP8 GEMM back to `[tokens, hidden]`.
 pub struct MlpModule<'w> {

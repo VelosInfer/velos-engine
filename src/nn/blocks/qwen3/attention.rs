@@ -10,7 +10,8 @@ use hal_api::error::Result;
 use hal_api::ops::attention::PagedPrefillData;
 use hal_api::tensor::TensorRef;
 
-use crate::nn::blocks::{all_reduce, linear, rms_norm, AttentionWeights, DecoderConfig, QkvPrepare};
+use crate::config::DecoderConfig;
+use crate::nn::blocks::{all_reduce, linear, rms_norm, AttentionWeights, QkvPrepare};
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 

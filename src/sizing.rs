@@ -39,8 +39,9 @@ mod tests {
     use hal_api::{Executor, Registry};
 
     use crate::models::tiny::TinyModel;
-    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights, ModelConfig, ModelFactory, Weights};
-    use crate::nn::blocks::{DecoderConfig, QkvPrepare};
+    use crate::config::{DecoderConfig, LayerKind, ModelConfig};
+    use crate::models::{AttentionWeights, LayerWeights, MlpWeights, ModelFactory, Weights};
+    use crate::nn::blocks::QkvPrepare;
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
 

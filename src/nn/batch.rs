@@ -23,7 +23,7 @@ use super::{Ctx, Inputs, KvMeta, PrefillPlan};
 // Only the `#[cfg(test)]` stub constructor needs these; `with_inputs` and the
 // fields do not.
 #[cfg(test)]
-use crate::nn::blocks::DecoderConfig;
+use crate::config::DecoderConfig;
 #[cfg(test)]
 use crate::tensor_mem::Frame;
 

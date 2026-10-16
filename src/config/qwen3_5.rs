@@ -2,13 +2,12 @@
 //!
 //! The checkpoint is a multimodal wrapper: the language model's settings sit in
 //! `text_config`, and FP8 settings in the top-level `quantization_config`.
-//! [`parse`] splits the document into the common [`ModelConfig`] and
+//! `parse` splits the document into the common [`ModelConfig`] and
 //! [`Qwen35Config`], the settings only this family reads.
 
 use hal_api::ops::position::RopeParams;
 
-use crate::models::config::{ConfigError, ConfigResult, Json, LayerKind, ModelConfig, QuantConfig};
-use crate::nn::blocks::DecoderConfig;
+use super::{ConfigError, ConfigResult, DecoderConfig, Json, LayerKind, ModelConfig, QuantConfig};
 
 /// Tokens per KV page. An engine knob rather than a checkpoint fact; fixed
 /// here until the engine owns it.
@@ -57,7 +56,7 @@ pub struct Qwen35Config {
 
 /// Parses the `config.json` document `root` into the common and the family
 /// config.
-pub fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)> {
+pub(crate) fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)> {
     let t = root.object("text_config")?;
 
     let layers = t

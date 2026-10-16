@@ -15,7 +15,8 @@ use crate::nn::blocks::qwen3::{Qwen3Attention, Qwen3TransformerLayer};
 use crate::nn::blocks::MlpModule;
 use crate::nn::{Model, Module};
 
-use super::{ModelConfig, ModelFactory, Weights};
+use super::{ModelFactory, Weights};
+use crate::config::ModelConfig;
 
 /// Example architecture: alternating full / MLP-only layers.
 pub struct TinyModel;
@@ -59,8 +60,9 @@ mod tests {
     use hal_api::stream::Stream;
     use hal_api::{Executor, Registry};
 
-    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights};
-    use crate::nn::blocks::{DecoderConfig, QkvPrepare};
+    use crate::config::{DecoderConfig, LayerKind};
+    use crate::models::{AttentionWeights, LayerWeights, MlpWeights};
+    use crate::nn::blocks::QkvPrepare;
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
 

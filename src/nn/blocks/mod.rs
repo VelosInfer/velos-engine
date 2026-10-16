@@ -4,7 +4,7 @@
 //!
 //! Generic pieces live directly here (the MLP, the SGLang `QkvPrepare`, the
 //! `linear` / `rms_norm` / `residual_add` helpers, and the shared vocabulary —
-//! the `Weight` type, the [`DecoderConfig`] knobs and the sub-layer weight
+//! the `Weight` type, the [`DecoderConfig`](crate::config::DecoderConfig) knobs and the sub-layer weight
 //! bundles [`AttentionWeights`] / [`MlpWeights`]).
 //! Architecture-specific blocks live in a **family namespace** — e.g.
 //! [`qwen3`] — named for the model they implement, so a new architecture adds
@@ -21,7 +21,6 @@ pub use qkv_prepare::{QkvGate, QkvPrepare, QkvWidths};
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::collective::{Communicator, ReduceOp};
-use hal_api::ops::position::RopeParams;
 use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
 use hal_api::shape::{Shape, MAX_RANK};
 use hal_api::tensor::TensorRef;
@@ -30,34 +29,6 @@ use hal_api::{Capabilities, Executor};
 use crate::tensor_mem::{Frame, Tensor};
 
 use super::Ctx;
-
-/// The checkpoint knobs a decoder block reads — shape, norm epsilon and the
-/// rotary schedule.
-///
-/// This is the **common subset** every decoder sub-layer shares, so a family
-/// block embeds one `cfg` instead of re-declaring the same fields, and a
-/// factory passes `cfg.decoder` rather than re-listing them. A family that needs
-/// more (sliding window, softcap, a second rope, …) adds it beside its own block;
-/// what is genuinely per-model does not belong here.
-#[derive(Clone, Copy, Debug)]
-pub struct DecoderConfig {
-    /// Hidden width (the residual stream).
-    pub hidden: usize,
-    /// Query/output attention heads (global; sharded by `ctx.spec`).
-    pub qo_heads: u32,
-    /// Key/value heads (global; sharded by `ctx.spec`).
-    pub kv_heads: u32,
-    /// Per-head dimension.
-    pub head_dim: u32,
-    /// Tokens per KV page.
-    pub page_size: u32,
-    /// RMSNorm epsilon, shared by the layer norms and the QK-norm.
-    pub eps: f32,
-    /// Rotary schedule for the RoPE launch.
-    pub rope: RopeParams,
-    /// Whether the query projection carries a fused output gate.
-    pub attn_output_gate: bool,
-}
 
 /// Materialises a (possibly strided) `view` into a fresh, **contiguous** arena
 /// tensor — the engine-side preparation the kernel `Transform` group leaves to

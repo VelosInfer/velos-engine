@@ -10,7 +10,8 @@ use hal_api::tensor::TensorRef;
 use crate::nn::{Ctx, ParallelSpec};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{contiguous, linear, DecoderConfig, Weight};
+use super::{contiguous, linear, Weight};
+use crate::config::DecoderConfig;
 
 /// The split projection outputs: `q`/`k`/`v` as `[tokens, heads, head_dim]`
 /// (heads already TP-sharded), plus `gate` when `attn_output_gate` is set.

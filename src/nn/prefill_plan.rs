@@ -38,7 +38,7 @@ use crate::tensor_mem::Tensor;
 #[cfg(test)]
 use hal_api::dtype::DType;
 #[cfg(test)]
-use crate::nn::blocks::DecoderConfig;
+use crate::config::DecoderConfig;
 #[cfg(test)]
 use crate::tensor_mem::Frame;
 #[cfg(test)]
