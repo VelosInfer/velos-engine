@@ -26,6 +26,8 @@ license = "Apache-2.0"
 hal_api = { path = "../velos-kernel/crates/hal_api" }
 hal_api_cpu = { path = "../velos-kernel/crates/backends/cpu", optional = true }
 hal_api_cuda = { path = "../velos-kernel/crates/backends/cuda", optional = true }
+# Parses the checkpoint's config.json (pinned exactly).
+serde_json = "=1.0.152"
 
 [features]
 default = ["backend-cpu"]
