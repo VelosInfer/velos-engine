@@ -11,11 +11,11 @@
 //! projection → split → QK-norm → RoPE, via
 //! [`QkvPrepare`](crate::nn::blocks::QkvPrepare)) before the attention launch.
 
-use crate::nn::blocks::qwen3::{Qwen3Attention, Qwen3TransformerLayer};
+use crate::nn::blocks::qwen3::{Qwen3Attention, Qwen3GatedDeltaNet, Qwen3TransformerLayer, TokenMixer};
 use crate::nn::blocks::MlpModule;
 use crate::nn::{Model, Module};
 
-use super::{ModelConfig, ModelFactory, Weights};
+use super::{MixerWeights, ModelConfig, ModelFactory, Weights};
 
 /// Example architecture: alternating full / MLP-only layers.
 pub struct TinyModel;
@@ -29,20 +29,29 @@ impl ModelFactory for TinyModel {
         debug_assert_eq!(weights.layers.len(), cfg.n_layers(), "weights must cover every layer");
 
         let mut layers: Vec<Box<dyn Module + 'w>> = Vec::with_capacity(weights.layers.len());
+        // Linear-attention layers index their state pools by ordinal among
+        // themselves, not by layer position.
+        let mut linear_ordinal = 0;
         for lw in &weights.layers {
             // The bundles go straight through: the blocks consume the same
-            // `AttentionWeights` / `MlpWeights` the loader filled in.
-            let attention = lw.attention.map(|weights| Qwen3Attention { weights, cfg: cfg.decoder });
+            // weight bundles the loader filled in.
+            let mixer = lw.mixer.map(|m| match m {
+                MixerWeights::Full(weights) => TokenMixer::Full(Qwen3Attention { weights, cfg: cfg.decoder }),
+                MixerWeights::Linear(weights) => {
+                    let cfg = cfg.linear.expect("a linear-attention layer needs `ModelConfig::linear`");
+                    let state_index = linear_ordinal;
+                    linear_ordinal += 1;
+                    TokenMixer::Linear(Qwen3GatedDeltaNet { weights, cfg, state_index })
+                }
+            });
             layers.push(Box::new(Qwen3TransformerLayer {
-                attention,
+                mixer,
                 mlp: MlpModule { weights: lw.mlp, cfg: cfg.decoder },
             }));
         }
         Model::new(layers)
     }
 }
-
-// <!-- APPEND-TEST -->
 
 #[cfg(test)]
 mod tests {
@@ -59,7 +68,7 @@ mod tests {
     use hal_api::stream::Stream;
     use hal_api::{Executor, Registry};
 
-    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights};
+    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MixerWeights, MlpWeights};
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
@@ -396,6 +405,7 @@ mod tests {
         ModelConfig {
             // Tiny decides attention vs MLP-only from its weights, not from here.
             layers: vec![LayerKind::FullAttention; 1],
+            linear: None,
             decoder: DecoderConfig {
                 hidden: H,
                 qo_heads: 16,
@@ -449,27 +459,27 @@ mod tests {
 
         let mut layers = Vec::with_capacity(c.n_layers());
         for l in 0..c.n_layers() {
-            let attention = if l % 2 == 0 {
+            let mixer = if l % 2 == 0 {
                 let input_norm = frame.tensor(DType::Bf16, &[H]);
                 let qn = frame.tensor(DType::Bf16, &[hd]);
                 let kn = frame.tensor(DType::Bf16, &[hd]);
                 crate::testutil::upload_bf16(ctx, stream, input_norm.ptr(), &ones);
                 crate::testutil::upload_bf16(ctx, stream, qn.ptr(), &qk_ones);
                 crate::testutil::upload_bf16(ctx, stream, kn.ptr(), &qk_ones);
-                Some(AttentionWeights {
+                Some(MixerWeights::Full(AttentionWeights {
                     input_norm: crate::testutil::view(&input_norm),
                     qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
                     o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
                     q_norm: crate::testutil::view(&qn),
                     k_norm: crate::testutil::view(&kn),
-                })
+                }))
             } else {
                 None
             };
             let mlp_norm = frame.tensor(DType::Bf16, &[H]);
             crate::testutil::upload_bf16(ctx, stream, mlp_norm.ptr(), &ones);
             let mlp = MlpWeights { norm: crate::testutil::view(&mlp_norm) };
-            layers.push(LayerWeights { attention, mlp });
+            layers.push(LayerWeights { mixer, mlp });
         }
         Weights { layers }
     }

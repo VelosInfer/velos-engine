@@ -105,6 +105,21 @@ pub(crate) fn rms_norm<'f, 'a>(
     Ok(out)
 }
 
+/// [`rms_norm`] with Gemma's zero-centred `(1 + weight)` gain — the layer norm
+/// Qwen3.5 (`Qwen3NextRMSNorm`) applies to its linear-attention layers.
+pub(crate) fn gemma_rms_norm<'f, 'a>(
+    exec: &Executor,
+    frame: &'f Frame<'a>,
+    h: &Tensor<'_>,
+    weight: TensorRef<'_>,
+    eps: f32,
+) -> Result<Tensor<'f>> {
+    let s = &h.desc().shape;
+    let mut out = frame.tensor(h.desc().dtype, &s.dims[..s.rank as usize]);
+    exec.gemma_rms_norm(out.as_mut(), h.as_ref(), weight, eps)?;
+    Ok(out)
+}
+
 /// Row-parallel epilogue: sum partials across the tensor-parallel group via the
 /// backend's `Collective` all-reduce.
 ///

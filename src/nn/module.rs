@@ -5,7 +5,7 @@
 use hal_api::error::Result;
 use hal_api::ops::attention::{PagedPrefillShape, PagedRagged};
 use hal_api::ops::collective::Communicator;
-use hal_api::tensor::TensorRef;
+use hal_api::tensor::{DevicePtr, TensorRef};
 use hal_api::{Capabilities, Executor, PreparedAttn};
 
 use crate::tensor_mem::{Frame, Tensor};
@@ -56,6 +56,49 @@ pub struct Inputs<'i> {
     /// by every attention launch while the batch shape is unchanged. Borrowed, so
     /// the plan it came from must outlive the forward that reads it.
     pub prefill: &'i PreparedAttn<'i>,
+    /// This forward's linear-attention (Gated DeltaNet) state binding — `None`
+    /// for a model without linear-attention layers. The sequence boundaries
+    /// themselves are not repeated here: a gated-delta layer reads them from
+    /// [`ragged`](Self::ragged)'s query `indptr`, which is exactly the
+    /// `cu_seqlens` its kernels take.
+    pub linear: Option<LinearAttnInputs<'i>>,
+}
+
+/// The per-forward **linear-attention state binding**: the recurrent-state slot
+/// each sequence of the batch owns, and every linear-attention layer's state
+/// pools.
+///
+/// A Gated DeltaNet layer carries state across forwards — a rolling conv window
+/// and a `V×K` recurrent matrix per head — kept in engine-owned pools addressed
+/// by one slot per request (see `hal_api::ops::gated_delta`). The slot table is
+/// batch state, identical for every linear layer, so it is built once per
+/// forward; the pools are per layer and persistent. Until the state cache lands
+/// beside [`kv_cache`](crate::kv_cache) the caller owns both and lends them here.
+#[derive(Clone, Copy)]
+pub struct LinearAttnInputs<'i> {
+    /// `[num_sequences]` `i32` state slot of each sequence, host copy.
+    pub slots_host: &'i [i32],
+    /// Device copy of [`slots_host`](Self::slots_host).
+    pub slots: DevicePtr,
+    /// Slabs in each pool — every layer's pools are sized for the same slots.
+    pub pool_size: u32,
+    /// One entry per linear-attention layer, indexed by the layer's
+    /// `state_index` (its ordinal among the linear layers, not its depth).
+    pub layers: &'i [LinearLayerState<'i>],
+}
+
+/// One linear-attention layer's state pools.
+///
+/// The kernels update both **in place**. They are held as [`TensorRef`] because
+/// [`Inputs`] is shared by every layer of the forward; each layer writes only its
+/// own entry (and, within it, only the batch's slots), so no two launches alias.
+#[derive(Clone, Copy)]
+pub struct LinearLayerState<'i> {
+    /// `[pool_size, conv_dim, conv_kernel - 1]` rolling conv window, in the
+    /// activation dtype.
+    pub conv: TensorRef<'i>,
+    /// `[pool_size, HV, V, K]` `f32` recurrent state.
+    pub ssm: TensorRef<'i>,
 }
 
 /// A composable sub-block (attention / MLP / MoE / …). One imperative `forward`

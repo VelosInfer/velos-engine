@@ -22,12 +22,22 @@ use crate::nn::Model;
 /// beside the blocks that consume them ([`crate::nn::blocks`]) and re-exported
 /// here so a loader reads one vocabulary — `models` — without tracking which
 /// family namespace each bundle lives in.
+pub use crate::nn::blocks::qwen3::LinearAttentionWeights;
 pub use crate::nn::blocks::{AttentionWeights, MlpWeights};
 
-/// One decoder layer's weights: an optional attention sub-layer plus the MLP.
+/// The token-mixer weights of one decoder layer, matching its [`LayerKind`].
+#[derive(Clone, Copy)]
+pub enum MixerWeights<'w> {
+    /// Full-attention weights.
+    Full(AttentionWeights<'w>),
+    /// Gated DeltaNet weights.
+    Linear(LinearAttentionWeights<'w>),
+}
+
+/// One decoder layer's weights: an optional token-mixer sub-layer plus the MLP.
 pub struct LayerWeights<'w> {
-    /// Attention weights, present on a full-attention layer.
-    pub attention: Option<AttentionWeights<'w>>,
+    /// Mixer weights; `None` on an MLP-only layer.
+    pub mixer: Option<MixerWeights<'w>>,
     /// MLP weights, present on every layer.
     pub mlp: MlpWeights<'w>,
 }

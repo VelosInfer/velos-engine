@@ -4,7 +4,7 @@
 
 mod config;
 
-pub use config::{LinearAttentionConfig, MoeConfig, MropeConfig, Qwen35Config};
+pub use config::{MoeConfig, MropeConfig, Qwen35Config};
 
 use crate::models::config::{ConfigResult, Json, ModelConfig};
 use crate::models::family::ModelFamily;

@@ -8,6 +8,7 @@
 use hal_api::ops::position::RopeParams;
 
 use crate::models::config::{ConfigError, ConfigResult, Json, LayerKind, ModelConfig, QuantConfig};
+use crate::nn::blocks::qwen3::GatedDeltaNetConfig;
 use crate::nn::blocks::DecoderConfig;
 
 /// Tokens per KV page. An engine knob rather than a checkpoint fact; fixed
@@ -21,16 +22,6 @@ pub struct MoeConfig {
     pub experts_per_token: usize,
     pub expert_intermediate: usize,
     pub shared_expert_intermediate: usize,
-}
-
-/// Linear-attention (Gated DeltaNet) layer settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LinearAttentionConfig {
-    pub conv_kernel: usize,
-    pub key_heads: usize,
-    pub key_head_dim: usize,
-    pub value_heads: usize,
-    pub value_head_dim: usize,
 }
 
 /// Multimodal rotary embedding layout (`rope_parameters`).
@@ -48,7 +39,6 @@ pub struct Qwen35Config {
     /// full attention; the rest are linear attention.
     pub full_attention_interval: usize,
     pub moe: MoeConfig,
-    pub linear_attention: LinearAttentionConfig,
     pub mrope: Option<MropeConfig>,
     /// Multi-token-prediction layers shipped beside the main stack.
     pub mtp_layers: usize,
@@ -107,9 +97,24 @@ pub fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)> {
         None
     };
 
+    let linear = if layers.contains(&LayerKind::LinearAttention) {
+        Some(GatedDeltaNetConfig {
+            hidden: decoder.hidden,
+            key_heads: t.uint("linear_num_key_heads")?,
+            key_head_dim: t.uint("linear_key_head_dim")?,
+            value_heads: t.uint("linear_num_value_heads")?,
+            value_head_dim: t.uint("linear_value_head_dim")?,
+            conv_kernel: t.uint("linear_conv_kernel_dim")?,
+            eps: decoder.eps,
+        })
+    } else {
+        None
+    };
+
     let common = ModelConfig {
         layers,
         decoder,
+        linear,
         vocab_size: t.uint("vocab_size")?,
         max_position_embeddings: t.uint("max_position_embeddings")?,
         quant,
@@ -130,13 +135,6 @@ pub fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)> {
             experts_per_token: t.uint("num_experts_per_tok")?,
             expert_intermediate: t.uint("moe_intermediate_size")?,
             shared_expert_intermediate: t.uint("shared_expert_intermediate_size")?,
-        },
-        linear_attention: LinearAttentionConfig {
-            conv_kernel: t.uint("linear_conv_kernel_dim")?,
-            key_heads: t.uint("linear_num_key_heads")?,
-            key_head_dim: t.uint("linear_key_head_dim")?,
-            value_heads: t.uint("linear_num_value_heads")?,
-            value_head_dim: t.uint("linear_value_head_dim")?,
         },
         mrope,
         mtp_layers: if t.has("mtp_num_hidden_layers") { t.uint("mtp_num_hidden_layers")? } else { 0 },
@@ -169,7 +167,12 @@ mod tests {
 
         assert_eq!(q.full_attention_interval, 4);
         assert_eq!(q.moe, MoeConfig { num_experts: 256, experts_per_token: 8, expert_intermediate: 512, shared_expert_intermediate: 512 });
-        assert_eq!((q.linear_attention.key_heads, q.linear_attention.value_heads, q.linear_attention.conv_kernel), (16, 32, 4));
+        assert!(c.linear.is_none(), "the repo config's only layer is full attention");
+
+        let mut doc: serde_json::Value = serde_json::from_str(&repo_config()).unwrap();
+        doc["text_config"]["layer_types"] = serde_json::json!(["linear_attention"]);
+        let l = parse_str(&doc.to_string()).unwrap().0.linear.expect("a linear layer yields the GDN config");
+        assert_eq!((l.key_heads, l.value_heads, l.conv_kernel, l.hidden), (16, 32, 4, 2048));
         assert_eq!(q.mrope, Some(MropeConfig { section: vec![11, 11, 10], interleaved: true }));
         assert_eq!((q.mtp_layers, q.tie_word_embeddings), (1, false));
     }

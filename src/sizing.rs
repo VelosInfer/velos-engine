@@ -39,7 +39,9 @@ mod tests {
     use hal_api::{Executor, Registry};
 
     use crate::models::tiny::TinyModel;
-    use crate::models::{AttentionWeights, LayerKind, LayerWeights, MlpWeights, ModelConfig, ModelFactory, Weights};
+    use crate::models::{
+        AttentionWeights, LayerKind, LayerWeights, MixerWeights, MlpWeights, ModelConfig, ModelFactory, Weights,
+    };
     use crate::nn::blocks::{DecoderConfig, QkvPrepare};
     use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
@@ -50,6 +52,7 @@ mod tests {
     fn cfg() -> ModelConfig {
         ModelConfig {
             layers: vec![LayerKind::FullAttention; 3],
+            linear: None,
             decoder: DecoderConfig {
                 hidden: H,
                 // Wider head shard than the residual stream, so the o_proj is in the
@@ -78,15 +81,17 @@ mod tests {
         // The weights mirror the model's structure: even layers have attention.
         let mut layers = Vec::with_capacity(c.n_layers());
         for l in 0..c.n_layers() {
-            let attention = (l % 2 == 0).then(|| AttentionWeights {
-                input_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
-                qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
-                o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
-                q_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
-                k_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
+            let mixer = (l % 2 == 0).then(|| {
+                MixerWeights::Full(AttentionWeights {
+                    input_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
+                    qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
+                    o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
+                    q_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
+                    k_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
+                })
             });
             let mlp = MlpWeights { norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])) };
-            layers.push(LayerWeights { attention, mlp });
+            layers.push(LayerWeights { mixer, mlp });
         }
         Weights { layers }
     }

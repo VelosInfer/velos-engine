@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use crate::nn::blocks::qwen3::GatedDeltaNetConfig;
 use crate::nn::blocks::DecoderConfig;
 
 /// What kind of token mixer a decoder layer uses — decides, e.g., whether the
@@ -32,6 +33,8 @@ pub struct ModelConfig {
     pub layers: Vec<LayerKind>,
     /// The knobs every decoder layer's blocks read.
     pub decoder: DecoderConfig,
+    /// The Gated DeltaNet knobs; `Some` iff any layer is `LinearAttention`.
+    pub linear: Option<GatedDeltaNetConfig>,
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     /// `None` for an unquantized checkpoint.

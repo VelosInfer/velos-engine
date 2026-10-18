@@ -18,7 +18,7 @@
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
-use super::{Ctx, Inputs, KvMeta, PrefillPlan};
+use super::{Ctx, Inputs, KvMeta, LinearAttnInputs, PrefillPlan};
 
 // Only the `#[cfg(test)]` stub constructor needs these; `with_inputs` and the
 // fields do not.
@@ -35,6 +35,9 @@ pub struct ForwardBatch<'f> {
     positions: TensorRef<'f>,
     kv: KvMeta<'f>,
     plan: PrefillPlan<'f>,
+    /// The linear-attention state binding, for a model with Gated DeltaNet
+    /// layers (see [`Self::with_linear`]); `None` otherwise.
+    linear: Option<LinearAttnInputs<'f>>,
 }
 
 impl<'f> ForwardBatch<'f> {
@@ -55,7 +58,15 @@ impl<'f> ForwardBatch<'f> {
     ) -> Result<Self> {
         let kv = KvMeta::stub_single_request(frame, cx.exec, tokens, cfg.page_size)?;
         let plan = PrefillPlan::stub_single_shape(frame, cx.exec, cfg, cx.spec, &kv.ragged(), tokens)?;
-        Ok(Self { positions, kv, plan })
+        Ok(Self { positions, kv, plan, linear: None })
+    }
+
+    /// Bind the linear-attention state (slot table + per-layer pools) this
+    /// forward's Gated DeltaNet layers read and update. The caller owns that
+    /// state until the state cache lands, so it is lent in rather than built here.
+    pub fn with_linear(mut self, linear: LinearAttnInputs<'f>) -> Self {
+        self.linear = Some(linear);
+        self
     }
 
     /// Run the scheduler once and lend this forward's [`Inputs`] to `run`. The
@@ -70,6 +81,7 @@ impl<'f> ForwardBatch<'f> {
             ragged,
             prefill_shape: self.plan.shape(),
             prefill: &prepared,
+            linear: self.linear,
         })
     }
 }
