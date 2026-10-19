@@ -40,7 +40,7 @@ pub trait CandidateSource {
     /// running 队列的下一个候选，保持准入顺序。
     fn next_running(&mut self) -> Option<Candidate>;
 
-    /// admission 队列的下一个候选（新请求和被抢占请求），默认按入队顺序。
+    /// admission 队列的下一个候选：先是被抢占请求（后抢占者在前），再按入队顺序的新请求。
     fn next_admission(&mut self) -> Option<Candidate>;
 
     /// running 队列尾部请求，供选择抢占受害者；不触发 lookup。
@@ -76,7 +76,7 @@ pub enum SchedulingDecision {
         selections: Vec<WorkSelection>,
         budget: Budget,
     },
-    /// 仅选择 running 中的请求；Core 安全 release 后移回 admission。
+    /// 仅选择 running 中的请求；Core 安全 release 后移到 admission 队首。
     Preempt(RequestId),
     /// 当前没有可执行工作；只在确实需要新的 Engine 命令时返回。
     Wait,

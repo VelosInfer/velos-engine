@@ -4,7 +4,7 @@ use std::{ops::Range, sync::Arc};
 
 use super::{
     cache::CacheReservation,
-    types::{InterfaceResult, RequestId, SamplingParams, TokenContext, TokenId},
+    types::{InterfaceResult, RequestId, SamplingParams, TokenContext, TokenId, TokenLogprobs},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,9 +29,10 @@ pub struct SampleRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct WorkItem {
+pub struct WorkItem<'a> {
     pub request_id: RequestId,
-    pub context: Arc<TokenContext>,
+    /// 借用 Core 持有的历史；批次存活期间 Core 不修改它。
+    pub context: TokenContext<'a>,
     /// 已知 token 的半开区间 [start, end)，从可续算前沿 start 计算到 end。
     /// 后端决定前驱由历史 KV、窗口还是状态快照提供；初版只实现普通 KV。
     /// 投机时额外预留 end 之后最多 max_draft_tokens 个位置，由 Worker 填入草稿。
@@ -41,9 +42,9 @@ pub struct WorkItem {
 }
 
 #[derive(Clone, Debug)]
-pub struct ExecutionBatch {
+pub struct ExecutionBatch<'a> {
     /// 非空，且每个 request_id 最多出现一次。
-    pub items: Vec<WorkItem>,
+    pub items: Vec<WorkItem<'a>>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +52,9 @@ pub struct RequestExecutionResult {
     pub request_id: RequestId,
     /// 最终可追加的输出，包括接受的草稿及 replacement / bonus，已按长度和 stop 截断。
     /// 无 sample 时为空，Normal 恰好一个，投机为 1..=1 + max_draft_tokens 个。
-    pub accepted_tokens: Arc<[TokenId]>,
+    pub accepted_tokens: Vec<TokenId>,
+    /// `SamplingParams.logprobs` 为 None 时为空；否则与 accepted_tokens 等长、一一对应。
+    pub logprobs: Vec<TokenLogprobs>,
     /// 目标模型实际 forward 的位置数：已知范围长度 + 实际验证的草稿数。
     /// 被拒绝的位置也计入；不是 accepted_tokens.len()，不含 draft 模型成本。
     /// 投机结果须满足 1 <= accepted_tokens.len() <= verified_tokens <= 1 + 深度上限。
@@ -76,7 +79,7 @@ pub trait WorkerExecutor {
     /// 物理 block table / slot mapping 只在 Worker 与缓存后端内部解释。
     fn execute(
         &mut self,
-        batch: &ExecutionBatch,
+        batch: &ExecutionBatch<'_>,
         reservation: &CacheReservation,
     ) -> InterfaceResult<ExecutionReport>;
 }

@@ -10,6 +10,7 @@ use super::{
 /// 同进程后端对象。只有匹配的 Cache / Worker 适配器可以解释内部 payload。
 /// Scheduler 只持有、借给 Worker、交给 Cache；句柄绑定 reserve 时的整个批次。
 /// 只保存拥有所有权的后端数据，不保存借用单次 forward Frame 的 KvMeta。
+/// commit / abort 都按值消耗句柄，由类型系统保证每批恰好结束一次。
 /// Drop 只销毁句柄对象，不能代替显式 commit / abort。
 pub type CacheReservation = Box<dyn Any>;
 
@@ -30,8 +31,20 @@ pub struct ContextCoverage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReservationMiss {
+    /// 当前容量不足；释放其他请求（抢占）后可能满足。
     NoCapacity,
+    /// 共享候选路径已失效，重新 lookup 即可。
     PrefixChanged,
+    /// 即使本请求独占全部可分配资源也无法满足（如上下文超出 VA / 物理容量上限）。
+    /// 重试或抢占都不会成功；Core 以 `Failed` 结束该请求，不交给策略抢占。
+    Unsatisfiable,
+}
+
+/// commit 失败时归还 reservation，使 Core 仍能调用 abort 清理本批资源。
+#[derive(Debug)]
+pub struct CommitFailure {
+    pub error: InterfaceError,
+    pub reservation: CacheReservation,
 }
 
 /// lookup 失败的影响范围。lookup 只读，不分配、不改页表，因此可按请求隔离。
@@ -74,7 +87,7 @@ pub enum ReserveOutcome {
     },
 }
 
-/// 方法返回前完成自己发起的 D2D；失败清理 / release / reclaim 前也须先等待相关访问结束。
+/// 方法返回前完成自己发起的 TokenContext<'_>lease / reclaim 前也须先等待相关访问结束。
 pub trait ContextCacheGateway {
     fn constraints(&self) -> CacheConstraints;
 
@@ -97,19 +110,22 @@ pub trait ContextCacheGateway {
     /// 不承诺 allocator 事务；Unavailable / Err 可清空本批请求 KV，不能发布输出。
     /// 清理覆盖 reserve 失败时各 pool 已分配但 tokens 尚未推进的页面。
     /// 写入不能破坏前缀缓存节点或其他请求所持有的共享数据。
-    fn reserve(&mut self, batch: &ExecutionBatch) -> InterfaceResult<ReserveOutcome>;
+    /// 判定"独占也放不下"时返回 Unsatisfiable，而不是 NoCapacity，保证调度有界推进。
+    fn reserve(&mut self, batch: &ExecutionBatch<'_>) -> InterfaceResult<ReserveOutcome>;
 
     /// 接收 Core 校验后的完整报告，确认有效前缀，之后才允许 Core 发布 accepted_tokens。
     /// 这是 Gateway 的逻辑确认，不是 Manager API 或 VMM 的物理 commit。
     /// 无 sample 时最多保留到 end；有 sample 时最多保留到 end + accepted_tokens.len() - 1。
     /// 最后一个输出统一留待下轮计算，拒绝 / 多算尾部不得进入有效前沿或共享索引。
     /// 页表须截到有效前沿；若后端暂不能截断，允许整请求 release 后重算，lookup 为准。
-    /// Err 时 Core 不追加输出，句柄仍可 abort；不承诺恢复执行前的缓存状态。
+    /// 按值接收句柄：成功后句柄被消耗，不能再 commit / abort。
+    /// 失败时通过 [`CommitFailure`] 归还句柄，Core 不追加输出并随后 abort；
+    /// 不承诺恢复执行前的缓存状态。
     fn commit(
         &mut self,
-        reservation: &CacheReservation,
+        reservation: CacheReservation,
         report: &ExecutionReport,
-    ) -> InterfaceResult<()>;
+    ) -> Result<(), CommitFailure>;
 
     /// 放弃本批结果，允许 release 本批请求的整个页表，清零有效前沿。
     /// Scheduler 保存的 prompt / 已确认输出不受影响；后续只能重新 lookup / 重算。

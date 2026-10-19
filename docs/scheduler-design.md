@@ -45,7 +45,7 @@ Scheduler 内部保存一个请求表和三个队列。请求表拥有请求数�
 
 ```text
 requests:  HashMap<RequestId, RequestRuntime>
-admission: VecDeque<RequestId>   // Waiting / Preempted
+admission: VecDeque<RequestId>   // Preempted 在队首，Waiting 在其后
 running:   VecDeque<RequestId>   // Running，保持准入顺序
 blocked:   VecDeque<RequestId>   // 等待 Engine 提供 prompt
 ```
@@ -55,13 +55,19 @@ Prefill / Decode 由逻辑 token 位置计算，不再各建一个队列。
 
 | 触发 | 队列变化 |
 | --- | --- |
-| `Submit`，prompt 已准备好 | 进入 admission |
+| `Submit`，prompt 已准备好 | 进入 admission 尾部 |
 | `Submit`，prompt 为 Pending | 进入 blocked |
-| `ProvidePrompt` | blocked → admission |
+| `ProvidePrompt` | blocked → admission 尾部 |
 | reserve 成功，首次准入或恢复 | admission → running |
 | 执行后尚未结束 | 留在 running |
-| 抢占且 release 成功 | running → admission 尾部，标记为 Preempted |
+| 抢占且 release 成功 | running → admission **队首**，标记为 Preempted |
+| reserve 返回 Unsatisfiable | release 后退出队列，发送 Finished { Failed } |
 | 停止、长度上限、取消、关闭或失败 | release 后退出队列，发送 Finished |
+
+被抢占的请求已经发布过输出，Engine 侧流式响应处于半途；放回队首可避免它排在全部
+新请求之后而长期饥饿（与 vLLM V1 `waiting.prepend_request` 一致）。
+连续抢占多个时，后被抢占的位于更前面：抢占从 running 尾部（最晚准入者）开始，
+因此恢复顺序与原准入顺序一致。
 
 容量不足只表示本批不能执行，不进入 blocked，也不修改请求生命周期。
 blocked 初版只处理 prompt 尚未就绪这一种明确依赖，唤醒方只有 Engine。
@@ -75,7 +81,10 @@ KV 覆盖由 Gateway 查询，Scheduler 不维护另一套物理容量账本。
 
 ### 3.1 创建与运行
 
-`SchedulerCore::new(cache, worker, policy)` 接收三个依赖对象。
+`SchedulerCore::new(cache, worker, policy)` 接收三个依赖对象，校验其静态约束
+（如 `prefill_chunk_alignment > 0`）后返回 `InterfaceResult<SchedulerCore>`。
+`SchedulerCore` 是具体结构体而非 trait：只有一个实现，trait 带构造函数没有收益。
+请求表与队列为私有字段，随调度循环实现时加入；当前 `run` 直接返回 Err。
 策略通过 `Box<dyn SchedulingPolicy>` 注入，无需 registry、factory 或多种子策略。
 Core 读取 `WorkerExecutor::max_draft_tokens()`，将该能力上限交给策略；0 表示仅普通执行。
 具体策略对象自己保存 Budget 配置；Scheduler 不再通过 `SchedulerConfig` 或 `PolicyInput`
@@ -100,9 +109,11 @@ Engine 不接触 BatchPlan、reservation、执行报告和 commit。
 | `Submit(GenerationRequest)` | 提交请求；prompt 可为 Ready 或 Pending |
 | `ProvidePrompt { request_id, token_ids }` | 补齐 blocked 请求的输入 |
 | `Cancel(request_id)` | 在下一个 batch 边界取消请求 |
-| `Shutdown` | 当前 batch 完成后，结束其余请求并退出 |
-
-`GenerationRequest` 包括 ID、cache namespace、prompt、最大生成长度和采样参数。
+Ready prompt 与 `ProvidePrompt` 都以 `Vec<TokenId>` 交出所有权，Core 之后在其后原地追加输出。
+Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt 必须非空，
+`max_new_tokens > 0`；`temperature` 必须有限且非负，`top_p` 必须满足 `0 < top_p <= 1`。
+`temperature = 0` 表示 greedy。默认 EOS 由 Engine 放进 `stop_token_ids`。
+`logprobs: Option<usize>` 为 Some(k) 时要求每个输出附带所选 token 及前 k 个候选的对数概率
 Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt 必须非空，
 `max_new_tokens > 0`；`temperature` 必须有限且非负，`top_p` 必须满足 `0 < top_p <= 1`。
 `temperature = 0` 表示 greedy。默认 EOS 由 Engine 放进 `stop_token_ids`。
@@ -113,9 +124,20 @@ Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt �
 
 ### 3.3 事件与取消边界
 
-| `SchedulerEvent` | 含义 |
-| --- | --- |
-| `Token { request_id, token_id }` | 一次已经确认的新输出 |
+| `SchedulerEvent` | 含义 |, logprobs }` | 一次已经确认的新输出；logprobs 仅在请求要求时为 Some |
+| `Finished { request_id, reason }` | StopToken / Length / Cancelled / Shutdown / Failed |
+| `CommandRejected { request_id, message }` | 某条输入命令未被接受 |
+| `StepStats(StepStats)` | 每个成功 commit 的批次一条调度指标，在该批 Token / Finished 之后 |
+
+`StepStats` 包含批次请求数、prefill / decode 计算位置数、verified / accepted token 数、
+本批形成前的候选访问数、lookup 次数、抢占次数，以及调度耗时与执行耗时。
+它是 §5.1 验证指标的出口，只描述逻辑工作量，不含页表或显存细节；
+Engine 可忽略该事件，不影响请求语义。
+
+logprobs 取自目标模型 logits 的 log_softmax，不含 temperature / top_p 处理；
+投机时同样来自目标模型验证位置，不来自 draft 模型。因此取消的最坏延迟约为一个
+batch 的执行时间，主要由长 prefill chunk 决定；需要更低取消延迟时，由策略调小 Budget
+的 `prefill_tokens`，不在同步 batch 中途插入取消点。
 | `Finished { request_id, reason }` | StopToken / Length / Cancelled / Shutdown / Failed |
 | `CommandRejected { request_id, message }` | 某条输入命令未被接受 |
 
@@ -125,9 +147,13 @@ Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt �
 采样出 stop token 时，先发送这个 Token，再以 StopToken 结束；Engine 如需隐藏 EOS，
 在展示层处理。同一 token 同时满足 stop 与长度上限时，以 StopToken 为结束原因。
 
-Cancel / Shutdown 不打断正在运行的同步 batch。该 batch 的有效输出可以先于取消事件
-出现；Core 在下一次选择新 batch 之前处理已排队命令。Shutdown 和输入断连都给剩余请求
-发送 Shutdown 终态。发送事件时若发现接收端断开，Core 停止新执行、清理资源并让 run
+Cancel / Shut<'a>` 是借用视图：`namespace: &CacheNamespace`、`prompt_len`、`token_ids: &[TokenId]`。
+token 序列是 prompt 加已确认输出，`0 < prompt_len <= token_ids.len()`。
+历史由 Scheduler 以 `Vec<TokenId>` 持有并原地追加，摊还 O(1)；不再每步把整段历史
+拷贝成新的 `Arc<[TokenId]>`。视图只存在于一次 lookup，或一个批次的
+reserve → execute → commit 期间；其间 Core 不修改历史，追加发生在 commit 之后。
+Cache / Worker 若需跨调用保留内容（如前缀索引键），自行拷贝所需部分。
+发送事件时若发现接收端断开，Core 停止新执行、清理资源并让 run
 返回错误。空闲时标准库通道不能主动探测事件接收端断开，Engine 放弃事件接收时也应关闭
 全部命令发送端。若 run 返回 Err 或事件通道异常关闭，Engine 将尚未收到 Finished 的请求
 统一视为失败，不再等待逐请求终态。
@@ -295,7 +321,7 @@ remaining_output_tokens - 1 的最小值；k 为 0 或不符合稳态条件时�
 因剩余预算无法得到非空范围的候选本批跳过，不改变其队列。
 Run 最终必须能生成非空批次；存在可执行候选时返回空批次或 Wait 属于策略错误。
 
-未来默认策略先采用 running 优先 + admission FCFS + chunked prefill。
+未来默认策略先采用 running 优先 + admission FCFS（被抢占请求在 admission 队首）+ chunked prefill。
 发生容量不足时优先暂缓新准入、尝试已有 running；必要时选择 running 尾部进行抢占。
 此策略当前只规定行为，不提供具体实现。
 
@@ -336,7 +362,7 @@ running / waiting 逐个读取请求，在预算耗尽或准入数量达到上�
 ```rust,ignore
 pub trait CandidateSource {
     fn next_running(&mut self) -> Option<Candidate>;   // 按准入顺序
-    fn next_admission(&mut self) -> Option<Candidate>; // 按入队顺序
+    fn next_admission(&mut self) -> Option<Candidate>; // 被抢占者在前，再按入队顺序
     fn running_tail(&self) -> Option<RequestId>;       // 抢占用，不 lookup
 }
 ```
@@ -345,7 +371,7 @@ pub trait CandidateSource {
 - 选抢占受害者只需 ID，`running_tail` 不触发 lookup。
 - Core 记录本次已获取的候选：`Run.selections` 只能引用其中的请求，构造 batch 时直接
   复用其 ready_tokens，不重复 lookup。重新规划时新建视图，不复用旧结果。
-- 视图天然统计候选访问数与 lookup 次数，作为 §5.1 的验证指标来源。
+- 视图天然统计候选访问数与 lookup 次数，经 `StepStats` 事件上报，作为 §5.1 的验证指标。
 
 使用 `&mut dyn` 而非泛型迭代器，是因为策略以 `Box<dyn SchedulingPolicy>` 注入，
 `decide` 必须保持对象安全。
@@ -381,14 +407,14 @@ lookup 只读，不分配、不修改页表，因此失败可以按请求隔离�
 | `constraints()` | 返回逻辑切片对齐约束，构造后保持不变 |
 | `lookup(id, context, max_prefix_tokens)` | 返回内容匹配、可实际采用且不超过上限的联合续算前沿；共享路径失败降级为未命中，错误按 `LookupError` 区分请求级 / 后端级（§5.3） |
 | `reserve(batch)` | 校验前沿、采用 / 扩展请求页表，准备整个 batch 的资源与执行视图 |
-| `commit(reservation, report)` | 按 accepted 序列确认有效前缀，裁掉验证尾部；之后 Core 才能发布输出 |
+| `commit(reservation, report)` | 按值消耗句柄；按 accepted 序列确认有效前缀，裁掉验证尾部；之后 Core 才能发布输出 |
 | `abort(reservation)` | 丢弃结果，允许释放本批请求整个页表以清理，无需恢复旧 KV |
 | `release(id)` | 解除请求页表持有；物理 reclaim 由 Gateway 内部按需执行 |
 
 `CacheReservation = Box<dyn Any>` 只保存同进程拥有所有权的后端事实，绑定一个 batch。
 Cache 创建它，匹配的 Worker 适配器读取；Scheduler 不解释 payload。
 借用 per-forward Frame 的 KvMeta 不放在句柄里，Worker 在 execute 内临时构造。
-Drop 不能代替 commit / abort；成功 commit 后句柄不能再次使用。
+commit / abort 都按值接收句柄，由类型系统保证每批恰好结束一次；Drop 不能代替两者。
 所有 Gateway 方法返回前完成自己发起的 D2D；失败准备后可能不会调用 Worker，不能依赖
 Worker 代为等待。失败清理、abort、release 和 reclaim 前同样先等待相关资源访问结束。
 commit 内 capture 触发的复制也要在 commit 返回前完成。初版直接同步，不增加 fence 接口。
@@ -421,18 +447,22 @@ Manager 跨 pool 分配失败时，可能留下已分配页而不推进 tokens�
 Unavailable 指出第一个无法满足的请求及原因：
 
 - PrefixChanged：共享候选路径已失效，重新查询。
-- NoCapacity：容量不足，可缩批或由策略选择整请求抢占。
+- NoCapacity：当前容量不足，可缩批或由策略选择整请求抢占。
+- Unsatisfiable：即使该请求独占全部可分配资源也无法满足；Core 直接以 Failed 结束它，
+  不交给策略抢占（§8.1）。
 
 commit 是 Gateway 对执行结果的逻辑确认，不对应 Manager 中一个同名方法，也不是
 VMM 的物理 commit。只有有效且属于最终历史的合法范围才可进入 prefix 索引；
 捕获内容键使用原 context 加 accepted_tokens，排除拒绝草稿和末位未保留输出。可选的前缀捕获失败
 只有在后端已清理新增引用 / 页面并结束复制时，才可降级为放弃本次共享；否则按后端错误处理。
-commit 返回 Err 时不发布输出，随后 abort 可以丢弃本批所有请求 KV。
+commit 按值接收句柄；失败时返回 `CommitFailure { error, reservation }` 归还句柄，
+Core 不发布输出，随后用它 abort，可以丢弃本批所有请求 KV。
 
 release 只归还引用，不能声称显存立即可供其他池分配。Gateway 在容量压力下释放可驱逐
 的 prefix 节点、调用 pool.reclaim，再尝试分配；Core 只决定请求级抢占。
-超长上下文、VA 页容量耗尽或多次驱逐 / reclaim 后仍无进展，必须有界失败，不能无限重试
-同一个 OOM，也不能 Wait 等待本地同步缓存不会产生的通知。
+超长上下文、VA 页容量耗尽或多次驱逐 / reclaim 后仍无进展，必须有界失败：
+单请求超限返回 Unsatisfiable，不能报告为 NoCapacity 让 Core 无限抢占重试，
+也不能 Wait 等待本地同步缓存不会产生的通知。
 abort / release 失败时停止派发，尽力清理并让 run 返回 Err。
 release 对不存在的页表成功，允许清理路径重复调用。
 
@@ -443,12 +473,12 @@ release 对不存在的页表成功，允许清理路径重复调用。
 ```rust,ignore
 fn execute(
     &mut self,
-    batch: &ExecutionBatch,
+    batch: &ExecutionBatch<'_>,
     reservation: &CacheReservation,
 ) -> InterfaceResult<ExecutionReport>;
 ```
 
-Worker 从 WorkItem 得到实际已知 token、逻辑范围、采样参数和投机上限，从句柄取得
+Worker 从 WorkItem 得到实际已知 token（借用视图）、逻辑范围、采样参数和投机上限，从句柄取得
 物理缓存视图。成功报告必须为 batch 中每个 request 恰好返回一项。
 
 Core 在 cache commit 前逐项校验：
@@ -458,6 +488,8 @@ Core 在 cache commit 前逐项校验：
 - Speculative：已知范围长度为 1；1 <= verified_tokens <= 1 + k，
   且 1 <= accepted_tokens.len() <= verified_tokens。
 - 输出数不超过 remaining_output_tokens；若含 stop token，它必须是该序列最后一个。
+- 请求了 logprobs 时，`logprobs` 与 accepted_tokens 等长，每项 top 长度不超过 k；
+  未请求时为空。
 - 计算和可保留前沿均不越过本批预留上限，所有长度运算安全。
 
 正常拒绝草稿不是失败；仍 commit accepted 前缀。模型执行失败或报告不合法时整批 abort，
@@ -483,9 +515,10 @@ execute 无论成功还是失败，返回时本批 kernel、必要的 prefix ado
   -> cache.reserve
   -> worker.execute
   -> Core 校验 accepted_tokens / verified_tokens / stop / 长度
-  -> cache.commit(reservation, report)（确认 accepted 前缀并裁尾）
-  -> 追加 accepted_tokens，依次发送 Token
+  -> cache.commit(reservation, report)（按值消耗句柄；确认 accepted 前缀并裁尾）
+  -> 原地追加 accepted_tokens，依次发送 Token（附 logprobs）
   -> 已结束请求 cache.release，移除并发送 Finished
+  -> 发送本批 StepStats
   -> 下一轮；确实需要新的 Engine 命令时，按合法 Wait 阻塞等待
 ```
 
@@ -493,9 +526,10 @@ execute 无论成功还是失败，返回时本批 kernel、必要的 prefix ado
 | --- | --- |
 | lookup `Request` 错误 | 仅该请求 release 并以 Failed 结束；其他请求继续（§5.3） |
 | lookup `Backend` 错误 | 丢弃本次决定，按下方后端 Err 处理 |
-| reserve Unavailable | 队列与输出历史不变，但 KV 可已被清空；重新 lookup / 缩批 / 抢占 |
+| reserve Unavailable（NoCapacity / PrefixChanged） | 队列与输出历史不变，但 KV 可已被清空；重新 lookup / 缩批 / 抢占 |
+| reserve Unavailable（Unsatisfiable） | 仅该请求 release 并以 Failed 结束；重新规划（§8.1） |
 | execute Err / 报告不合法 | 先 abort；本批请求不增加输出历史，然后按 Core 级错误退出 |
-| commit Err | 先 abort；本批不发布输出 |
+| commit Err | 用 `CommitFailure` 归还的句柄 abort；本批不发布输出 |
 | 后端 Err / 无法清理 / 策略不合法 | 停止新执行，尽力 release 所有活跃请求并返回 Err |
 
 除 lookup 的请求级错误外，初版将非预期后端错误视为 Core 级失败，不实现复杂的逐请求
@@ -505,11 +539,27 @@ execute 无论成功还是失败，返回时本批 kernel、必要的 prefix ado
 
 抢占只在两个 batch 之间进行，且先 release，后迁移队列。
 已确认输出历史不变；下一次运行重新 lookup，必要时回放 prompt 和历史输出。
-`src/scheduler/` 仅包含五个接口模块：`types`、`scheduler_core
+
+### 8.1 推进保证
+
+为避免"reserve 失败 → 抢占 → 再失败"的活锁，每一轮规划须满足：
+
+- reserve 返回 `Unsatisfiable` 的请求不再参与重试或抢占：Core release 它，以
+  `Finished { Failed }` 结束，然后重新规划。Gateway 负责判定"独占全部可分配资源也放不下"
+  （如上下文超出 VA / 物理上限），不得把这种情况报告为 NoCapacity。
+- `NoCapacity` 时策略可以缩批或抢占；每次抢占都使 running 严格变短，因此单轮规划中
+  抢占次数不超过本轮开始时的 running 长度。
+- running 为空且候选仍报告 NoCapacity，说明 Gateway 误判：Core 将其当作 Unsatisfiable
+  处理（Failed 结束该请求），不再无限重试。
+
+于是只要存在可执行候选，每一轮要么成功派发一个非空批次，要么让至少一个请求离开
+running 或进入终态；规划在有限步内结束。
+
 ## 9. 本次交付与后续实现
 
-Rust crate 仅包含五个接口模块：`types`、`scheduler`、`policy`、`cache`、`worker`。
-没有默认策略、调度器实体、假 Worker、假 Cache、算法实现或 `todo!()` 占位函数。
+`src/scheduler/` 包含五个接口模块：`types`、`scheduler_core`、`policy`、`cache`、`worker`。
+`SchedulerCore` 是具体结构体，`new` 校验依赖约束，`run` 尚未实现、直接返回 Err。
+没有默认策略、假 Worker、假 Cache 或算法实现。
 接口的编译通过只证明声明一致，不表示上述运行合同已经实现或验证。
 velos-engine 的 Manager / Pool 目前同样是接口骨架；页表只读视图、生产 ForwardBatch
 构造和持久 KV 读写路径仍需后续接入，详见 Engine 对接说明。
