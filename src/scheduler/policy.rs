@@ -24,11 +24,32 @@ pub struct Candidate {
     pub remaining_output_tokens: usize,
 }
 
+/// Core 提供的按需只读候选视图，绑定一次 `decide` 调用。
+///
+/// 每次 `next_*` 才对该请求调用一次 `ContextCacheGateway::lookup` 并构造 [`Candidate`]；
+/// 策略预算用尽后停止获取，后续请求不会被 lookup。每个队列按顺序只遍历一次。
+///
+/// lookup 错误不交给策略：
+/// - 单请求错误：Core 记下该请求并跳过，继续返回下一个候选；`decide` 返回后 Core
+///   release 该请求并发送 `Finished { Failed }`，不影响其他请求。
+/// - 后端错误：Core 记下错误，之后所有 `next_*` 返回 `None`；`decide` 返回后 Core
+///   丢弃本次决定，按 Core 级失败处理。
+///
+/// 因此 `None` 可能表示队列取完，也可能表示后端已失败；策略无需区分。
+pub trait CandidateSource {
+    /// running 队列的下一个候选，保持准入顺序。
+    fn next_running(&mut self) -> Option<Candidate>;
+
+    /// admission 队列的下一个候选（新请求和被抢占请求），默认按入队顺序。
+    fn next_admission(&mut self) -> Option<Candidate>;
+
+    /// running 队列尾部请求，供选择抢占受害者；不触发 lookup。
+    fn running_tail(&self) -> Option<RequestId>;
+}
+
 pub struct PolicyInput<'a> {
-    /// 保持准入顺序。
-    pub running: &'a [Candidate],
-    /// 新请求和被抢占请求，默认按入队顺序。
-    pub admission: &'a [Candidate],
+    /// 按需候选；`Run.selections` 只能包含本次 `decide` 中已获取的候选。
+    pub candidates: &'a mut dyn CandidateSource,
     /// 与策略自有 Budget 一起约束 prefill 切片，不暴露后端页表或布局。
     pub cache_constraints: CacheConstraints,
     /// 来自 WorkerExecutor::max_draft_tokens()；0 时策略只能得到普通执行。
@@ -62,8 +83,10 @@ pub enum SchedulingDecision {
 }
 
 pub trait SchedulingPolicy {
-    /// 不访问 Cache / Worker，不修改权威请求状态。
+    /// 不直接访问 Cache / Worker，不修改权威请求状态；只通过 `input.candidates` 按需取候选。
+    /// 策略边取边扣计划预算，total 用尽或 max_requests 已满时停止获取。
     /// 策略使用自身的 Budget 配置生成 Run 决定；Core 负责合法范围、预算扣账及重复请求校验。
+    /// 选择未获取过的请求、抢占非 running 请求属于策略错误。
     /// 例如具体策略可以保存 `budget: Budget` 字段，并在每次决定中返回它或计算出的有效预算。
     fn decide(&mut self, input: PolicyInput<'_>) -> SchedulingDecision;
 }

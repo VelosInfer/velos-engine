@@ -71,7 +71,7 @@ KV 覆盖由 Gateway 查询，Scheduler 不维护另一套物理容量账本。
 
 ## 3. Engine ↔ Scheduler
 
-对应代码：`src/scheduler/mod.rs`、`src/types.rs`。
+对应代码：`src/scheduler/scheduler_core.rs`、`src/scheduler/types.rs`。
 
 ### 3.1 创建与运行
 
@@ -238,14 +238,15 @@ SampleRequest.output_index 以本轮执行前已确认输出数为基准；本�
 
 ## 5. Budget 与策略模式
 
-对应代码：`src/policy/mod.rs`。只有一个策略方法：
+对应代码：`src/scheduler/policy.rs`。只有一个策略方法：
 
 ```rust,ignore
 fn decide(&mut self, input: PolicyInput<'_>) -> SchedulingDecision;
 ```
 
-输入是 running / admission 的只读候选、CacheConstraints、Worker 投机深度上限，
-以及上次 reserve 容量不足的请求 ID。blocked 不参与策略扫描。Budget 不属于输入；
+输入是 running / admission 的按需只读候选视图 `CandidateSource`（见 §5.1–§5.3）、
+CacheConstraints、Worker 投机深度上限，以及上次 reserve 容量不足的请求 ID。
+blocked 不参与策略扫描。Budget 不属于输入；
 它由具体策略对象持有，并在 `Run` 决定中返回本批有效值。
 候选包含 ID、prompt 长度、已知长度、ready_tokens 和剩余输出数。
 
@@ -288,7 +289,8 @@ Core 先满足已知范围并对齐，只有合法稳态 decode 才给草稿分�
 remaining_output_tokens - 1 的最小值；k 为 0 或不符合稳态条件时降为 Normal。
 即将达到输出长度上限时也因此自然降级，不为一定用不到的输出额外验证。
 扣账依据最终范围与 k，保证执行不超预算。策略同时决定预算比例、顺序、切片和投机深度。
-未知或重复请求、零长度选择、非法 Budget、抢占非 running 请求属于策略错误，
+未知或重复请求、选择本次 decide 中未获取过的候选、零长度选择、非法 Budget、
+抢占非 running 请求属于策略错误，
 在 reserve 前拒绝该决定并使 run 返回错误；不需要独立 validator 模块。
 因剩余预算无法得到非空范围的候选本批跳过，不改变其队列。
 Run 最终必须能生成非空批次；存在可执行候选时返回空批次或 Wait 属于策略错误。
@@ -326,18 +328,58 @@ Candidate 只包含 ID 和长度等元数据，不复制 token 历史或 KV。�
 running / waiting 逐个读取请求，在预算耗尽或准入数量达到上限时停止相应调度，处理到
 需要前缀查询的等待请求时才查询缓存；临时列表主要收集本轮已选请求。
 
-当前 Rust 声明中的 PolicyInput.running / admission 仍为 `&[Candidate]`，尚未表达
-上述按需获取语义。实现调度闭环前须将其调整为按需只读视图或等价的候选获取入口，
-并处理 lookup 错误；本次只记录规约，不提前增加视图实现或新的核心模块。
+### 5.2 按需候选视图 `CandidateSource`
+
+上述规约由 `PolicyInput.candidates: &mut dyn CandidateSource` 表达。视图由 Core 实现，
+绑定一次 `decide` 调用：
+
+```rust,ignore
+pub trait CandidateSource {
+    fn next_running(&mut self) -> Option<Candidate>;   // 按准入顺序
+    fn next_admission(&mut self) -> Option<Candidate>; // 按入队顺序
+    fn running_tail(&self) -> Option<RequestId>;       // 抢占用，不 lookup
+}
+```
+
+- 每次 `next_*` 才对该请求调用一次 `lookup` 并构造 Candidate；每个队列只顺序遍历一次。
+- 选抢占受害者只需 ID，`running_tail` 不触发 lookup。
+- Core 记录本次已获取的候选：`Run.selections` 只能引用其中的请求，构造 batch 时直接
+  复用其 ready_tokens，不重复 lookup。重新规划时新建视图，不复用旧结果。
+- 视图天然统计候选访问数与 lookup 次数，作为 §5.1 的验证指标来源。
+
+使用 `&mut dyn` 而非泛型迭代器，是因为策略以 `Box<dyn SchedulingPolicy>` 注入，
+`decide` 必须保持对象安全。
+
+### 5.3 lookup 失败的隔离
+
+lookup 只读，不分配、不修改页表，因此失败可以按请求隔离，不必整体停机。
+`lookup` 返回 `Result<ContextCoverage, LookupError>`，按影响范围分三类：
+
+| 情况 | 例 | 处理 |
+| --- | --- | --- |
+| 共享前缀路径查询失败 | prefix 索引查询出错 | Gateway 内部降级为未命中：无自有页表时返回 `ready_tokens = 0`，不返回错误；只损失复用率 |
+| `LookupError::Request` | 该请求自有页表与有效前沿不一致 | 视图记下该请求并跳过，继续返回下一个候选 |
+| `LookupError::Backend` | 设备丢失、后端内部状态损坏 | 视图记下错误，之后所有 `next_*` 返回 `None` |
+
+错误不交给策略，策略接口保持不可失败；`None` 可能表示队列取完或后端已失败，策略无需
+区分。`decide` 返回后 Core 依次处理：
+
+1. 有 Backend 错误：丢弃本次决定，按 §8 Core 级失败处理。
+2. 有 Request 错误：逐个 release 该请求、移出队列并发送 `Finished { Failed }`；
+   release 失败视为后端错误，升级为第 1 步。
+3. 校验并执行本次决定。
+
+初版对 Request 错误直接判 Failed。后续可放宽为先 release 页表、从 0 按历史重算，
+再次失败才判 Failed；这需要逐请求重试计数以保证有界，本版不提供。
 
 ## 6. Scheduler ↔ ContextCacheGateway
 
-对应代码：`src/cache.rs`。Gateway 是 Engine Manager 的薄适配器，不增加独立服务。
+对应代码：`src/scheduler/cache.rs`。Gateway 是 Engine Manager 的薄适配器，不增加独立服务。
 
 | 方法 | 最小合同 |
 | --- | --- |
 | `constraints()` | 返回逻辑切片对齐约束，构造后保持不变 |
-| `lookup(id, context, max_prefix_tokens)` | 返回内容匹配、可实际采用且不超过上限的联合续算前沿 |
+| `lookup(id, context, max_prefix_tokens)` | 返回内容匹配、可实际采用且不超过上限的联合续算前沿；共享路径失败降级为未命中，错误按 `LookupError` 区分请求级 / 后端级（§5.3） |
 | `reserve(batch)` | 校验前沿、采用 / 扩展请求页表，准备整个 batch 的资源与执行视图 |
 | `commit(reservation, report)` | 按 accepted 序列确认有效前缀，裁掉验证尾部；之后 Core 才能发布输出 |
 | `abort(reservation)` | 丢弃结果，允许释放本批请求整个页表以清理，无需恢复旧 KV |
@@ -396,7 +438,7 @@ release 对不存在的页表成功，允许清理路径重复调用。
 
 ## 7. Scheduler ↔ WorkerExecutor
 
-对应代码：`src/worker.rs`。只有一个执行入口：
+对应代码：`src/scheduler/worker.rs`。只有一个执行入口：
 
 ```rust,ignore
 fn execute(
@@ -434,8 +476,9 @@ execute 无论成功还是失败，返回时本批 kernel、必要的 prefix ado
 
 ```text
 处理排队的 Submit / ProvidePrompt / Cancel / Shutdown
-  -> 准备 running / admission 的按需只读候选入口（不全量 lookup，见 §5.1）
-  -> policy.decide（使用策略自有 Budget，按需候选 / lookup + 有序工作选择，或抢占；预算用尽停止）
+  -> 新建 CandidateSource 视图（按需 lookup，见 §5.2）
+  -> policy.decide（使用策略自有 Budget，边取候选边选择，或抢占；预算用尽停止获取）
+  -> 处理视图记录的 lookup 错误：Backend 则丢弃决定并失败；Request 则 release 并 Failed（§5.3）
   -> Core 仅为被选请求准备 token 快照，按 Budget 截短、对齐、限制投机深度，生成 ExecutionBatch
   -> cache.reserve
   -> worker.execute
@@ -448,18 +491,21 @@ execute 无论成功还是失败，返回时本批 kernel、必要的 prefix ado
 
 | 失败位置 | 处理 |
 | --- | --- |
+| lookup `Request` 错误 | 仅该请求 release 并以 Failed 结束；其他请求继续（§5.3） |
+| lookup `Backend` 错误 | 丢弃本次决定，按下方后端 Err 处理 |
 | reserve Unavailable | 队列与输出历史不变，但 KV 可已被清空；重新 lookup / 缩批 / 抢占 |
 | execute Err / 报告不合法 | 先 abort；本批请求不增加输出历史，然后按 Core 级错误退出 |
 | commit Err | 先 abort；本批不发布输出 |
 | 后端 Err / 无法清理 / 策略不合法 | 停止新执行，尽力 release 所有活跃请求并返回 Err |
 
-初版将非预期后端错误视为 Core 级失败，不实现复杂的逐请求故障隔离或自动重试。
+除 lookup 的请求级错误外，初版将非预期后端错误视为 Core 级失败，不实现复杂的逐请求
+故障隔离或自动重试。
 在仍可完成清理且事件通道可用时，为其余已接受请求发送 Failed 终态。
 若后端已无法完成 release，run 返回错误；该后端实例须由调用方整体销毁，不能继续复用。
 
 抢占只在两个 batch 之间进行，且先 release，后迁移队列。
 已确认输出历史不变；下一次运行重新 lookup，必要时回放 prompt 和历史输出。
-
+`src/scheduler/` 仅包含五个接口模块：`types`、`scheduler_core
 ## 9. 本次交付与后续实现
 
 Rust crate 仅包含五个接口模块：`types`、`scheduler`、`policy`、`cache`、`worker`。

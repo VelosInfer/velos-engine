@@ -13,6 +13,7 @@ pub mod scheduler_core;
 pub mod types;
 pub mod worker;
 
-pub use cache::ContextCacheGateway;
+pub use cache::{ContextCacheGateway, LookupError};
+pub use policy::{CandidateSource, SchedulingPolicy};
 pub use scheduler_core::*;
 pub use worker::WorkerExecutor;

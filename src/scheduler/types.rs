@@ -3,7 +3,8 @@
 use std::{error::Error, sync::Arc};
 
 pub type TokenId = u32;
-pub type InterfaceResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+pub type InterfaceError = Box<dyn Error + Send + Sync>;
+pub type InterfaceResult<T> = Result<T, InterfaceError>;
 
 /// Engine 在一个 SchedulerCore 生命周期内分配唯一 ID，不复用已结束请求的 ID。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

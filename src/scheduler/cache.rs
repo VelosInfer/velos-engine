@@ -1,9 +1,9 @@
 //! 对接 velos-engine KvCacheManager 的逻辑上下文接口，不暴露物理布局。
 
-use std::any::Any;
+use std::{any::Any, error::Error, fmt};
 
 use super::{
-    types::{InterfaceResult, RequestId, TokenContext},
+    types::{InterfaceError, InterfaceResult, RequestId, TokenContext},
     worker::{ExecutionBatch, ExecutionReport},
 };
 
@@ -34,6 +34,36 @@ pub enum ReservationMiss {
     PrefixChanged,
 }
 
+/// lookup 失败的影响范围。lookup 只读，不分配、不改页表，因此可按请求隔离。
+///
+/// 共享前缀路径查询失败不应作为错误返回：Gateway 应降级为未命中
+/// （无自有页表时返回 `ready_tokens = 0`），只影响复用率，不影响正确性。
+#[derive(Debug)]
+pub enum LookupError {
+    /// 仅该请求自有状态异常（例如其页表与有效前沿不一致）。
+    /// Core release 该请求并以 `Failed` 结束它，其他请求继续调度。
+    Request(InterfaceError),
+    /// 后端整体不可用或内部状态损坏；Core 停止新执行，按 Core 级失败处理。
+    Backend(InterfaceError),
+}
+
+impl fmt::Display for LookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(e) => write!(f, "request lookup failed: {e}"),
+            Self::Backend(e) => write!(f, "cache backend lookup failed: {e}"),
+        }
+    }
+}
+
+impl Error for LookupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Request(e) | Self::Backend(e) => Some(e.as_ref()),
+        }
+    }
+}
+
 pub enum ReserveOutcome {
     Ready(CacheReservation),
     /// 本批没有派发、有效进度不前进；指出第一个无法满足的请求。
@@ -51,12 +81,14 @@ pub trait ContextCacheGateway {
     /// 检查 token 内容和 namespace；返回可实际采用且不超过 max_prefix_tokens 的前沿。
     /// 已持有页表时只返回自有 ready_tokens；无页表时才寻找共享路径。
     /// 必须选择满足上限的合法路径，不能将 joint 任意裁剪后假称可采用。
+    /// 共享路径查询失败降级为未命中；只有自有状态异常或后端故障才返回 [`LookupError`]。
+    /// Core 只在策略按需获取候选时调用，不对整个队列预先 lookup。
     fn lookup(
         &mut self,
         request_id: RequestId,
         context: &TokenContext,
         max_prefix_tokens: usize,
-    ) -> InterfaceResult<ContextCoverage>;
+    ) -> Result<ContextCoverage, LookupError>;
 
     /// 校验可续算前沿，为各请求采用 / 扩展 KvPageTable，再准备执行视图。
     /// 扩展前核对页表 tokens == WorkItem.start；不符时返回 PrefixChanged，不能直接相减。
