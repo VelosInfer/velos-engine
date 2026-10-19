@@ -72,6 +72,21 @@ pub(crate) fn upload_i32(ctx: &Arc<dyn DeviceContext>, stream: &dyn Stream, dst:
     unsafe { alloc.deallocate(staging).unwrap() };
 }
 
+/// Seed device region `dst` with raw `bytes` (any dtype, already encoded), via
+/// the same pinned-staging + `copy_h2d` path as [`upload`].
+pub(crate) fn upload_bytes(ctx: &Arc<dyn DeviceContext>, stream: &dyn Stream, dst: DevicePtr, bytes: &[u8]) {
+    let alloc = ctx.allocator();
+    let staging = alloc.allocate(bytes.len().max(1), 64, MemoryKind::HostPinned).unwrap();
+    // SAFETY: HostPinned memory is host-addressable (its contract); `staging`
+    // holds `bytes.len()` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.ptr.base as *mut u8, bytes.len());
+    }
+    stream.copy_h2d(dst, staging.ptr, bytes.len()).unwrap();
+    stream.synchronize().unwrap();
+    unsafe { alloc.deallocate(staging).unwrap() };
+}
+
 /// Seed device region `dst` with `bf16` values, rounding `data` from f32 — the
 /// narrow-storage counterpart of [`upload`], for the bf16 activation path.
 pub(crate) fn upload_bf16(ctx: &Arc<dyn DeviceContext>, stream: &dyn Stream, dst: DevicePtr, data: &[f32]) {

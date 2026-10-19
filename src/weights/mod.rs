@@ -13,8 +13,11 @@ pub mod components;
 mod checkpoint;
 mod store;
 
-pub use checkpoint::{Checkpoint, HostTensor, TensorMeta};
-pub use store::{WeightLookup, WeightStore};
+pub use checkpoint::{Checkpoint, HostTensor, TensorMeta, TensorView};
+pub use store::{check_layout, WeightLookup, WeightStore};
+
+#[cfg(test)]
+pub(crate) use checkpoint::write_safetensors;
 
 use std::fmt;
 

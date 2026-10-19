@@ -6,7 +6,7 @@
 
 use crate::config::ModelConfig;
 use crate::weights::components::Placement;
-use crate::weights::{Checkpoint, TensorMeta, WeightResult, WeightStore};
+use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
 /// One model family, already parsed from its `config.json`.
 pub trait ModelFamily: Send + Sync {
@@ -27,4 +27,11 @@ pub trait ModelFamily: Send + Sync {
     /// in the form the engine's blocks consume — and pushes each resident
     /// tensor into `out`.
     fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, out: &mut dyn WeightStore) -> WeightResult<()>;
+
+    /// The engine's start-up check of the resident weights it was handed: every
+    /// tensor of `at`'s [`weight_layout`](Self::weight_layout) is in `w` with
+    /// that dtype and shape, and the family's own lookup of the whole model
+    /// resolves — so a slab from a different model, config or rank count is
+    /// refused before anything runs.
+    fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()>;
 }

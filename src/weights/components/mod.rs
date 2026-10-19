@@ -10,27 +10,32 @@
 //! of leaves; [`DecoderModel`] is the usual decoder stack, generic over each
 //! layer's mixer and feed-forward. A family fills it in from its config —
 //! picking those two types, its shapes and its checkpoint prefixes (e.g.
-//! `models::qwen3_5::weights`) — and drives its `load` (for the weight daemon,
-//! through [`ModelFamily`](crate::models::ModelFamily)) and `lookup` (to build
+//! `models::qwen3_5::weights`) — and drives its `load_weights` (for the weight daemon,
+//! through [`ModelFamily`](crate::models::ModelFamily)) and `lookup_weights` (to build
 //! its blocks).
 //!
-//! Names: a component is handed two prefixes — `src`, where it sits in the
-//! checkpoint, and `dst`, where it is resident — and appends its own
-//! sub-names (the Hugging Face module paths) to both. The resident name of a
-//! tensor is therefore defined once, by the component that pushes it and looks
-//! it up.
+//! Names: every component is handed the same two prefixes as its parent —
+//! `src`, where the parent sits in the checkpoint, and `dst`, where it is
+//! resident — and carries its own sub-name(s), set when it is constructed
+//! (`Linear { name: "self_attn.o_proj", .. }`, the Hugging Face module path).
+//! A parent passes `src` / `dst` straight through; only the leaves append their
+//! names. So every name a component reads or writes is visible in its
+//! constructor, and the resident name of a tensor is defined once, by the
+//! component that pushes it and looks it up.
 
 mod attention;
 mod decoder;
 mod gdn;
 mod linear;
 mod mlp;
+#[cfg(test)]
+pub(crate) mod testkit;
 
 pub use attention::{FullAttention, FullAttentionWeights};
 pub use decoder::{DecoderLayer, DecoderLayerRefs, DecoderModel, DecoderModelRefs, DecoderNames};
 pub use gdn::{GatedDeltaNet, GatedDeltaNetWeights};
-pub use linear::{Embedding, Linear, LinearPart, MergedLinear, Norm, Split};
-pub use mlp::{GatedMlp, GatedMlpWeights, MoeWeights, SparseMoe};
+pub use linear::{Conv1d, Embedding, Linear, LinearPart, MergedLinear, Norm, PerHead, Split};
+pub use mlp::{Experts, ExpertsWeights, GatedMlp, GatedMlpWeights, MoeWeights, SparseMoe};
 
 use crate::nn::ParallelSpec;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
@@ -61,22 +66,24 @@ pub trait Component {
     /// not divide over the tensor-parallel ranks, experts that do not divide
     /// over the expert-parallel ones, or a share that does not start on an FP8
     /// scale-block boundary — before anything is read.
-    fn check(&self, at: &Placement) -> WeightResult<()>;
+    fn check_weights(&self, at: &Placement) -> WeightResult<()>;
 
-    /// The resident tensors [`load`](Self::load) will push under `dst`, in
-    /// order, without reading anything: sizes the daemon's slab up front, and
-    /// is what the engine's lookups are reconciled against.
-    fn layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta>;
+    /// The resident tensors [`load_weights`](Self::load_weights) will push under the parent's
+    /// `dst`, in order, without reading anything: sizes the daemon's slab up
+    /// front, and is what the engine's lookups are reconciled against.
+    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta>;
 
-    /// Reads this component's tensors under `src` from `ckpt`, takes `at`'s
-    /// share and pushes it under `dst`.
-    fn load(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()>;
+    /// Reads this component's tensors from `ckpt` under the parent's `src`,
+    /// takes `at`'s share and pushes it under the parent's `dst` — each at the
+    /// component's own sub-name.
+    fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()>;
 
-    /// The bundle of what was pushed under `dst`.
-    fn lookup<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<Self::Weights<'w>>;
+    /// The bundle of what was pushed under the parent's `dst`.
+    fn lookup_weights<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<Self::Weights<'w>>;
 }
 
 /// `{prefix}.{rest}`.
 pub fn join(prefix: &str, rest: &str) -> String {
-    format!("{prefix}.{rest}")
+    // The model-level parts sit at the resident root, whose prefix is empty.
+    if prefix.is_empty() { rest.to_string() } else { format!("{prefix}.{rest}") }
 }

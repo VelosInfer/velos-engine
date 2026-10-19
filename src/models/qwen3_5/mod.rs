@@ -12,7 +12,7 @@ pub use weights::Qwen35Weights;
 use crate::config::{qwen3_5, ConfigResult, Json, ModelConfig};
 use crate::models::family::ModelFamily;
 use crate::weights::components::Placement;
-use crate::weights::{Checkpoint, TensorMeta, WeightResult, WeightStore};
+use crate::weights::{check_layout, Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
 /// A parsed Qwen3.5 checkpoint config: the common part family-agnostic code
 /// reads through [`ModelFamily::config`], and the Qwen-only part, which only
@@ -40,8 +40,8 @@ impl Qwen35 {
         &self.extra
     }
 
-    /// The model's weights as components — what loading and the factory's
-    /// lookup both walk.
+    /// The model's weights as components — what loading and the lookup both
+    /// walk.
     pub fn weights(&self) -> Qwen35Weights {
         weights::weights(&self.common, &self.extra)
     }
@@ -57,10 +57,16 @@ impl ModelFamily for Qwen35 {
     }
 
     fn weight_layout(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>> {
-        self.weights().layout(at)
+        self.weights().weight_layout(at)
     }
 
     fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, out: &mut dyn WeightStore) -> WeightResult<()> {
-        self.weights().load(ckpt, at, out)
+        self.weights().load_weights(ckpt, at, out)
+    }
+
+    fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()> {
+        let weights = self.weights();
+        check_layout(&weights.weight_layout(at)?, w)?;
+        weights.lookup_weights(w).map(|_| ())
     }
 }

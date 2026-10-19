@@ -1,17 +1,90 @@
 //! The two ends of loading: where resident tensors go, and where the engine
 //! finds them.
 
+use std::collections::HashMap;
+
 use hal_api::tensor::TensorRef;
 
-use super::{HostTensor, WeightResult};
+use super::{HostTensor, TensorMeta, WeightError, WeightResult};
 
-/// Receives each resident tensor as a component's `load` produces it —
+/// Receives each resident tensor as a component's `load_weights` produces it —
 /// already this rank's share, in the form the engine's block consumes.
 pub trait WeightStore {
-    fn push(&mut self, t: HostTensor) -> WeightResult<()>;
+    /// Stores resident tensor `meta`: calls `fill` once with a buffer of exactly
+    /// `meta.nbytes()` bytes — the store's own destination (host memory here; a
+    /// staging buffer bound for the device slab in the weight daemon) — for the
+    /// caller to write the tensor into. Components write their slices straight
+    /// from the mapped checkpoint into it, so no intermediate tensor is built.
+    fn put(&mut self, meta: TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()>;
 }
 
 /// The engine's view of the resident tensors, on the device, by name.
 pub trait WeightLookup {
     fn tensor(&self, name: &str) -> WeightResult<TensorRef<'_>>;
+}
+
+/// Checks that every tensor of `layout` is in `w` with that dtype and shape.
+pub fn check_layout(layout: &[TensorMeta], w: &dyn WeightLookup) -> WeightResult<()> {
+    for m in layout {
+        let t = w.tensor(&m.name)?;
+        let shape = &t.desc.shape.dims[..t.desc.shape.rank as usize];
+        if t.desc.dtype != m.dtype || shape != m.shape.as_slice() {
+            return Err(WeightError(format!(
+                "resident `{}` is {:?} {shape:?}, the model expects {:?} {:?}",
+                m.name, t.desc.dtype, m.dtype, m.shape
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the tensors in host memory, in order (tests, inspection). Refuses a
+/// repeated name.
+impl WeightStore for Vec<HostTensor> {
+    fn put(&mut self, meta: TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
+        if self.iter().any(|t| t.meta.name == meta.name) {
+            return Err(WeightError(format!("`{}` stored twice", meta.name)));
+        }
+        let mut data = vec![0u8; meta.nbytes()];
+        fill(&mut data);
+        self.push(HostTensor { meta, data });
+        Ok(())
+    }
+}
+
+/// Resident tensors held in a plain map (tests, small tools).
+impl WeightLookup for HashMap<String, TensorRef<'_>> {
+    fn tensor(&self, name: &str) -> WeightResult<TensorRef<'_>> {
+        self.get(name).copied().ok_or_else(|| WeightError(format!("no resident tensor `{name}`")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::dtype::DType;
+
+    use super::*;
+
+    fn meta(name: &str) -> TensorMeta {
+        TensorMeta { name: name.into(), dtype: DType::U8, shape: vec![4] }
+    }
+
+    #[test]
+    fn vec_store_fills_a_buffer_of_the_right_size_in_order() {
+        let mut v: Vec<HostTensor> = Vec::new();
+        let store: &mut dyn WeightStore = &mut v;
+        store.put(meta("a"), &mut |d| d.copy_from_slice(&[1, 2, 3, 4])).unwrap();
+        store.put(meta("b"), &mut |d| d.fill(9)).unwrap();
+        assert!(store.put(meta("a"), &mut |_| {}).unwrap_err().0.contains("`a` stored twice"));
+        assert_eq!(v.iter().map(|t| (t.meta.name.as_str(), t.data.clone())).collect::<Vec<_>>(), [
+            ("a", vec![1, 2, 3, 4]),
+            ("b", vec![9; 4])
+        ]);
+    }
+
+    #[test]
+    fn map_lookup_names_a_missing_tensor() {
+        let map: HashMap<String, TensorRef<'_>> = HashMap::new();
+        assert!(map.tensor("layers.0.x").unwrap_err().0.contains("`layers.0.x`"));
+    }
 }
