@@ -47,7 +47,7 @@ use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightS
 /// expert) — and ignores the rest; an axis that only splits activations (data,
 /// context, sequence parallel) never reaches here. Adding an axis adds a field,
 /// not a parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Placement {
     pub spec: ParallelSpec,
     /// Index in the tensor-parallel group, `0..spec.tp`.
@@ -71,7 +71,7 @@ pub trait Component {
     /// The resident tensors [`load_weights`](Self::load_weights) will push under the parent's
     /// `dst`, in order, without reading anything: sizes the daemon's slab up
     /// front, and is what the engine's lookups are reconciled against.
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta>;
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta>;
 
     /// Reads this component's tensors from `ckpt` under the parent's `src`,
     /// takes `at`'s share and pushes it under the parent's `dst` — each at the

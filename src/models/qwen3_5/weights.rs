@@ -54,10 +54,10 @@ impl Component for Mixer {
         }
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         match self {
-            Mixer::Full(a) => a.weight_layout(at, dst),
-            Mixer::Linear(g) => g.weight_layout(at, dst),
+            Mixer::Full(a) => a.list_weights_meta(at, dst),
+            Mixer::Linear(g) => g.list_weights_meta(at, dst),
         }
     }
 
@@ -207,7 +207,7 @@ mod tests {
                 let mut got: Vec<HostTensor> = Vec::new();
                 family.load_weights(&ckpt, &at, &mut got).unwrap();
                 let metas: Vec<_> = got.iter().map(|t| t.meta.clone()).collect();
-                assert_eq!(family.weight_layout(&at).unwrap(), metas);
+                assert_eq!(family.get_weights_meta(&at).unwrap(), metas);
                 // 2 model-level + per layer 2 norms + MoE (router, 2 stacked x2,
                 // shared 2x2, gate) = 12; linear attention 9, full attention 6.
                 assert_eq!(metas.len(), 3 + 2 * 12 + 9 + 6);
@@ -232,15 +232,15 @@ mod tests {
         let mut got: Vec<HostTensor> = Vec::new();
         family.load_weights(&ckpt, &at(1, 0), &mut got).unwrap();
         assert!(got.iter().all(|t| t.meta.name != "lm_head.weight"));
-        assert_eq!(family.weight_layout(&at(1, 0)).unwrap().len(), got.len());
+        assert_eq!(family.get_weights_meta(&at(1, 0)).unwrap().len(), got.len());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn refuses_what_the_ranks_cannot_hold_before_reading() {
         let family = tiny(&["linear_attention", "full_attention"], false);
-        assert!(family.weight_layout(&at(4, 0)).unwrap_err().0.contains("cannot be split over 4 ranks"));
-        assert!(family.weight_layout(&at(3, 0)).unwrap_err().0.contains("cannot be split over 3 ranks"));
+        assert!(family.get_weights_meta(&at(4, 0)).unwrap_err().0.contains("cannot be split over 4 ranks"));
+        assert!(family.get_weights_meta(&at(3, 0)).unwrap_err().0.contains("cannot be split over 3 ranks"));
     }
 
     /// A store that checks each tensor against the next layout entry, has it
@@ -270,7 +270,7 @@ mod tests {
         let family = family_from_file(&dir.join("config.json")).unwrap();
         let ckpt = Checkpoint::open(&dir).unwrap();
         let at = at(2, 1);
-        let layout = family.weight_layout(&at).unwrap();
+        let layout = family.get_weights_meta(&at).unwrap();
         let total: usize = layout.iter().map(|m| m.nbytes()).sum();
         let mut store = Expect(layout.into(), 0);
         family.load_weights(&ckpt, &at, &mut store).unwrap();

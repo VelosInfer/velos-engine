@@ -1,7 +1,7 @@
 //! Per-model code, one folder per family:
 //!
 //! - [`family`] — the [`ModelFamily`] trait: a parsed `config.json`, the
-//!   model's weight layout and loading, built from the shared weight
+//!   model's weights-meta listing and loading, built from the shared weight
 //!   components ([`crate::weights::components`]), and the model built from
 //!   the shared block pool ([`crate::nn::blocks`]);
 //! - one module per family (`qwen3_5/`, …) holding its family object, how it

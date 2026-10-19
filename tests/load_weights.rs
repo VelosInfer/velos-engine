@@ -7,7 +7,7 @@
 //! For each tensor-parallel rank of 2:
 //!
 //! 1. **daemon** — select the family from `config.json`, ask it for the
-//!    rank's `weight_layout`, allocate one device slab that fits it, and
+//!    rank's `get_weights_meta`, allocate one device slab that fits it, and
 //!    `load_weights` into a store that stages each tensor through pinned host
 //!    memory into the slab, recording where it went (the manifest);
 //! 2. **engine** — over that slab and manifest, a `WeightLookup` hands out
@@ -52,7 +52,7 @@ fn loads_and_checks_the_real_four_layer_model_per_rank() {
         let at = at(TP, rank);
 
         // ---- daemon: size the slab from the layout, then load into it.
-        let layout = family.weight_layout(&at).unwrap();
+        let layout = family.get_weights_meta(&at).unwrap();
         let mut slab = Slab::for_layout(ctx.clone(), &layout);
         family.load_weights(&ckpt, &at, &mut slab).unwrap();
         assert_eq!(slab.manifest.len(), layout.len(), "every layout entry stored once");

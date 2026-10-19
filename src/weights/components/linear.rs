@@ -9,7 +9,7 @@
 //! the multiplier that dequantizes (`w = q · s`, Hugging Face fine-grained FP8).
 //!
 //! Unquantized tensors (norms, the embedding table, plain projections) are BF16
-//! in the checkpoints loaded here; `load_weights` refuses any other dtype, so `weight_layout`
+//! in the checkpoints loaded here; `load_weights` refuses any other dtype, so `list_weights_meta`
 //! — which reads nothing — is always what `load_weights` pushes.
 //!
 //! `load_weights` checks every source tensor first, then writes this rank's slice
@@ -108,7 +108,7 @@ impl Component for Norm {
         Ok(())
     }
 
-    fn weight_layout(&self, _at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, _at: &Placement, dst: &str) -> Vec<TensorMeta> {
         vec![meta(join(dst, &format!("{}.weight", self.name)), FLOAT, vec![self.dim])]
     }
 
@@ -136,7 +136,7 @@ impl Component for Linear {
         aligned(what, 0, n, at, self.quant)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         let dst = join(dst, &self.name);
         let (o, i) = self.local(at);
         let mut v = vec![meta(join(&dst, "weight"), weight_dtype(self.quant), vec![o, i])];
@@ -253,7 +253,7 @@ impl Component for MergedLinear {
         Ok(())
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         let dst = join(dst, &self.name);
         let mut v = vec![meta(join(&dst, "weight"), weight_dtype(self.quant), vec![self.local_rows(at), self.in_features])];
         if let Some(n) = self.scale_len(at) {
@@ -377,7 +377,7 @@ impl Component for PerHead {
         divisible(&format!("`{}` heads", self.name), self.heads, at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         vec![meta(join(dst, &self.name), DType::F32, vec![self.heads / tp(at)])]
     }
 
@@ -402,7 +402,7 @@ impl Component for Conv1d {
         self.sections.iter().try_for_each(|&n| divisible(&format!("`{}` channels", self.name), n, at))
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         let channels = self.sections.iter().sum::<usize>() / tp(at);
         vec![meta(join(dst, &format!("{}.weight", self.name)), FLOAT, vec![channels, self.kernel])]
     }
@@ -435,8 +435,8 @@ impl Component for Embedding {
         self.table().check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        self.table().weight_layout(at, dst)
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        self.table().list_weights_meta(at, dst)
     }
 
     fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()> {

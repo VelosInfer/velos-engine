@@ -6,7 +6,7 @@
 //! derived from per-rank runtime data), per `docs/architecture.md`.
 
 /// Degrees of tensor / expert parallelism. `1` means "not parallel on that axis".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParallelSpec {
     /// Tensor-parallel degree.
     pub tp: u32,

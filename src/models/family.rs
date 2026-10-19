@@ -22,7 +22,7 @@ pub trait ModelFamily: Send + Sync {
     /// [`load_weights`](Self::load_weights) will push, in order — what the
     /// weight daemon sizes its slab and writes its manifest from, before
     /// reading anything.
-    fn weight_layout(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>>;
+    fn get_weights_meta(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>>;
 
     /// Reads `at`'s share of the model's weights from `ckpt` — split, fused,
     /// in the form the engine's blocks consume — and pushes each resident
@@ -30,7 +30,7 @@ pub trait ModelFamily: Send + Sync {
     fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, out: &mut dyn WeightStore) -> WeightResult<()>;
 
     /// The engine's start-up check of the resident weights it was handed: every
-    /// tensor of `at`'s [`weight_layout`](Self::weight_layout) is in `w` with
+    /// tensor of `at`'s [`get_weights_meta`](Self::get_weights_meta) is in `w` with
     /// that dtype and shape, and the family's own lookup of the whole model
     /// resolves — so a slab from a different model, config or rank count is
     /// refused before anything runs.

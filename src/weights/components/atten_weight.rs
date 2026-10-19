@@ -81,11 +81,11 @@ impl Component for FullAttention {
         self.o_proj.check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        let mut v = self.q_norm.weight_layout(at, dst);
-        v.extend(self.k_norm.weight_layout(at, dst));
-        v.extend(self.qkv_proj.weight_layout(at, dst));
-        v.extend(self.o_proj.weight_layout(at, dst));
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        let mut v = self.q_norm.list_weights_meta(at, dst);
+        v.extend(self.k_norm.list_weights_meta(at, dst));
+        v.extend(self.qkv_proj.list_weights_meta(at, dst));
+        v.extend(self.o_proj.list_weights_meta(at, dst));
         v
     }
 
@@ -214,7 +214,7 @@ mod tests {
             let a = FullAttention::new(&d, FP8);
             for tp in [1u32, 2] {
                 let w = QkvPrepare::widths(&d, ParallelSpec::tp(tp));
-                let l = a.weight_layout(&at(tp as usize, 0), DST);
+                let l = a.list_weights_meta(&at(tp as usize, 0), DST);
                 let shape = |n: &str| l.iter().find(|m| m.name == name(DST, &format!("self_attn.{n}"))).unwrap().shape.clone();
                 assert_eq!(shape("qkv_proj.weight"), vec![w.fused, d.hidden]);
                 assert_eq!(shape("o_proj.weight"), vec![d.hidden, w.q_size]);

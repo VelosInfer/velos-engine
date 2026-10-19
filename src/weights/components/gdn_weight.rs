@@ -112,14 +112,14 @@ impl Component for GatedDeltaNet {
         self.out_proj.check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        let mut v = self.in_proj_qkvz.weight_layout(at, dst);
-        v.extend(self.in_proj_ba.weight_layout(at, dst));
-        v.extend(self.conv1d.weight_layout(at, dst));
-        v.extend(self.a_log.weight_layout(at, dst));
-        v.extend(self.dt_bias.weight_layout(at, dst));
-        v.extend(self.norm.weight_layout(at, dst));
-        v.extend(self.out_proj.weight_layout(at, dst));
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        let mut v = self.in_proj_qkvz.list_weights_meta(at, dst);
+        v.extend(self.in_proj_ba.list_weights_meta(at, dst));
+        v.extend(self.conv1d.list_weights_meta(at, dst));
+        v.extend(self.a_log.list_weights_meta(at, dst));
+        v.extend(self.dt_bias.list_weights_meta(at, dst));
+        v.extend(self.norm.list_weights_meta(at, dst));
+        v.extend(self.out_proj.list_weights_meta(at, dst));
         v
     }
 

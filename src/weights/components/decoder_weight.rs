@@ -81,11 +81,11 @@ impl<M: Component, F: Component> Component for DecoderLayer<M, F> {
         self.ffn.check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        let mut v = self.input_norm.weight_layout(at, dst);
-        v.extend(self.mixer.weight_layout(at, dst));
-        v.extend(self.post_norm.weight_layout(at, dst));
-        v.extend(self.ffn.weight_layout(at, dst));
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        let mut v = self.input_norm.list_weights_meta(at, dst);
+        v.extend(self.mixer.list_weights_meta(at, dst));
+        v.extend(self.post_norm.list_weights_meta(at, dst));
+        v.extend(self.ffn.list_weights_meta(at, dst));
         v
     }
 
@@ -110,15 +110,15 @@ impl<M: Component, F: Component> DecoderModel<M, F> {
     /// Checks every part against `at`, then lists every resident tensor
     /// [`load_weights`](Self::load_weights) will push, in order — the weight
     /// daemon's slab size and manifest.
-    pub fn weight_layout(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>> {
+    pub fn list_weights_meta(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>> {
         self.check_weights(at)?;
-        let mut v = self.embed.weight_layout(at, "");
+        let mut v = self.embed.list_weights_meta(at, "");
         for (i, layer) in self.layers.iter().enumerate() {
-            v.extend(layer.weight_layout(at, &dst_layer(i)));
+            v.extend(layer.list_weights_meta(at, &dst_layer(i)));
         }
-        v.extend(self.norm.weight_layout(at, ""));
+        v.extend(self.norm.list_weights_meta(at, ""));
         if !self.tie_word_embeddings {
-            v.extend(self.lm_head.weight_layout(at, ""));
+            v.extend(self.lm_head.list_weights_meta(at, ""));
         }
         Ok(v)
     }

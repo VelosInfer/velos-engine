@@ -94,7 +94,7 @@ pub(crate) fn check_load<C: Component>(c: &C, ckpt: &Checkpoint, at: &Placement,
     let mut got: Vec<HostTensor> = Vec::new();
     c.load_weights(ckpt, at, src, dst, &mut got).unwrap();
     let metas: Vec<TensorMeta> = got.iter().map(|t| t.meta.clone()).collect();
-    assert_eq!(c.weight_layout(at, dst), metas, "layout is what load pushes");
+    assert_eq!(c.list_weights_meta(at, dst), metas, "layout is what load pushes");
     assert_eq!(metas, want.iter().map(|t| t.meta.clone()).collect::<Vec<_>>());
     for (g, w) in got.iter().zip(want) {
         assert!(g.data == w.data, "tp {}/{} ep {}/{}: `{}` bytes differ", at.tp_rank, at.spec.tp, at.ep_rank, at.spec.ep, g.meta.name);

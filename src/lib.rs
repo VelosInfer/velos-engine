@@ -31,6 +31,7 @@ pub mod models;
 pub mod nn;
 pub mod sizing;
 pub mod tensor_mem;
+pub mod weight_daemon;
 pub mod weights;
 
 #[cfg(test)]

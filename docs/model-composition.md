@@ -9,7 +9,7 @@
 
 ```
 config/  config.json 解析:公共 ModelConfig / DecoderConfig + 各家族专属 config
-models/  每家族一个 ModelFamily:权重 layout / 加载 / 校验 + 从块池装出 Model(family_for 按 model_type 选)
+models/  每家族一个 ModelFamily:权重元数据 / 加载 / 校验 + 从块池装出 Model(family_for 按 model_type 选)
 weights/ checkpoint(mmap safetensors)、WeightStore / WeightLookup、权重组件(各自负责命名与 TP/EP 切分)
 nn/      组合核心 + 块池
   Module (trait)      唯一抽象,层即 Module;body 直接调 Executor
@@ -50,7 +50,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
 - **`ModelConfig`**(`crate::config`):层类型序列 `layers` + `decoder: DecoderConfig` + vocab / quant 等,纯形状无数据。家族专属部分(如 Qwen3.5 的 MoE / linear attention)由家族自己持有,不进公共 config。
 - **`ModelFamily` trait**:家族无关代码只见 `Box<dyn ModelFamily>`,一个家族一个 impl:
   ```rust
-  fn weight_layout(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>>;          // daemon 定 slab 大小
+  fn get_weights_meta(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>>;       // daemon 定 slab 大小
   fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, out: &mut dyn WeightStore) -> WeightResult<()>;
   fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()>; // engine 启动校验
   fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>>;      // 查权重 → 装块
@@ -58,7 +58,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
   四者走同一棵权重组件树(如 `Qwen35Weights = DecoderModel<Mixer, SparseMoe>`),名字只定义一次:`lookup_weights` 得到按层具名的 refs,`build_model` 把它们转成块的 bundle,错位是类型错误。
 - **`family_for(config_json)`**:模型选择缝,唯一点名具体家族的地方;`model_type` → 家族对象(当前 `qwen3_5_moe`)。
 - **Qwen3.5 组装(`models/qwen3_5/model.rs`,临时)**:目前只有 `TransformerLayer` 这一种层块,故全注意力层跑真 attention,linear attention(GDN)层暂无 mixer,FFN 一律用 norm-only 的 `MlpModule` 顶替 MoE;embedding / final norm / lm_head 已查找但不参与运行。GDN / MoE 块落地后补全。
-- 端到端测试 `tests/forward.rs`(只用公开 API):config → `weight_layout` → slab → 加载 → `check_weight_meta` → `build_model` → sizing dry run + 真跑,tp=1 / tp=2 各一遍(每 rank 一线程,真 collective)。有 `.weight/qwen3.6-4layers` 用真权重并比对 tp=1 与 tp=2 输出;没有则用 `tests/fixtures/qwen3.5-tiny` 的缩小 config,按 layout 直接灌随机权重,流水线无需下载。`ForwardBatch` 的单请求 stub 经 `test-stubs` feature(self dev-dependency 打开)给集成测试用。
+- 端到端测试 `tests/forward.rs`(只用公开 API):config → `get_weights_meta` → slab → 加载 → `check_weight_meta` → `build_model` → sizing dry run + 真跑,tp=1 / tp=2 各一遍(每 rank 一线程,真 collective)。有 `.weight/qwen3.6-4layers` 用真权重并比对 tp=1 与 tp=2 输出;没有则用 `tests/fixtures/qwen3.5-tiny` 的缩小 config,按元数据直接灌随机权重,流水线无需下载。`ForwardBatch` 的单请求 stub 经 `test-stubs` feature(self dev-dependency 打开)给集成测试用。
 
 ## 5. 生命周期
 

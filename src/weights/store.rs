@@ -23,9 +23,9 @@ pub trait WeightLookup {
     fn tensor(&self, name: &str) -> WeightResult<TensorRef<'_>>;
 }
 
-/// Checks that every tensor of `layout` is in `w` with that dtype and shape.
-pub fn check_layout(layout: &[TensorMeta], w: &dyn WeightLookup) -> WeightResult<()> {
-    for m in layout {
+/// Checks that every tensor of `meta` is in `w` with that dtype and shape.
+pub fn check_weights_meta(meta: &[TensorMeta], w: &dyn WeightLookup) -> WeightResult<()> {
+    for m in meta {
         let t = w.tensor(&m.name)?;
         let shape = &t.desc.shape.dims[..t.desc.shape.rank as usize];
         if t.desc.dtype != m.dtype || shape != m.shape.as_slice() {

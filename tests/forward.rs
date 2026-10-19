@@ -225,7 +225,7 @@ fn init_rank(backend: Arc<dyn KernelBackend>, device: DeviceId, spec: ParallelSp
 /// The daemon's side: sizes a slab from the rank's layout, then fills it from
 /// the checkpoint — or with random tensors when there is none.
 fn load_weights(r: &Rank, family: &dyn ModelFamily, ckpt: Option<&Checkpoint>) -> Slab {
-    let layout = family.weight_layout(&r.at).unwrap();
+    let layout = family.get_weights_meta(&r.at).unwrap();
     let mut slab = Slab::for_layout(r.ctx.clone(), &layout);
     match ckpt {
         Some(ckpt) => family.load_weights(ckpt, &r.at, &mut slab).unwrap(),

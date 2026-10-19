@@ -29,9 +29,10 @@ const SINGLE_FILE: &str = "model.safetensors";
 const MAX_HEADER: usize = 256 << 20;
 
 /// A tensor's name, element type and extents — everything but its bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TensorMeta {
     pub name: String,
+    #[serde(with = "dtype_name")]
     pub dtype: DType,
     pub shape: Vec<usize>,
 }
@@ -213,6 +214,47 @@ fn dtype_from_name(name: &str) -> Option<DType> {
     })
 }
 
+/// The safetensors dtype string for `d`, or `None` for a dtype this crate
+/// never stores. The inverse of [`dtype_from_name`].
+fn dtype_to_name(d: DType) -> Option<&'static str> {
+    Some(match d {
+        DType::F64 => "F64",
+        DType::F32 => "F32",
+        DType::F16 => "F16",
+        DType::Bf16 => "BF16",
+        DType::F8E4M3 => "F8_E4M3",
+        DType::F8E5M2 => "F8_E5M2",
+        DType::I64 => "I64",
+        DType::I32 => "I32",
+        DType::I16 => "I16",
+        DType::I8 => "I8",
+        DType::U64 => "U64",
+        DType::U32 => "U32",
+        DType::U16 => "U16",
+        DType::U8 => "U8",
+        DType::Bool => "BOOL",
+        _ => return None,
+    })
+}
+
+/// `#[serde(with = "dtype_name")]`: a [`DType`] as its safetensors string, so
+/// a [`TensorMeta`] round-trips through the manifest by the same names the
+/// checkpoint header uses.
+pub(crate) mod dtype_name {
+    use super::{dtype_from_name, dtype_to_name, DType};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &DType, s: S) -> Result<S::Ok, S::Error> {
+        let name = dtype_to_name(*d).ok_or_else(|| serde::ser::Error::custom(format!("dtype {d:?} is not storable")))?;
+        s.serialize_str(name)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DType, D::Error> {
+        let s = String::deserialize(d)?;
+        dtype_from_name(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown dtype `{s}`")))
+    }
+}
+
 impl Shard {
     /// Maps `path` and parses its header, checking every tensor's byte range
     /// against its shape and dtype and against the file's length.
@@ -271,13 +313,7 @@ impl Shard {
 pub(crate) fn write_safetensors(path: &Path, tensors: &[HostTensor]) {
     use std::io::Write;
 
-    let name_of = |d: DType| match d {
-        DType::F32 => "F32",
-        DType::Bf16 => "BF16",
-        DType::F8E4M3 => "F8_E4M3",
-        DType::U8 => "U8",
-        other => panic!("test writer: unsupported {other:?}"),
-    };
+    let name_of = |d: DType| dtype_to_name(d).unwrap_or_else(|| panic!("test writer: unsupported {d:?}"));
     let mut header = serde_json::Map::new();
     let mut offset = 0usize;
     for t in tensors {

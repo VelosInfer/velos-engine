@@ -14,7 +14,7 @@ mod checkpoint;
 mod store;
 
 pub use checkpoint::{Checkpoint, HostTensor, TensorMeta, TensorView};
-pub use store::{check_layout, WeightLookup, WeightStore};
+pub use store::{check_weights_meta, WeightLookup, WeightStore};
 
 #[cfg(test)]
 pub(crate) use checkpoint::write_safetensors;

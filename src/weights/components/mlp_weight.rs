@@ -68,9 +68,9 @@ impl Component for GatedMlp {
         self.down_proj.check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        let mut v = self.gate_up_proj.weight_layout(at, dst);
-        v.extend(self.down_proj.weight_layout(at, dst));
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        let mut v = self.gate_up_proj.list_weights_meta(at, dst);
+        v.extend(self.down_proj.list_weights_meta(at, dst));
         v
     }
 
@@ -130,7 +130,7 @@ impl Component for Experts {
         self.expert(0).check_weights(at)
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
         let (n, h, i) = (self.local(at).len(), self.hidden, self.intermediate / tp(at));
         let one = self.expert(0);
         let name = |p: &str| join(dst, &format!("{}.{p}", self.name));
@@ -153,7 +153,7 @@ impl Component for Experts {
         for x in &experts {
             sources.push((x.gate_up_proj.sources(ckpt, src)?, x.down_proj.sources(ckpt, src)?));
         }
-        let layout = self.weight_layout(at, dst);
+        let layout = self.list_weights_meta(at, dst);
         let quantized = block(self.quant).is_some();
         // Expert after expert, into each stacked tensor in layout order.
         let mut metas = layout.into_iter();
@@ -240,14 +240,14 @@ impl Component for SparseMoe {
         Ok(())
     }
 
-    fn weight_layout(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
-        let mut v = self.router.weight_layout(at, dst);
-        v.extend(self.experts.weight_layout(at, dst));
+    fn list_weights_meta(&self, at: &Placement, dst: &str) -> Vec<TensorMeta> {
+        let mut v = self.router.list_weights_meta(at, dst);
+        v.extend(self.experts.list_weights_meta(at, dst));
         if let Some(s) = &self.shared_expert {
-            v.extend(s.weight_layout(at, dst));
+            v.extend(s.list_weights_meta(at, dst));
         }
         if let Some(g) = &self.shared_expert_gate {
-            v.extend(g.weight_layout(at, dst));
+            v.extend(g.list_weights_meta(at, dst));
         }
         v
     }
