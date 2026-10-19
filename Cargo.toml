@@ -40,3 +40,12 @@ backend-cpu = ["dep:hal_api_cpu"]
 backend-cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
 # Adds FlashInfer attention kernels (needs the prebuilt nvcc archive).
 backend-cuda-flashinfer = ["backend-cuda", "hal_api_cuda/flashinfer"]
+# Bringup stubs (a single-request `ForwardBatch`) for the integration tests,
+# until the scheduler builds real batches. Never enabled by a production build.
+test-stubs = []
+
+# The integration tests (`tests/`) see the crate as an external one, so they
+# get the stubs through this self dev-dependency (backend features unify with
+# the ones the build selects).
+[dev-dependencies]
+velos-infer = { path = ".", default-features = false, features = ["test-stubs"] }

@@ -13,128 +13,30 @@
 //! 2. **engine** — over that slab and manifest, a `WeightLookup` hands out
 //!    device `TensorRef`s by name, and `check_weight_meta` confirms they are
 //!    the model's: every tensor present at its dtype and shape, and the
-//!    family's own lookup of the whole model resolving.
+//!    family's own lookup of the whole model resolving; `build_model` then
+//!    assembles the model over the slab.
 //!
 //! Also checked: the slab holds exactly the layout, a slab missing a tensor or
 //! loaded for another rank count is refused, and sampled tensors read back
 //! from the device equal the checkpoint's slices.
 
-use std::collections::HashMap;
-use std::marker::PhantomData;
-use std::path::Path;
-use std::sync::Arc;
+mod common;
 
-use hal_api::backend::DeviceContext;
 use hal_api::dtype::DType;
-use hal_api::memory::{Allocation, MemoryKind};
-use hal_api::shape::{Layout, Shape, MAX_RANK};
-use hal_api::stream::Stream;
-use hal_api::tensor::{DevicePtr, TensorDesc, TensorRef};
 use hal_api::Registry;
 
+use common::{aligned, real_checkpoint_dir, Slab};
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
 use velos_infer::weights::components::Placement;
-use velos_infer::weights::{Checkpoint, TensorMeta, WeightError, WeightLookup, WeightResult, WeightStore};
-
-/// Every resident tensor starts on this boundary in the slab.
-const ALIGN: usize = 256;
-
-fn aligned(n: usize) -> usize {
-    n.next_multiple_of(ALIGN)
-}
-
-/// One rank's weights on the device: a single slab, and where in it each
-/// resident tensor lives — what the daemon would export and describe in its
-/// manifest.
-struct Slab {
-    ctx: Arc<dyn DeviceContext>,
-    stream: Arc<dyn Stream>,
-    mem: Allocation,
-    /// Pinned host buffer every tensor is staged through.
-    staging: Allocation,
-    used: usize,
-    /// Resident name -> (meta, byte offset in `mem`).
-    manifest: HashMap<String, (TensorMeta, usize)>,
-}
-
-impl Slab {
-    /// A slab sized for `layout`.
-    fn for_layout(ctx: Arc<dyn DeviceContext>, layout: &[TensorMeta]) -> Self {
-        let size = layout.iter().map(|m| aligned(m.nbytes())).sum::<usize>();
-        let largest = layout.iter().map(TensorMeta::nbytes).max().unwrap_or(1);
-        let alloc = ctx.allocator();
-        let mem = alloc.allocate(size.max(1), ALIGN, MemoryKind::Device).unwrap();
-        let staging = alloc.allocate(largest.max(1), 64, MemoryKind::HostPinned).unwrap();
-        let stream = ctx.default_stream().clone();
-        Self { ctx, stream, mem, staging, used: 0, manifest: HashMap::new() }
-    }
-
-    fn at(&self, offset: usize) -> DevicePtr {
-        DevicePtr { base: self.mem.ptr.base, byte_offset: self.mem.ptr.byte_offset + offset }
-    }
-
-    /// Reads `n` bytes at `offset` back to the host.
-    fn read_back(&self, offset: usize, n: usize) -> Vec<u8> {
-        self.stream.copy_d2h(self.staging.ptr, self.at(offset), n).unwrap();
-        self.stream.synchronize().unwrap();
-        // SAFETY: pinned memory is host-addressable; `staging` holds >= `n` bytes.
-        unsafe { std::slice::from_raw_parts(self.staging.ptr.base as *const u8, n).to_vec() }
-    }
-}
-
-impl Drop for Slab {
-    fn drop(&mut self) {
-        let alloc = self.ctx.allocator();
-        // SAFETY: both were allocated by this allocator, and nothing borrows them past `self`.
-        unsafe {
-            alloc.deallocate(self.mem).unwrap();
-            alloc.deallocate(self.staging).unwrap();
-        }
-    }
-}
-
-/// The daemon side: each tensor is written straight into pinned staging, then
-/// copied to its place in the slab.
-impl WeightStore for Slab {
-    fn put(&mut self, meta: TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
-        let n = meta.nbytes();
-        if self.used + n > self.mem.size {
-            return Err(WeightError(format!("`{}` does not fit the slab", meta.name)));
-        }
-        // SAFETY: pinned memory is host-addressable; `staging` holds the largest tensor.
-        let host = unsafe { std::slice::from_raw_parts_mut(self.staging.ptr.base as *mut u8, n) };
-        fill(host);
-        self.stream.copy_h2d(self.at(self.used), self.staging.ptr, n).map_err(|e| WeightError(e.to_string()))?;
-        self.stream.synchronize().map_err(|e| WeightError(e.to_string()))?;
-        self.manifest.insert(meta.name.clone(), (meta, self.used));
-        self.used += aligned(n);
-        Ok(())
-    }
-}
-
-/// The engine side: device views into the slab, by resident name.
-impl WeightLookup for Slab {
-    fn tensor(&self, name: &str) -> WeightResult<TensorRef<'_>> {
-        let (meta, offset) = self.manifest.get(name).ok_or_else(|| WeightError(format!("no resident tensor `{name}`")))?;
-        let mut shape = Shape { rank: meta.shape.len() as u8, dims: [0; MAX_RANK] };
-        shape.dims[..meta.shape.len()].copy_from_slice(&meta.shape);
-        Ok(TensorRef {
-            ptr: self.at(*offset),
-            desc: TensorDesc { dtype: meta.dtype, shape, layout: Layout::Contiguous },
-            device: self.mem.device,
-            lifetime: PhantomData,
-        })
-    }
-}
+use velos_infer::weights::Checkpoint;
 
 #[test]
 fn loads_and_checks_the_real_four_layer_model_per_rank() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".weight/qwen3.6-4layers");
-    if !dir.exists() {
-        eprintln!("{} not generated; skipping", dir.display());
+    let Some(dir) = real_checkpoint_dir() else {
+        eprintln!(".weight/qwen3.6-4layers not generated; skipping");
         return;
-    }
+    };
     velos_infer::register();
     let Ok(backend) = Registry::global().select_best() else { return };
     let Some(&device) = backend.devices().unwrap_or_default().first() else { return };
@@ -160,6 +62,9 @@ fn loads_and_checks_the_real_four_layer_model_per_rank() {
         family.check_weight_meta(&at, &slab).unwrap();
         let err = family.check_weight_meta(&at_for_tp1(), &slab).unwrap_err().0;
         assert!(err.contains("the model expects"), "a slab loaded for 2 ranks is not one rank's: {err}");
+        let model = family.build_model(&slab).unwrap();
+        assert_eq!(model.n_layers(), family.config().n_layers(), "one block per layer");
+        drop(model);
 
         // ---- the bytes on the device are the checkpoint's slices.
         let back = |name: &str| {

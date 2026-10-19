@@ -1,21 +1,25 @@
-//! The **block pool**: reusable sub-blocks a model factory assembles from.
+//! The **block pool**: reusable sub-blocks the model families assemble from.
 //! Each is a [`Module`](crate::nn::Module) whose body issues real kernels via
 //! `hal_api::Executor`.
 //!
-//! Generic pieces live directly here (the MLP, the SGLang `QkvPrepare`, the
-//! `linear` / `rms_norm` / `residual_add` helpers, and the shared vocabulary —
-//! the `Weight` type, the [`DecoderConfig`](crate::config::DecoderConfig) knobs and the sub-layer weight
-//! bundles [`AttentionWeights`] / [`MlpWeights`]).
-//! Architecture-specific blocks live in a **family namespace** — e.g.
-//! [`qwen3`] — named for the model they implement, so a new architecture adds
-//! its own namespace (plus a factory entry in [`crate::models`]) rather than
-//! growing a pile of generic-looking blocks that only one model can use.
+//! The blocks — gated full attention ([`GatedAttention`]), the pre-norm
+//! decoder layer ([`TransformerLayer`]), the MLP, the SGLang `QkvPrepare` —
+//! the `linear` / `rms_norm` / `residual_add` helpers, and the shared
+//! vocabulary: the `Weight` type, the
+//! [`DecoderConfig`](crate::config::DecoderConfig) knobs and the sub-layer
+//! weight bundles [`AttentionWeights`] / [`MlpWeights`]. Blocks are named for
+//! what they compute, not for a model, so any family that needs one reuses
+//! it; a family assembles them in `models/<family>/`.
 
-mod mlp;
+mod atten_module;
+mod layer_module;
+mod mlp_module;
 mod qkv_prepare;
-pub mod qwen3;
 
-pub use mlp::MlpModule;
+pub use atten_module::GatedAttention;
+pub use layer_module::TransformerLayer;
+
+pub use mlp_module::MlpModule;
 pub use qkv_prepare::{QkvGate, QkvPrepare, QkvWidths};
 
 use hal_api::dtype::DType;

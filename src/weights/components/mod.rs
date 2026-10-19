@@ -23,19 +23,19 @@
 //! constructor, and the resident name of a tensor is defined once, by the
 //! component that pushes it and looks it up.
 
-mod attention;
-mod decoder;
-mod gdn;
+mod atten_weight;
+mod decoder_weight;
+mod gdn_weight;
 mod linear;
-mod mlp;
+mod mlp_weight;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-pub use attention::{FullAttention, FullAttentionWeights};
-pub use decoder::{DecoderLayer, DecoderLayerRefs, DecoderModel, DecoderModelRefs, DecoderNames};
-pub use gdn::{GatedDeltaNet, GatedDeltaNetWeights};
+pub use atten_weight::{FullAttention, FullAttentionWeights};
+pub use decoder_weight::{DecoderLayer, DecoderLayerRefs, DecoderModel, DecoderModelRefs, DecoderNames};
+pub use gdn_weight::{GatedDeltaNet, GatedDeltaNetWeights};
 pub use linear::{Conv1d, Embedding, Linear, LinearPart, MergedLinear, Norm, PerHead, Split};
-pub use mlp::{Experts, ExpertsWeights, GatedMlp, GatedMlpWeights, MoeWeights, SparseMoe};
+pub use mlp_weight::{Experts, ExpertsWeights, GatedMlp, GatedMlpWeights, MoeWeights, SparseMoe};
 
 use crate::nn::ParallelSpec;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};

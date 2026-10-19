@@ -20,11 +20,11 @@ use hal_api::tensor::TensorRef;
 
 use super::{Ctx, Inputs, KvMeta, PrefillPlan};
 
-// Only the `#[cfg(test)]` stub constructor needs these; `with_inputs` and the
+// Only the test-gated stub constructor needs these; `with_inputs` and the
 // fields do not.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use crate::config::DecoderConfig;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use crate::tensor_mem::Frame;
 
 /// One forward's paged-attention batch state: the token positions and the two
@@ -38,14 +38,14 @@ pub struct ForwardBatch<'f> {
 }
 
 impl<'f> ForwardBatch<'f> {
-    /// **Bringup stub** (`#[cfg(test)]`-gated). Stage a single-request batch of
+    /// **Bringup stub** (gated to tests and the `test-stubs` feature). Stage a single-request batch of
     /// `tokens` query rows (one KV page), at the per-rank attention shape from
     /// `cfg` + `cx.spec`. `positions` is the `[tokens]` i32 tensor the caller
     /// already holds — passed in rather than built here, since its arena differs
     /// between the sizing dry run and the real run. Composes the stub constructors
     /// of [`KvMeta`] and [`PrefillPlan`]; the real scheduler-driven path replaces
     /// all three.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-stubs"))]
     pub fn stub_single_request(
         frame: &'f Frame<'_>,
         cx: &Ctx<'_>,

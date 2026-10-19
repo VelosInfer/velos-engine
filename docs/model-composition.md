@@ -8,11 +8,13 @@
 引擎侧**只加一层抽象** `Module`;算子发射直接打 `hal_api::Executor`(它已是统一算子面),不再逐算子包 wrapper。分层:
 
 ```
-models/  每架构一个 ModelFactory:从块池按配方装出 Model(factory_for 按 model_type 选)
+config/  config.json 解析:公共 ModelConfig / DecoderConfig + 各家族专属 config
+models/  每家族一个 ModelFamily:权重 layout / 加载 / 校验 + 从块池装出 Model(family_for 按 model_type 选)
+weights/ checkpoint(mmap safetensors)、WeightStore / WeightLookup、权重组件(各自负责命名与 TP/EP 切分)
 nn/      组合核心 + 块池
   Module (trait)      唯一抽象,层即 Module;body 直接调 Executor
   Model  = Vec<Box<dyn Module>>   层栈;层内 norm/残差/子层顺序写在层块里
-  blocks/  池子:通用子块 + 家族命名空间(blocks::qwen3 …)
+  blocks/  池子:按计算命名、可跨模型复用的块(不以模型命名)
   batch / kv_meta / prefill_plan  per-forward 批状态(引擎的 begin_forward)
 tensor_mem/  arena / ScratchRing(激活/临时内存)
 kv_cache/  KV 缓存接口骨架(cache_spec / pool / manager,评审中)
@@ -30,7 +32,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
   fn name(&self) -> &str;
   ```
   命令式:从 `frame` 分配输出、用 `ctx.exec` 发核、返回新 hidden。`h` **借而不耗**——子层读入、产出新 tensor,残差由层块把输出加回它读过的 hidden(类型上杜绝子层原地覆写输入)。残差/通信/分支用普通代码写在 body 里,不建模成 op 列表。
-- **`Model`** = 有序 `Vec<Box<dyn Module>>`,`forward` 穿过整栈。**没有单独的 `Layer` 类型:层就是一个 `Module`**——典型是家族层块(如 `Qwen3TransformerLayer`),架构差异大时自写。
+- **`Model`** = 有序 `Vec<Box<dyn Module>>`,`forward` 穿过整栈。**没有单独的 `Layer` 类型:层就是一个 `Module`**——典型是池子里的层块(如 `TransformerLayer`)。
 - **per-forward 批状态**(`batch.rs` / `kv_meta.rs` / `prefill_plan.rs`):`ForwardBatch` = positions + `KvMeta`(ragged 元数据)+ `PrefillPlan`(调度器句柄 + workspace),`with_inputs` 跑一次调度、把 `Inputs` 借给闭包——每 forward 建一次、所有 attention 层共享。`PreparedAttn` 借用 plan 的 pinned host 暂存,自引用结构不可安全表达,故闭包作用域内借出而非持有。
 
 ## 3. 块池(`nn::blocks`)
@@ -38,22 +40,29 @@ hal_api(外部)Executor → Kernels → 后端 kernel
 可复用子块的集合,每个是一个 `Module`,body 发真核:
 
 - **通用块**(直接在 `blocks/`):`MlpModule`(pre-RMSNorm → 稠密 FP8 投影,暂为 stub)、`QkvPrepare`(SGLang `forward_prepare_native`:融合 QKV 投影 → split(含可选 output gate)→ per-head QK-norm → RoPE)。
-- **共享助手/词汇**:`linear`(`Weight::Float` → `gemm`;`Weight::Fp8` → 动态量化 + `quant_gemm`,scale 布局读 `capabilities`)、`rms_norm`、`residual_add`、`all_reduce`(行并行 epilogue)、`contiguous`(strided view 打包);`DecoderConfig`(各 decoder 子层共享的 knob 子集)、`Weight`、`AttentionWeights` / `MlpWeights`(权重 bundle)。
-- **家族命名空间**:架构专属块住 `blocks::qwen3`——`Qwen3Attention`(门控全注意力子层)、`Qwen3TransformerLayer`(pre-norm 层,残差在层内)。新架构加自己的 `blocks::<family>`,不堆"看着通用、其实单模型可用"的块。
+- **共享助手/词汇**:`linear`(`Weight::Float` → `gemm`;`Weight::Fp8` → 动态量化 + `quant_gemm`,scale 布局读 `capabilities`)、`rms_norm`、`residual_add`、`all_reduce`(行并行 epilogue)、`contiguous`(strided view 打包);`Weight`、`AttentionWeights` / `MlpWeights`(权重 bundle)。块的形状 knob 取 `crate::config::DecoderConfig`(各 decoder 子层共享的子集)。
+- **模型相关的块也在池子里,但按计算命名**:`GatedAttention`(门控全注意力子层,`atten_module.rs`)、`TransformerLayer`(pre-norm 层,残差在层内,`layer_module.rs`)。不以模型命名,不同模型可直接复用;家族在 `models/<family>/` 只做组装。
 
 加新算子块 = 在 `blocks/`(或家族命名空间)加一个 `Module` impl。**复用**靠 struct 字段(weights bundle + cfg),不为并行度造变体。
 
-## 4. 模型工厂(`models`)
+## 4. 模型家族(`models`)
 
-- **`ModelConfig`**:架构形状(`n_layers` + `decoder: DecoderConfig`),纯形状无数据。公共 knob 子集在 `DecoderConfig`,工厂传 `cfg.decoder` 而不重列。
-- **`Weights<'w>`**:按 sub-layer 具名——`layers: Vec<LayerWeights>`,`LayerWeights { attention: Option<AttentionWeights>, mlp: MlpWeights }`。loader 填 bundle、工厂透传;错位是类型错误,不会静默滑位。checkpoint 加载是模型专属,藏在其后(真实 loader 未落地,测试用 placeholder)。
-- **`ModelFactory` trait**:`build(cfg, weights) -> Model`,**一个架构一个 impl**。
-- **`factory_for(model_type)`**:模型选择缝,checkpoint 的 `model_type`(或 `architectures[0]` 别名)→ 工厂。新架构 = 家族命名空间 + 工厂 + 此处一个 arm;当前 `"tiny"` 已接,`qwen3_5_moe` 预留。
-- 样例 `models/tiny.rs`:Qwen3.5 全注意力层按 checkpoint 自己的形状跑(2048 hidden、16q/2kv × 256、gated);`attention: None` 给 MLP-only 层,演示"每层可不同"。
+- **`ModelConfig`**(`crate::config`):层类型序列 `layers` + `decoder: DecoderConfig` + vocab / quant 等,纯形状无数据。家族专属部分(如 Qwen3.5 的 MoE / linear attention)由家族自己持有,不进公共 config。
+- **`ModelFamily` trait**:家族无关代码只见 `Box<dyn ModelFamily>`,一个家族一个 impl:
+  ```rust
+  fn weight_layout(&self, at: &Placement) -> WeightResult<Vec<TensorMeta>>;          // daemon 定 slab 大小
+  fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, out: &mut dyn WeightStore) -> WeightResult<()>;
+  fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()>; // engine 启动校验
+  fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>>;      // 查权重 → 装块
+  ```
+  四者走同一棵权重组件树(如 `Qwen35Weights = DecoderModel<Mixer, SparseMoe>`),名字只定义一次:`lookup_weights` 得到按层具名的 refs,`build_model` 把它们转成块的 bundle,错位是类型错误。
+- **`family_for(config_json)`**:模型选择缝,唯一点名具体家族的地方;`model_type` → 家族对象(当前 `qwen3_5_moe`)。
+- **Qwen3.5 组装(`models/qwen3_5/model.rs`,临时)**:目前只有 `TransformerLayer` 这一种层块,故全注意力层跑真 attention,linear attention(GDN)层暂无 mixer,FFN 一律用 norm-only 的 `MlpModule` 顶替 MoE;embedding / final norm / lm_head 已查找但不参与运行。GDN / MoE 块落地后补全。
+- 端到端测试 `tests/forward.rs`(只用公开 API):config → `weight_layout` → slab → 加载 → `check_weight_meta` → `build_model` → sizing dry run + 真跑,tp=1 / tp=2 各一遍(每 rank 一线程,真 collective)。有 `.weight/qwen3.6-4layers` 用真权重并比对 tp=1 与 tp=2 输出;没有则用 `tests/fixtures/qwen3.5-tiny` 的缩小 config,按 layout 直接灌随机权重,流水线无需下载。`ForwardBatch` 的单请求 stub 经 `test-stubs` feature(self dev-dependency 打开)给集成测试用。
 
 ## 5. 生命周期
 
-- 权重/激活都是 arena `Tensor<'w>`;module 经 bundle 持 `TensorRef<'w>`,`Model<'w>` 随之。
+- 权重是常驻 slab 上的 `TensorRef<'w>`(经 `WeightLookup` 借出,`'w` 即 lookup 的借用;测试里也可是 arena `Tensor`);module 经 bundle 持有,`Model<'w>` 随之,不能活过 slab。
 - `forward<'f,'a>` 对"激活 frame"生命周期泛型;`frame.tensor(...)` 让 tensor 绑到 `&frame` 借用,同帧多分配共存。
 - trait 只对生命周期泛型 → `Box<dyn Module>` 合法。
 - `PreparedAttn` 借 plan 的 pinned host 暂存 → `ForwardBatch::with_inputs` 在闭包作用域内借出 `Inputs`,借用不逃逸。
@@ -72,14 +81,19 @@ engine 代码与单测**都不区分 backend**,以便有 GPU 后同一套测试�
 - **MLP 仍是 stub**:真算子、mock 操作数(descriptor 真实,内容 throwaway);attention 链路(rms_norm / RoPE / QK-norm / split / paged_prefill / 动态 FP8 量化 / o_proj / gate)真算。
 - **单 frame 简化**:一个 frame 装整次 forward 的激活,run 内不 per-layer rewind。生产要按 `tensor-memory.md` 拆 `io`(ping-pong)/ 每层 `scratch`(+ ScratchRing),那是改 `run`、不动 `Module` 契约。
 - **KV cache 接口骨架**评审中(`docs/kv-cache-design.md`):CacheSpec / KvCachePool / KvCacheManager 已定面,body `todo!()`。
-- 真实 checkpoint loader 未落地(测试用 placeholder 权重);M-RoPE 未建模。
+- 权重加载已落地(组件化,真实前四层 FP8 权重逐字节校验);GDN / MoE 块未落地,`build_model` 组装为临时形态(见 §4),真实权重的 forward 尚未跑;daemon(跨进程 slab / manifest)待设计;M-RoPE 未建模。
 
 ## 8. 文件布局
 
 ```
 src/nn/{mod.rs, module.rs, model.rs, batch.rs, kv_meta.rs, parallel.rs, prefill_plan.rs}
-src/nn/blocks/{mod.rs, mlp.rs, qkv_prepare.rs, qwen3/{mod.rs, attention.rs, layer.rs}}
-src/models/{mod.rs, tiny.rs}
+src/nn/blocks/{mod.rs, atten_module.rs, layer_module.rs, mlp_module.rs, qkv_prepare.rs}
+tests/load_weights.rs   (集成测试:真实权重逐 rank 加载 → 校验 → build_model)
+tests/forward.rs        (集成测试:加载 → forward 全流程,无权重时随机 mock)
+tests/common/mod.rs     (Slab / 随机权重 / host↔device 助手)
+src/config/{mod.rs, qwen3_5.rs}
+src/models/{mod.rs, family.rs, qwen3_5/{mod.rs, weights.rs, model.rs}}
+src/weights/{mod.rs, checkpoint.rs, store.rs, components/{mod.rs, linear.rs, atten_weight.rs, gdn_weight.rs, mlp_weight.rs, decoder_weight.rs, testkit.rs}}
 src/tensor_mem/{mod.rs, arena.rs, ring.rs, dtype.rs}
 src/kv_cache/{mod.rs, cache_spec.rs, kv_cache_pool.rs, kv_cache_manager.rs}
 src/sizing.rs
@@ -88,6 +102,6 @@ src/testutil.rs   (#[cfg(test)])
 
 ## 9. 扩展步骤
 
-- **加模型**:`nn::blocks` 加家族命名空间、`models/` 加文件实现 `ModelFactory`、`factory_for` 加一个 arm。`nn` 核心 / `tensor_mem` 不动。
-- **加算子块**:`nn::blocks` 加 `Module` impl,body 调对应 `Executor` 方法。
+- **加模型**:`config/<family>.rs` 加 config 解析;`models/<family>/` 用权重组件拼出权重树并实现 `ModelFamily`(含 `build_model`);缺的块按计算命名加到 `nn::blocks`;`family_for` 加一个 arm。`nn` 核心 / `tensor_mem` 不动。
+- **加算子块**:`nn::blocks` 加 `<name>_module.rs`(对应权重组件为 `weights/components/<name>_weight.rs`),实现 `Module`,body 调对应 `Executor` 方法。
 - **接真算子**:后端实现该 op 组并在 `capabilities` 上报后,块自动走真核,无需改 engine。

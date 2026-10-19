@@ -1,8 +1,8 @@
-//! Qwen3 decoder layer: the pre-norm block a Qwen3 factory stacks.
+//! The pre-norm decoder layer a model stacks.
 //!
 //! A *layer is just a [`Module`](crate::nn::Module)* — this one composes the
-//! Qwen3 attention sub-layer with the pool's MLP and the residual adds between
-//! them, so the model factory never spells out norm/residual wiring. A model
+//! gated attention sub-layer with the pool's MLP and the residual adds between
+//! them, so the model assembly never spells out norm/residual wiring. A model
 //! whose layer differs enough (parallel attention + MLP, post-norm, MoE, …)
 //! implements its own `Module` instead.
 
@@ -12,22 +12,21 @@ use crate::nn::blocks::{residual_add, MlpModule};
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::Qwen3Attention;
+use super::GatedAttention;
 
-/// One Qwen3 pre-norm decoder layer: `h = h + attn(ln(h))`, then
+/// One pre-norm decoder layer: `h = h + attn(ln(h))`, then
 /// `h = h + mlp(ln(h))`.
 ///
-/// `attention` is the parameter the tiny example varies — `None` gives an
-/// MLP-only layer (its odd layers). The attention and MLP blocks carry their own
-/// pre-norm weights.
-pub struct Qwen3TransformerLayer<'w> {
+/// `attention: None` gives an MLP-only layer. The attention and MLP blocks
+/// carry their own pre-norm weights.
+pub struct TransformerLayer<'w> {
     /// Attention sub-layer, absent on an MLP-only layer.
-    pub attention: Option<Qwen3Attention<'w>>,
+    pub attention: Option<GatedAttention<'w>>,
     /// MLP sub-layer.
     pub mlp: MlpModule<'w>,
 }
 
-impl Module for Qwen3TransformerLayer<'_> {
+impl Module for TransformerLayer<'_> {
     fn forward<'f, 'a>(
         &self,
         h: &Tensor<'f>,
@@ -49,6 +48,6 @@ impl Module for Qwen3TransformerLayer<'_> {
     }
 
     fn name(&self) -> &str {
-        "qwen3_transformer_layer"
+        "transformer_layer"
     }
 }

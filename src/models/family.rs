@@ -5,6 +5,7 @@
 //! [`family_for`](super::family_for), the one place that knows them all.
 
 use crate::config::ModelConfig;
+use crate::nn::Model;
 use crate::weights::components::Placement;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
@@ -34,4 +35,9 @@ pub trait ModelFamily: Send + Sync {
     /// resolves — so a slab from a different model, config or rank count is
     /// refused before anything runs.
     fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()>;
+
+    /// Looks the whole model up in the resident weights `w` and assembles it
+    /// from the shared block pool ([`crate::nn::blocks`]). Expects `w` to have
+    /// passed [`check_weight_meta`](Self::check_weight_meta) for this rank.
+    fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>>;
 }

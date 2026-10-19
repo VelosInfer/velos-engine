@@ -1,5 +1,5 @@
-//! Qwen3 full attention: the decoder attention sub-layer, assembled the way
-//! SGLang's `AttentionLayer.forward` is — input layernorm, then the
+//! Gated full attention: the decoder attention sub-layer (Qwen3.5's, and any
+//! model with the same gated / QK-norm attention), assembled the way SGLang's `AttentionLayer.forward` is — input layernorm, then the
 //! `forward_prepare_native` QKV pipeline ([`QkvPrepare`]: fused projection →
 //! split → QK-norm → RoPE), then a paged-prefill attention over the prepared
 //! `q`/`k`/`v`, an optional output gate, and the out-projection.
@@ -15,7 +15,7 @@ use crate::nn::blocks::{all_reduce, linear, rms_norm, AttentionWeights, QkvPrepa
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-/// Qwen3's gated full-attention sub-layer: `input_layernorm` → [`QkvPrepare`]
+/// The gated full-attention sub-layer: `input_layernorm` → [`QkvPrepare`]
 /// (fused QKV projection, split, QK-norm, RoPE) → paged-prefill attention →
 /// optional output gate → out-projection.
 ///
@@ -28,8 +28,8 @@ use crate::tensor_mem::{Frame, Tensor};
 ///
 /// What is common to a full-attention decoder layer is not spelled out here: the
 /// weights come as the shared [`AttentionWeights`] bundle and the knobs as
-/// [`DecoderConfig`], so this struct lists only what is genuinely Qwen3's.
-pub struct Qwen3Attention<'w> {
+/// [`DecoderConfig`], so this struct lists only what is genuinely this block's.
+pub struct GatedAttention<'w> {
     /// The sub-layer's weights (input norm, fused QKV, out projection, QK-norms).
     pub weights: AttentionWeights<'w>,
     /// Shared decoder knobs (head counts, `head_dim`, `page_size`, `eps`, rope,
@@ -37,7 +37,7 @@ pub struct Qwen3Attention<'w> {
     pub cfg: DecoderConfig,
 }
 
-impl Module for Qwen3Attention<'_> {
+impl Module for GatedAttention<'_> {
     fn forward<'f, 'a>(
         &self,
         h: &Tensor<'f>,
@@ -137,6 +137,6 @@ impl Module for Qwen3Attention<'_> {
     }
 
     fn name(&self) -> &str {
-        "qwen3_attention"
+        "gated_attention"
     }
 }

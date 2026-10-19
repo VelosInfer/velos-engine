@@ -1,9 +1,10 @@
 //! The Qwen3.5 / Qwen3.6 MoE family (`model_type: qwen3_5_moe`). Its config
-//! parser is [`crate::config::qwen3_5`] and its blocks live in
-//! [`crate::nn::blocks::qwen3`]; this module holds the family object that
-//! [`family_for`](crate::models::family_for) selects, and its weights
-//! ([`weights`]).
+//! parser is [`crate::config::qwen3_5`] and its blocks come from the shared
+//! pool [`crate::nn::blocks`]; this module holds the family object that
+//! [`family_for`](crate::models::family_for) selects, its weights
+//! ([`weights`]) and how they become a model ([`model`]).
 
+pub mod model;
 pub mod weights;
 
 pub use crate::config::qwen3_5::{LinearAttentionConfig, MoeConfig, MropeConfig, Qwen35Config};
@@ -11,6 +12,7 @@ pub use weights::Qwen35Weights;
 
 use crate::config::{qwen3_5, ConfigResult, Json, ModelConfig};
 use crate::models::family::ModelFamily;
+use crate::nn::Model;
 use crate::weights::components::Placement;
 use crate::weights::{check_layout, Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
@@ -68,5 +70,9 @@ impl ModelFamily for Qwen35 {
         let weights = self.weights();
         check_layout(&weights.weight_layout(at)?, w)?;
         weights.lookup_weights(w).map(|_| ())
+    }
+
+    fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>> {
+        Ok(model::build_model(&self.common.decoder, &self.weights().lookup_weights(w)?))
     }
 }
