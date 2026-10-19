@@ -84,7 +84,7 @@ impl Drop for Slab {
 /// The daemon side: each tensor is written straight into pinned staging, then
 /// copied to its place in the slab.
 impl WeightStore for Slab {
-    fn put(&mut self, meta: TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
+    fn store_tensor(&mut self, meta: TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
         let n = meta.nbytes();
         if self.used + n > self.mem.size {
             return Err(WeightError(format!("`{}` does not fit the slab", meta.name)));
@@ -102,7 +102,7 @@ impl WeightStore for Slab {
 
 /// The engine side: device views into the slab, by resident name.
 impl WeightLookup for Slab {
-    fn tensor(&self, name: &str) -> WeightResult<TensorRef<'_>> {
+    fn lookup_tensor(&self, name: &str) -> WeightResult<TensorRef<'_>> {
         let (meta, offset) = self.manifest.get(name).ok_or_else(|| WeightError(format!("no resident tensor `{name}`")))?;
         let mut shape = Shape { rank: meta.shape.len() as u8, dims: [0; MAX_RANK] };
         shape.dims[..meta.shape.len()].copy_from_slice(&meta.shape);
@@ -145,7 +145,7 @@ pub fn store_random(layout: &[TensorMeta], out: &mut dyn WeightStore, seed: u64)
     let mut rng = Rng::new(seed);
     for meta in layout {
         let dtype = meta.dtype;
-        out.put(meta.clone(), &mut |dst| match dtype {
+        out.store_tensor(meta.clone(), &mut |dst| match dtype {
             DType::Bf16 => {
                 for b in dst.chunks_exact_mut(2) {
                     b.copy_from_slice(&bf16(rng.uniform(-0.5, 0.5)));

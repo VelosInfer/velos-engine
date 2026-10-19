@@ -159,7 +159,7 @@ impl Component for Experts {
         let mut metas = layout.into_iter();
         let mut put = |out: &mut dyn WeightStore, write: &dyn Fn(usize, &mut [u8]) -> usize| {
             let m = metas.next().expect("layout lists every stacked tensor");
-            out.put(m, &mut |d| {
+            out.store_tensor(m, &mut |d| {
                 let mut n = 0;
                 for k in 0..experts.len() {
                     n += write(k, &mut d[n..]);

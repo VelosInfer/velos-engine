@@ -14,7 +14,7 @@
 //!
 //! `load_weights` checks every source tensor first, then writes this rank's slice
 //! straight from the mapped checkpoint ([`Checkpoint::view`]) into the
-//! store's buffer ([`WeightStore::put`]) — one copy, no intermediate tensor,
+//! store's buffer ([`WeightStore::store_tensor`]) — one copy, no intermediate tensor,
 //! and only the pages of the slice are read from disk.
 
 use std::ops::Range;
@@ -115,11 +115,11 @@ impl Component for Norm {
     fn load_weights(&self, ckpt: &Checkpoint, _at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()> {
         let name = format!("{}.weight", self.name);
         let v = view(ckpt, &join(src, &name), FLOAT, &[self.dim])?;
-        out.put(meta(join(dst, &name), FLOAT, vec![self.dim]), &mut |d| d.copy_from_slice(v.data))
+        out.store_tensor(meta(join(dst, &name), FLOAT, vec![self.dim]), &mut |d| d.copy_from_slice(v.data))
     }
 
     fn lookup_weights<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<TensorRef<'w>> {
-        w.tensor(&join(dst, &format!("{}.weight", self.name)))
+        w.lookup_tensor(&join(dst, &format!("{}.weight", self.name)))
     }
 }
 
@@ -151,11 +151,11 @@ impl Component for Linear {
         let s = self.sources(ckpt, src)?;
         let dst = join(dst, &self.name);
         let (lo, li) = self.local(at);
-        out.put(meta(join(&dst, "weight"), weight_dtype(self.quant), vec![lo, li]), &mut |d| {
+        out.store_tensor(meta(join(&dst, "weight"), weight_dtype(self.quant), vec![lo, li]), &mut |d| {
             self.write_weight(&s, at, d);
         })?;
         if let Some(n) = self.scale_len(at) {
-            out.put(meta(join(&dst, "weight_scale"), DType::F32, vec![n]), &mut |d| {
+            out.store_tensor(meta(join(&dst, "weight_scale"), DType::F32, vec![n]), &mut |d| {
                 self.write_scale(&s, at, d);
             })?;
         }
@@ -266,11 +266,11 @@ impl Component for MergedLinear {
         self.check_weights(at)?;
         let s = self.sources(ckpt, src)?;
         let dst = join(dst, &self.name);
-        out.put(meta(join(&dst, "weight"), weight_dtype(self.quant), vec![self.local_rows(at), self.in_features]), &mut |d| {
+        out.store_tensor(meta(join(&dst, "weight"), weight_dtype(self.quant), vec![self.local_rows(at), self.in_features]), &mut |d| {
             self.write_weight(&s, at, d);
         })?;
         if let Some(n) = self.scale_len(at) {
-            out.put(meta(join(&dst, "weight_scale"), DType::F32, vec![n]), &mut |d| {
+            out.store_tensor(meta(join(&dst, "weight_scale"), DType::F32, vec![n]), &mut |d| {
                 self.write_scale(&s, at, d);
             })?;
         }
@@ -385,13 +385,13 @@ impl Component for PerHead {
         self.check_weights(at)?;
         let v = float_view(ckpt, &join(src, &self.name), &[self.heads])?;
         let n = self.heads / tp(at);
-        out.put(meta(join(dst, &self.name), DType::F32, vec![n]), &mut |d| {
+        out.store_tensor(meta(join(dst, &self.name), DType::F32, vec![n]), &mut |d| {
             copy_rect(d, &v, at.tp_rank * n..(at.tp_rank + 1) * n, 0..1, true);
         })
     }
 
     fn lookup_weights<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<TensorRef<'w>> {
-        w.tensor(&join(dst, &self.name))
+        w.lookup_tensor(&join(dst, &self.name))
     }
 }
 
@@ -413,7 +413,7 @@ impl Component for Conv1d {
         let total: usize = self.sections.iter().sum();
         let v = view(ckpt, &join(src, &name), FLOAT, &[total, 1, self.kernel])?;
         let tp = tp(at);
-        out.put(meta(join(dst, &name), FLOAT, vec![total / tp, self.kernel]), &mut |d| {
+        out.store_tensor(meta(join(dst, &name), FLOAT, vec![total / tp, self.kernel]), &mut |d| {
             let (mut start, mut n) = (0, 0);
             for &len in &self.sections {
                 let first = start + at.tp_rank * (len / tp);
@@ -424,7 +424,7 @@ impl Component for Conv1d {
     }
 
     fn lookup_weights<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<TensorRef<'w>> {
-        w.tensor(&join(dst, &format!("{}.weight", self.name)))
+        w.lookup_tensor(&join(dst, &format!("{}.weight", self.name)))
     }
 }
 
@@ -444,7 +444,7 @@ impl Component for Embedding {
     }
 
     fn lookup_weights<'w>(&self, w: &'w dyn WeightLookup, dst: &str) -> WeightResult<TensorRef<'w>> {
-        w.tensor(&join(dst, &format!("{}.weight", self.name)))
+        w.lookup_tensor(&join(dst, &format!("{}.weight", self.name)))
     }
 }
 
@@ -541,11 +541,11 @@ fn copy_rect(dst: &mut [u8], src: &TensorView<'_>, rows: Range<usize>, cols: Ran
 
 /// A projection resident as `{dst}.weight` (+ `{dst}.weight_scale` for FP8).
 pub(super) fn projection<'w>(w: &'w dyn WeightLookup, dst: &str, quant: Option<QuantConfig>) -> WeightResult<Weight<'w>> {
-    let packed = w.tensor(&join(dst, "weight"))?;
+    let packed = w.lookup_tensor(&join(dst, "weight"))?;
     let Some(b) = block(quant) else { return Ok(Weight::Float(packed)) };
     Ok(Weight::Fp8(QuantizedTensorRef {
         packed,
-        scales: w.tensor(&join(dst, "weight_scale"))?,
+        scales: w.lookup_tensor(&join(dst, "weight_scale"))?,
         zero_points: None,
         group_bias: None,
         scheme: QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: b, cols: b } },

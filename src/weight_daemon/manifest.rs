@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use hal_api::device::DeviceId;
 use hal_api::memory::IpcMemHandle;
+use rustix::process::{getpid, test_kill_process, Pid};
 use serde::{Deserialize, Serialize};
 
 use crate::weights::components::Placement;
@@ -42,12 +43,12 @@ pub struct Manifest {
 impl Manifest {
     /// `rank-tp{tp_rank}-ep{ep_rank}.json`.
     pub fn file_name(at: &Placement) -> String {
-        todo!()
+        format!("rank-tp{}-ep{}.json", at.tp_rank, at.ep_rank)
     }
 
     /// `dir`'s manifest file for `at`.
     pub fn path(dir: &Path, at: &Placement) -> PathBuf {
-        todo!()
+        dir.join(Self::file_name(at))
     }
 
     /// This manifest as pretty JSON — the one place it is serialized.
@@ -61,21 +62,44 @@ impl Manifest {
     }
 
     /// Writes `self` to [`path`](Self::path) atomically: a temporary file in
-    /// `dir`, then a rename.
+    /// `dir`, then a rename, so a reader sees it whole or not at all.
     pub fn write(&self, dir: &Path) -> WeightResult<()> {
-        todo!()
+        let final_path = Self::path(dir, &self.at);
+        // The daemon's pid keeps concurrent ranks' temp files distinct.
+        let tmp = dir.join(format!(".{}.{}.tmp", Self::file_name(&self.at), self.daemon_pid));
+        std::fs::write(&tmp, self.to_json()?).map_err(|e| WeightError(format!("{}: {e}", tmp.display())))?;
+        std::fs::rename(&tmp, &final_path).map_err(|e| WeightError(format!("{}: {e}", final_path.display())))
     }
 
     /// Reads `at`'s manifest from `dir`. An error if it is missing or
     /// malformed.
     pub fn read(dir: &Path, at: &Placement) -> WeightResult<Self> {
-        todo!()
+        let path = Self::path(dir, at);
+        let text = std::fs::read_to_string(&path).map_err(|e| WeightError(format!("{}: {e}", path.display())))?;
+        Self::from_json(&text)
     }
 
     /// Refuses a manifest that is not for this engine: another model type,
     /// placement or device, or a daemon that is no longer running.
     pub fn check(&self, model_type: &str, at: &Placement, device: DeviceId) -> WeightResult<()> {
-        todo!()
+        if self.model_type != model_type {
+            return Err(WeightError(format!("manifest is for model `{}`, this engine is `{model_type}`", self.model_type)));
+        }
+        if &self.at != at {
+            return Err(WeightError(format!("manifest is for {:?}, this engine is {at:?}", self.at)));
+        }
+        if self.device != device {
+            return Err(WeightError(format!("manifest is for device {:?}, this engine is on {device:?}", self.device)));
+        }
+        let pid = Pid::from_raw(self.daemon_pid as i32).ok_or_else(|| WeightError(format!("bad daemon pid {}", self.daemon_pid)))?;
+        // `kill(pid, 0)`: no signal sent, just a liveness/permission probe.
+        test_kill_process(pid).map_err(|e| WeightError(format!("daemon pid {} is not running: {e}", self.daemon_pid)))?;
+        Ok(())
+    }
+
+    /// This process's pid, for a manifest the daemon is about to publish.
+    pub fn current_pid() -> u32 {
+        getpid().as_raw_pid() as u32
     }
 }
 

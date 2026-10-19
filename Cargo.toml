@@ -32,8 +32,9 @@ serde_json = "=1.0.152"
 # writes a manifest the engine reads back. Pinned.
 serde = { version = "=1.0.229", features = ["derive"] }
 # Memory-maps checkpoint files (`mm`), so loading reads only the pages a rank's
-# slices touch. Already in the tree through the kernel's backends; pinned.
-rustix = { version = "=1.1.5", features = ["mm"] }
+# slices touch. `process` is for the weight daemon's pid liveness probe
+# (`kill(pid, 0)`). Already in the tree through the kernel's backends; pinned.
+rustix = { version = "=1.1.5", features = ["mm", "process"] }
 
 [features]
 default = ["backend-cpu"]

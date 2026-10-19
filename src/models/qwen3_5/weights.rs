@@ -248,7 +248,7 @@ mod tests {
     struct Expect(VecDeque<crate::weights::TensorMeta>, usize);
 
     impl WeightStore for Expect {
-        fn put(&mut self, meta: crate::weights::TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
+        fn store_tensor(&mut self, meta: crate::weights::TensorMeta, fill: &mut dyn FnMut(&mut [u8])) -> WeightResult<()> {
             assert_eq!(Some(&meta), self.0.front(), "pushed out of layout order");
             self.0.pop_front();
             let mut buf = vec![0u8; meta.nbytes()];
