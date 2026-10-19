@@ -1,0 +1,91 @@
+//! 对接 velos-engine KvCacheManager 的逻辑上下文接口，不暴露物理布局。
+
+use std::any::Any;
+
+use super::{
+    types::{InterfaceResult, RequestId, TokenContext},
+    worker::{ExecutionBatch, ExecutionReport},
+};
+
+/// 同进程后端对象。只有匹配的 Cache / Worker 适配器可以解释内部 payload。
+/// Scheduler 只持有、借给 Worker、交给 Cache；句柄绑定 reserve 时的整个批次。
+/// 只保存拥有所有权的后端数据，不保存借用单次 forward Frame 的 KvMeta。
+/// Drop 只销毁句柄对象，不能代替显式 commit / abort。
+pub type CacheReservation = Box<dyn Any>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CacheConstraints {
+    /// 大于零；未完成 prefill 的中间 chunk 结束位置须对此对齐。
+    /// Gateway 从后端各池的 token 粒度派生，Scheduler 不接触 page。
+    pub prefill_chunk_alignment: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ContextCoverage {
+    /// 所有缓存类型均可安全续算的位置；prefix 命中取可采用路径的 joint 前沿。
+    /// 不是内容匹配长度，也不是 KvPageTable.tokens() 的已预留长度。
+    /// lookup 不采用覆盖、不改变请求历史。
+    pub ready_tokens: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationMiss {
+    NoCapacity,
+    PrefixChanged,
+}
+
+pub enum ReserveOutcome {
+    Ready(CacheReservation),
+    /// 本批没有派发、有效进度不前进；指出第一个无法满足的请求。
+    /// Gateway 可释放本批请求的旧 KV 来清理分配，Core 必须重新 lookup。
+    Unavailable {
+        request_id: RequestId,
+        reason: ReservationMiss,
+    },
+}
+
+/// 方法返回前完成自己发起的 D2D；失败清理 / release / reclaim 前也须先等待相关访问结束。
+pub trait ContextCacheGateway {
+    fn constraints(&self) -> CacheConstraints;
+
+    /// 检查 token 内容和 namespace；返回可实际采用且不超过 max_prefix_tokens 的前沿。
+    /// 已持有页表时只返回自有 ready_tokens；无页表时才寻找共享路径。
+    /// 必须选择满足上限的合法路径，不能将 joint 任意裁剪后假称可采用。
+    fn lookup(
+        &mut self,
+        request_id: RequestId,
+        context: &TokenContext,
+        max_prefix_tokens: usize,
+    ) -> InterfaceResult<ContextCoverage>;
+
+    /// 校验可续算前沿，为各请求采用 / 扩展 KvPageTable，再准备执行视图。
+    /// 扩展前核对页表 tokens == WorkItem.start；不符时返回 PrefixChanged，不能直接相减。
+    /// Ready 只表示资源就绪，不代表 KV 已计算；本批资源保持到 commit / abort。
+    /// Normal 预留到 token_range.end，投机预留到 end + max_draft_tokens（检查整数溢出）。
+    /// 不承诺 allocator 事务；Unavailable / Err 可清空本批请求 KV，不能发布输出。
+    /// 清理覆盖 reserve 失败时各 pool 已分配但 tokens 尚未推进的页面。
+    /// 写入不能破坏前缀缓存节点或其他请求所持有的共享数据。
+    fn reserve(&mut self, batch: &ExecutionBatch) -> InterfaceResult<ReserveOutcome>;
+
+    /// 接收 Core 校验后的完整报告，确认有效前缀，之后才允许 Core 发布 accepted_tokens。
+    /// 这是 Gateway 的逻辑确认，不是 Manager API 或 VMM 的物理 commit。
+    /// 无 sample 时最多保留到 end；有 sample 时最多保留到 end + accepted_tokens.len() - 1。
+    /// 最后一个输出统一留待下轮计算，拒绝 / 多算尾部不得进入有效前沿或共享索引。
+    /// 页表须截到有效前沿；若后端暂不能截断，允许整请求 release 后重算，lookup 为准。
+    /// Err 时 Core 不追加输出，句柄仍可 abort；不承诺恢复执行前的缓存状态。
+    fn commit(
+        &mut self,
+        reservation: &CacheReservation,
+        report: &ExecutionReport,
+    ) -> InterfaceResult<()>;
+
+    /// 放弃本批结果，允许 release 本批请求的整个页表，清零有效前沿。
+    /// Scheduler 保存的 prompt / 已确认输出不受影响；后续只能重新 lookup / 重算。
+    /// 只能在尚未 dispatch 或 Worker 已返回后调用。
+    fn abort(&mut self, reservation: CacheReservation) -> InterfaceResult<()>;
+
+    /// 解除请求页表持有；共享前缀节点可继续持有自己的页面。
+    /// Manager.release 只归还引用，物理 unmap 由 Gateway 内部按需 reclaim。
+    /// 成功后再迁移队列 / 发布终态；对没有页表的请求重复调用也成功。
+    fn release(&mut self, request_id: RequestId) -> InterfaceResult<()>;
+}
