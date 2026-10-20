@@ -35,6 +35,11 @@ serde = { version = "=1.0.229", features = ["derive"] }
 # slices touch. `process` is for the weight daemon's pid liveness probe
 # (`kill(pid, 0)`). Already in the tree through the kernel's backends; pinned.
 rustix = { version = "=1.1.5", features = ["mm", "process"] }
+# Structured logging. The library emits `tracing` events (no-ops unless a
+# subscriber is installed), and binaries install the subscriber. `env-filter`
+# lets `RUST_LOG` tune levels per module at run time. Pinned.
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 
 [features]
 default = ["backend-cpu"]

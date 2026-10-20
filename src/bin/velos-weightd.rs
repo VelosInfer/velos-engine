@@ -5,15 +5,24 @@
 use velos_infer::weight_daemon::{run, DaemonConfig};
 
 fn main() {
+    // Install the log subscriber once, at the composition root. Level defaults
+    // to `info`; override per-module with `RUST_LOG` (e.g. `RUST_LOG=debug`).
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let cfg = match DaemonConfig::from_args(std::env::args().skip(1)) {
         Ok(cfg) => cfg,
         Err(e) => {
-            eprintln!("velos-weightd: {e}");
+            tracing::error!(error = %e, "invalid arguments");
             std::process::exit(2);
         }
     };
     if let Err(e) = run(&cfg) {
-        eprintln!("velos-weightd: {e}");
+        tracing::error!(error = %e, "weight daemon failed");
         std::process::exit(1);
     }
 }

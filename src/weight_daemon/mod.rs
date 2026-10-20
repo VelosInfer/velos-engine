@@ -93,6 +93,16 @@ pub fn run(cfg: &DaemonConfig) -> WeightResult<()> {
     std::fs::create_dir_all(&cfg.out_dir).map_err(|e| WeightError(format!("{}: {e}", cfg.out_dir.display())))?;
 
     let ranks = placements(cfg.spec);
+    tracing::info!(
+        backend = backend.name(),
+        model_type = family.model_type(),
+        tp = cfg.spec.tp,
+        ep = cfg.spec.ep,
+        ranks = ranks.len(),
+        model_dir = %cfg.model_dir.display(),
+        out_dir = %cfg.out_dir.display(),
+        "loading weights",
+    );
     // A stale manifest from a previous run must not look current.
     for at in &ranks {
         let _ = std::fs::remove_file(Manifest::path(&cfg.out_dir, at));
@@ -112,7 +122,7 @@ pub fn run(cfg: &DaemonConfig) -> WeightResult<()> {
                 let ctx = backend.open(device).map_err(|e| WeightError(format!("open device: {e:?}")))?;
                 let rank = load_rank(ctx, family, ckpt, at)?;
                 rank.publish(out_dir)?;
-                eprintln!("velos-weightd: {:?} loaded ({} bytes)", at, rank.manifest().slab_bytes);
+                tracing::info!(?at, slab_bytes = rank.manifest().slab_bytes, "rank loaded and published");
                 Ok(rank)
             }));
         }
@@ -123,7 +133,7 @@ pub fn run(cfg: &DaemonConfig) -> WeightResult<()> {
         Ok(loaded)
     })?;
 
-    eprintln!("velos-weightd: {} rank(s) resident; holding until killed.", _loaded.len());
+    tracing::info!(ranks = _loaded.len(), "all ranks resident; holding until killed");
     loop {
         std::thread::park();
     }
@@ -161,6 +171,7 @@ pub struct LoadedRank {
 /// and exports the slab. What each of [`run`]'s rank threads does.
 pub fn load_rank(ctx: Arc<dyn DeviceContext>, family: &dyn ModelFamily, ckpt: &Checkpoint, at: Placement) -> WeightResult<LoadedRank> {
     let meta = family.get_weights_meta(&at)?;
+    tracing::debug!(?at, tensors = meta.len(), "loading rank weights");
     let mut slab = WeightSlab::allocate_for_weights(ctx, &meta)?;
     family.load_weights(ckpt, &at, &mut slab)?;
     LoadedRank::export(slab, family.model_type(), at)
@@ -203,6 +214,7 @@ pub fn attach(ctx: Arc<dyn DeviceContext>, family: &dyn ModelFamily, at: Placeme
     manifest.check(family.model_type(), &at, ctx.device())?;
     let slab = ImportedSlab::open(ctx, &manifest)?;
     family.check_weight_meta(&at, &slab)?;
+    tracing::info!(?at, slab_bytes = manifest.slab_bytes, "attached rank weights");
     Ok(slab)
 }
 
