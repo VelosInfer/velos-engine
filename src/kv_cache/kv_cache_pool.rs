@@ -1,18 +1,34 @@
 //! KvCachePool — the uniform interpreter (`docs/kv-cache-design.md` step 3).
-//! Calls the [`CacheSpec`] interface and holds no type knowledge — not even
-//! a `match`. Interface skeleton only — bodies are `todo!()` pending review.
+//! Calls the [`CacheSpec`] interface and holds no type knowledge — its one
+//! branch is `preserve`'s share-vs-copy match on the spec's [`Family`].
 
 #![allow(dead_code)]
-#![allow(unused_variables)]  // skeleton: todo!() bodies do not read params yet
 
 use std::ops::Range;
 use std::sync::Arc;
 
-use hal_api::error::Result;
+use hal_api::error::{KernelError, Result};
 use hal_api::stream::Stream;
+use hal_api::tensor::DevicePtr;
 
-use super::cache_spec::{CacheSpec, LayoutKind, PartSpec, Page};
+use super::cache_spec::{CacheSpec, Family, LayoutKind, PartSpec, Page};
 use super::vmm::VmmManager;
+
+/// Bytes of one semantic unit of one part: the shape's product × dtype size.
+fn unit_bytes(part: &PartSpec) -> usize {
+    let mut elems = 1;
+    for &d in &part.shape {
+        elems *= d;
+    }
+    elems * part.dtype.size_bytes()
+}
+
+/// One page's bytes of one part — units packed back to back, no padding, so
+/// a slice's stride is exactly what a dense-layout kernel derives from the
+/// shape (e.g. the GDN state pool's fixed `HV·V·K` slot stride).
+fn slice_bytes(part: &PartSpec, units_per_page: usize) -> usize {
+    units_per_page * unit_bytes(part)
+}
 
 /// The kernel-addressing facts for one (layer, part) — UNIFORM across
 /// arrangements, so the ModelRunner composes operands without branching on
@@ -35,8 +51,8 @@ pub struct Operand {
 /// pool and its callers stay branch-free). Built ONCE at construction from
 /// the spec's composition; runtime is table lookups and derived views.
 pub trait Layout: Send + Sync {
-    /// One page's total bytes across all layers and parts (padding
-    /// included) — the pool's accounting unit.
+    /// One page's total bytes across all layers and parts — the pool's
+    /// accounting unit.
     fn page_bytes(&self) -> usize;
 
     /// Page `q`'s deployment view: the VA ranges its data occupies — the
@@ -80,6 +96,8 @@ pub fn build_layout(
 pub struct LayerMajorLayout {
     /// One region per (layer, part), in layout order.
     regions: Vec<Region>,
+    /// Parts per layer — the row length of `regions` for `operand` lookup.
+    parts_per_layer: usize,
     /// Σ region strides — one page's total bytes.
     page_bytes: usize,
 }
@@ -88,9 +106,8 @@ pub struct LayerMajorLayout {
 struct Region {
     /// Region base within the reservation.
     offset: usize,
-    /// Bytes per page in this region: `align_up(units_per_page × part
-    /// bytes)` — units packed CONTIGUOUSLY (unpadded) inside the page,
-    /// padding only at the page level. This makes the in-page token stride
+    /// Bytes per page in this region: `units_per_page × part bytes` — units
+    /// packed CONTIGUOUSLY, no padding. This makes the in-page token stride
     /// exactly `kv_heads × head_dim` (NHD-natural), so the kernel strides
     /// derived from this table (`page = stride/elem`, `token =
     /// stride/units_per_page/elem`) match the shape-derived ones from the
@@ -108,24 +125,36 @@ impl LayerMajorLayout {
         units_per_page: usize,
         capacity_pages: usize,
     ) -> Self {
-        todo!("interface review pending")
+        let mut regions = Vec::with_capacity(layers * parts.len());
+        let mut offset = 0;
+        for _ in 0..layers {
+            for part in parts {
+                let stride = slice_bytes(part, units_per_page);
+                regions.push(Region { offset, stride });
+                offset += capacity_pages * stride;
+            }
+        }
+        let page_bytes = regions.iter().map(|r| r.stride).sum();
+        Self { regions, parts_per_layer: parts.len(), page_bytes }
     }
 }
 
 impl Layout for LayerMajorLayout {
     fn page_bytes(&self) -> usize {
-        todo!("interface review pending")
+        self.page_bytes
     }
 
     /// One `stride`-byte slice per region, at `offset + q × stride` — the
     /// scatter list (pages cut vertically through every region).
     fn slices(&self, page: Page) -> Vec<Range<usize>> {
-        todo!("interface review pending")
+        let q = page as usize;
+        self.regions.iter().map(|r| r.offset + q * r.stride..r.offset + (q + 1) * r.stride).collect()
     }
 
     /// `(offset, stride)` straight from the region table.
     fn operand(&self, layer: usize, part: usize) -> Operand {
-        todo!("interface review pending")
+        let r = &self.regions[layer * self.parts_per_layer + part];
+        Operand { offset: r.offset, page_stride: r.stride }
     }
 }
 
@@ -139,6 +168,8 @@ pub struct TokenMajorLayout {
     /// order. (`capacity` is LayerMajor's concern — region SIZES — and is
     /// accepted only for constructor uniformity.)
     offsets: Vec<usize>,
+    /// Parts per layer — the row length of `offsets` for `operand` lookup.
+    parts_per_layer: usize,
     /// The record size — one page, and the page-to-page stride of every
     /// part.
     page_bytes: usize,
@@ -153,24 +184,33 @@ impl TokenMajorLayout {
         units_per_page: usize,
         _capacity_pages: usize,
     ) -> Self {
-        todo!("interface review pending")
+        let mut offsets = Vec::with_capacity(layers * parts.len());
+        let mut page_bytes = 0;
+        for _ in 0..layers {
+            for part in parts {
+                offsets.push(page_bytes);
+                page_bytes += slice_bytes(part, units_per_page);
+            }
+        }
+        Self { offsets, parts_per_layer: parts.len(), page_bytes }
     }
 }
 
 impl Layout for TokenMajorLayout {
     fn page_bytes(&self) -> usize {
-        todo!("interface review pending")
+        self.page_bytes
     }
 
     /// A single range — `[q × page_bytes, (q + 1) × page_bytes)`: the page
     /// IS one record (the single-copy path is the one-element return).
     fn slices(&self, page: Page) -> Vec<Range<usize>> {
-        todo!("interface review pending")
+        let q = page as usize;
+        vec![q * self.page_bytes..(q + 1) * self.page_bytes]
     }
 
     /// `(in-record offset, page_bytes)` for every part.
     fn operand(&self, layer: usize, part: usize) -> Operand {
-        todo!("interface review pending")
+        Operand { offset: self.offsets[layer * self.parts_per_layer + part], page_stride: self.page_bytes }
     }
 }
 
@@ -264,13 +304,39 @@ impl KvCachePool {
     /// out until the first `alloc`. `stream` must belong to the same device
     /// as the vmm's context.
     pub fn new(spec: Arc<dyn CacheSpec>, vmm: VmmManager, stream: Arc<dyn Stream>) -> Result<Self> {
-        todo!("interface review pending")
+        let (kind, layers, upp) = (spec.layout(), spec.layers(), spec.units_per_page());
+        // page_bytes does not depend on capacity: probe it, derive capacity,
+        // then build the real layout (LayerMajor region sizes need capacity).
+        let page_bytes = build_layout(kind, layers, spec.parts(), upp, 1).page_bytes();
+        let capacity = vmm.va_bytes() / page_bytes;
+        if capacity == 0 {
+            return Err(KernelError::InvalidArgument {
+                op: "kv_cache.pool.new",
+                detail: format!("{}-byte reservation holds no {page_bytes}-byte page", vmm.va_bytes()),
+            });
+        }
+        let layout = build_layout(kind, layers, spec.parts(), upp, capacity);
+        let growth_pages = (vmm.map_unit_bytes() / page_bytes).max(1);
+        Ok(Self {
+            spec,
+            layout,
+            capacity,
+            page_bytes,
+            growth_pages,
+            vmm,
+            stream,
+            state: Vec::new(),
+            activated: 0,
+            free_head: FREE_NIL,
+            free_count: 0,
+            allocated: 0,
+        })
     }
 
     /// The spec handle, cloned out to derive facts anywhere — an owned Arc,
     /// usable while the pool is mutably borrowed.
     pub fn spec(&self) -> Arc<dyn CacheSpec> {
-        todo!("interface review pending")
+        self.spec.clone()
     }
 
     /// Pure delegation — NO type branch in the pool, not even the conversion:
@@ -278,35 +344,35 @@ impl KvCachePool {
     /// entirely below the [`CacheSpec`] interface. `seq_len` is the
     /// cumulative sequence length (target state), not a delta.
     pub fn pages_for(&self, seq_len: usize) -> usize {
-        todo!("interface review pending")
+        self.spec.pages_for(seq_len)
     }
 
     /// Reservation base (absolute device VA) — the address every kernel
     /// operand derives from; delegated to the vmm.
     pub fn base(&self) -> usize {
-        todo!("interface review pending")
+        self.vmm.base()
     }
 
     /// The deployment descriptor, cloned out to whoever composes kernel
     /// operands (an owned Arc — no borrow conflicts).
     pub fn layout(&self) -> Arc<dyn Layout> {
-        todo!("interface review pending")
+        self.layout.clone()
     }
 
     /// VA capacity in pages (the hard cap).
     pub fn capacity(&self) -> usize {
-        todo!("interface review pending")
+        self.capacity
     }
 
     /// Handed-out page count.
     pub fn allocated(&self) -> usize {
-        todo!("interface review pending")
+        self.allocated
     }
 
     /// Unallocated pages in circulation (the free list's length — backing
     /// underneath is the vmm's business, invisible here).
     pub fn num_free(&self) -> usize {
-        todo!("interface review pending")
+        self.free_count
     }
 
     /// Hands out `count` pages, each with `refs = 1` and one `ensure`
@@ -318,9 +384,32 @@ impl KvCachePool {
     /// `Err(OutOfMemory)` is recoverable with two meanings the caller
     /// distinguishes by retrying: the backend refused more physical (evict
     /// and retry) or the page capacity is exhausted (only a rebuild with a
-    /// larger reservation helps).
+    /// larger reservation helps). All-or-nothing: on `Err` nothing is held.
     pub fn alloc(&mut self, count: usize) -> Result<Vec<Page>> {
-        todo!("interface review pending")
+        let available = self.free_count + (self.capacity - self.activated);
+        if count > available {
+            return Err(KernelError::OutOfMemory {
+                device: self.vmm.device(),
+                requested: count * self.page_bytes,
+                available: available * self.page_bytes,
+            });
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            if self.free_count == 0 {
+                self.activate();
+            }
+            let q = self.pop();
+            if let Err(e) = self.acquire_units(q) {
+                self.push(q);
+                self.free(&out);
+                return Err(e);
+            }
+            self.state[q as usize] = PageState::Allocated { refs: 1 };
+            self.allocated += 1;
+            out.push(q);
+        }
+        Ok(out)
     }
 
     /// Decrements each page's refcount and returns its holder's acquire to
@@ -331,16 +420,33 @@ impl KvCachePool {
     /// reclaim candidate — the sweep itself is [`Self::reclaim`],
     /// scheduler-paced.
     pub fn free(&mut self, pages: &[Page]) {
-        todo!("interface review pending")
+        for &q in pages {
+            let refs = self.refs(q);
+            self.release_units(q);
+            if refs == 1 {
+                self.push(q);
+                self.allocated -= 1;
+            } else {
+                self.state[q as usize] = PageState::Allocated { refs: refs - 1 };
+            }
+        }
     }
 
     /// The SHARE branch of [`Self::preserve`] (Append: the pages are
     /// history, holders never write each other's pages): plain
     /// acquisition — refs + 1, one `ensure` acquire per page's unit set,
     /// NO allocation. Only `Allocated` pages can be re-held — acquiring a
-    /// free or never-activated page panics loudly.
+    /// free or never-activated page panics loudly. All-or-nothing.
     fn retain(&mut self, pages: &[Page]) -> Result<()> {
-        todo!("interface review pending")
+        for (i, &q) in pages.iter().enumerate() {
+            let refs = self.refs(q);
+            if let Err(e) = self.acquire_units(q) {
+                self.free(&pages[..i]);
+                return Err(e);
+            }
+            self.state[q as usize] = PageState::Allocated { refs: refs + 1 };
+        }
+        Ok(())
     }
 
     /// The ONE adoption verb — how pages and a new holder come together,
@@ -363,11 +469,28 @@ impl KvCachePool {
     ///   caller's step-boundary/drained contract covers its completion.
     ///
     /// Returns the pages the caller now holds (the SAME ids when shared,
-    /// fresh copies otherwise). Callers: `manager.capture` (snapshot a
-    /// node's segment), `manager.adopt_joint` (a prefix hit — the rolling
+    /// fresh copies otherwise). Callers: `manager.save_segment` (snapshot a
+    /// node's segment), `manager.restore_from_segments` (a prefix hit — the rolling
     /// copy here is what keeps the node's snapshot pristine).
     pub fn preserve(&mut self, pages: &[Page]) -> Result<Vec<Page>> {
-        todo!("interface review pending") // match spec.family() { Append => retain; same ids. Rolling => alloc + per-slice self.stream.copy_d2d(DevicePtr{base: vmm.base()+slice.start, byte_offset: 0}, …) }
+        match self.spec.family() {
+            Family::Append => {
+                self.retain(pages)?;
+                Ok(pages.to_vec())
+            }
+            Family::Rolling => {
+                let fresh = self.alloc(pages.len())?;
+                for (&src, &dst) in pages.iter().zip(&fresh) {
+                    for (s, d) in self.layout.slices(src).into_iter().zip(self.layout.slices(dst)) {
+                        if let Err(e) = self.stream.copy_d2d(self.ptr(d.start), self.ptr(s.start), s.len()) {
+                            self.free(&fresh);
+                            return Err(e);
+                        }
+                    }
+                }
+                Ok(fresh)
+            }
+        }
     }
 
     /// Returns up to `target_bytes` of this pool's physical to the device —
@@ -377,13 +500,13 @@ impl KvCachePool {
     /// a step boundary with the stream drained; frequency/anti-thrash policy
     /// is the scheduler's.
     pub fn reclaim(&mut self, target_bytes: usize) -> Result<usize> {
-        todo!("interface review pending")
+        self.vmm.reclaim(target_bytes)
     }
 
     /// Pre-warms the physical for the first `physical_budget / page_bytes`
     /// pages WITHOUT touching pool state: `premap`s the VA those pages will
-    /// touch, derived from the deployment descriptor's `operand` table
-    /// (`offset + page × page_stride`) — scattered stripes under LayerMajor
+    /// touch, derived from the deployment descriptor (per slice, the span
+    /// from page 0's to page `n − 1`'s) — scattered stripes under LayerMajor
     /// (pages cut vertically: the early-use VA is the HEAD of every region,
     /// NOT a contiguous prefix, which would land entirely in layer 0), one
     /// contiguous prefix under TokenMajor. No pages are activated, no refs
@@ -393,6 +516,207 @@ impl KvCachePool {
     /// warm-up of the first working set — an engine startup choice,
     /// distinct from lazy growth.
     pub fn prewarm(&mut self, physical_budget: usize) -> Result<usize> {
-        todo!("interface review pending")
+        let n = (physical_budget / self.page_bytes).min(self.capacity);
+        if n == 0 {
+            return Ok(0);
+        }
+        let last = (n - 1) as Page;
+        for (first, end) in self.layout.slices(0).into_iter().zip(self.layout.slices(last)) {
+            self.vmm.premap(first.start, end.end - first.start)?;
+        }
+        Ok(n * self.page_bytes)
+    }
+
+    /// Absolute device pointer of reservation offset `off`.
+    fn ptr(&self, off: usize) -> DevicePtr {
+        DevicePtr { base: (self.vmm.base() + off) as u64, byte_offset: 0 }
+    }
+
+    /// Page `q`'s holder count; panics unless it is `Allocated`.
+    fn refs(&self, q: Page) -> u32 {
+        match self.state.get(q as usize) {
+            Some(PageState::Allocated { refs }) => *refs,
+            _ => panic!("page {q} is not allocated"),
+        }
+    }
+
+    /// One `ensure` per slice of page `q`; all-or-nothing.
+    fn acquire_units(&mut self, q: Page) -> Result<()> {
+        let slices = self.layout.slices(q);
+        for (i, s) in slices.iter().enumerate() {
+            if let Err(e) = self.vmm.ensure(s.start, s.len()) {
+                for s in &slices[..i] {
+                    self.vmm.release(s.start, s.len());
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// One `release` per slice of page `q` — the pair of `acquire_units`.
+    fn release_units(&mut self, q: Page) {
+        for s in self.layout.slices(q) {
+            self.vmm.release(s.start, s.len());
+        }
+    }
+
+    /// Brings the next `growth_pages` virgin pages into circulation, chained
+    /// in ascending order ahead of the current free head.
+    fn activate(&mut self) {
+        let end = (self.activated + self.growth_pages).min(self.capacity);
+        let head = self.free_head;
+        self.state.extend((self.activated..end).map(|q| PageState::Free {
+            next: if q + 1 < end { (q + 1) as Page } else { head },
+        }));
+        self.free_head = self.activated as Page;
+        self.free_count += end - self.activated;
+        self.activated = end;
+    }
+
+    /// Pops the free chain's head (the chain must be non-empty).
+    fn pop(&mut self) -> Page {
+        let q = self.free_head;
+        let PageState::Free { next } = self.state[q as usize] else {
+            unreachable!("free chain head {q} is not Free")
+        };
+        self.free_head = next;
+        self.free_count -= 1;
+        q
+    }
+
+    /// Pushes `q` onto the free chain's head (LIFO).
+    fn push(&mut self, q: Page) {
+        self.state[q as usize] = PageState::Free { next: self.free_head };
+        self.free_head = q;
+        self.free_count += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::backend::DeviceContext;
+    use hal_api::dtype::DType;
+
+    use super::*;
+    use crate::kv_cache::test_ctx;
+    use crate::kv_cache::{AppendCacheSpec, RollingCacheSpec};
+    use crate::testutil::{download, upload};
+
+    /// K and V, 2 heads × 8 dims of bf16 — 32 bytes per token per part.
+    fn kv() -> Vec<PartSpec> {
+        let p = PartSpec { shape: vec![2, 8], dtype: DType::Bf16 };
+        vec![p.clone(), p]
+    }
+
+    fn pool(ctx: &Arc<dyn DeviceContext>, spec: Arc<dyn CacheSpec>, va_bytes: usize) -> KvCachePool {
+        let vmm = VmmManager::new(ctx.clone(), va_bytes, 1).unwrap();
+        KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
+    }
+
+    /// Both arrangements: 16 tokens × 32 B = 512 B per (layer, part) slice,
+    /// 2 layers × 2 parts = 2048 B per page.
+    #[test]
+    fn layouts_place_pages() {
+        let lm = LayerMajorLayout::new(2, &kv(), 16, 10);
+        assert_eq!(lm.page_bytes(), 2048);
+        assert_eq!(lm.operand(1, 1), Operand { offset: 3 * 10 * 512, page_stride: 512 });
+        let s = lm.slices(3);
+        assert_eq!(s.len(), 4);
+        assert_eq!(s[1], 10 * 512 + 3 * 512..10 * 512 + 4 * 512);
+
+        let tm = TokenMajorLayout::new(2, &kv(), 16, 10);
+        assert_eq!(tm.page_bytes(), 2048);
+        assert_eq!(tm.operand(1, 0), Operand { offset: 1024, page_stride: 2048 });
+        assert_eq!(tm.slices(3), vec![6144..8192]);
+    }
+
+    /// Distinct ids, LIFO reuse, and an all-or-nothing capacity refusal.
+    #[test]
+    fn alloc_free_reuse_and_capacity() {
+        let Some(ctx) = test_ctx() else { return };
+        let spec = Arc::new(AppendCacheSpec::new(1, 16, 2, kv()));
+        let mut p = pool(&ctx, spec, 8 * 2048);
+        let cap = p.capacity();
+        assert!(cap >= 8);
+
+        let a = p.alloc(3).unwrap();
+        assert_eq!(a.len(), 3);
+        assert!(a[0] != a[1] && a[1] != a[2] && a[0] != a[2]);
+        assert_eq!(p.allocated(), 3);
+
+        p.free(&a[1..2]);
+        assert_eq!(p.allocated(), 2);
+        assert_eq!(p.alloc(1).unwrap(), vec![a[1]]); // LIFO: just-freed page first
+
+        let err = p.alloc(cap).unwrap_err();
+        assert!(matches!(err, KernelError::OutOfMemory { .. }));
+        assert_eq!(p.allocated(), 3);
+
+        let all: Vec<Page> = vec![a[0], a[1], a[2]];
+        p.free(&all);
+        assert_eq!(p.allocated(), 0);
+        assert!(p.reclaim(usize::MAX).unwrap() > 0);
+        assert_eq!(p.vmm.committed_bytes(), 0);
+    }
+
+    /// Append preserve shares: same ids, one more holder per page.
+    #[test]
+    fn append_preserve_shares() {
+        let Some(ctx) = test_ctx() else { return };
+        let spec = Arc::new(AppendCacheSpec::new(1, 16, 2, kv()));
+        let mut p = pool(&ctx, spec, 8 * 2048);
+        let a = p.alloc(2).unwrap();
+        assert_eq!(p.preserve(&a).unwrap(), a);
+        p.free(&a);
+        assert_eq!(p.allocated(), 2); // still held by the second holder
+        p.free(&a);
+        assert_eq!(p.allocated(), 0);
+    }
+
+    /// Rolling preserve copies every slice into fresh pages.
+    #[test]
+    fn rolling_preserve_copies() {
+        let Some(ctx) = test_ctx() else { return };
+        let stream = ctx.default_stream().clone();
+        for kind in [LayoutKind::LayerMajor, LayoutKind::TokenMajor] {
+            let mut spec = RollingCacheSpec::new(32, 16, 2, kv(), 0);
+            spec.core.layout = kind;
+            let mut p = pool(&ctx, Arc::new(spec), 8 * 2048);
+            let src = p.alloc(2).unwrap();
+            let mut fill = 0.0f32;
+            let mut expect = Vec::new();
+            for &q in &src {
+                for s in p.layout.slices(q) {
+                    let data: Vec<f32> = (0..s.len() / 4).map(|i| fill + i as f32).collect();
+                    upload(&ctx, &*stream, p.ptr(s.start), &data);
+                    expect.push(data);
+                    fill += 1000.0;
+                }
+            }
+            let dst = p.preserve(&src).unwrap();
+            assert!(dst.iter().all(|q| !src.contains(q)));
+            stream.synchronize().unwrap();
+            let got: Vec<Vec<f32>> = dst
+                .iter()
+                .flat_map(|&q| p.layout.slices(q))
+                .map(|s| download(&ctx, &*stream, p.ptr(s.start), s.len() / 4))
+                .collect();
+            assert_eq!(got, expect, "{kind:?}");
+        }
+    }
+
+    /// Prewarm maps physical without handing out pages.
+    #[test]
+    fn prewarm_maps_without_allocating() {
+        let Some(ctx) = test_ctx() else { return };
+        let spec = Arc::new(AppendCacheSpec::new(1, 16, 2, kv()));
+        let mut p = pool(&ctx, spec, 16 * 2048);
+        assert_eq!(p.prewarm(4 * 2048).unwrap(), 4 * 2048);
+        assert!(p.vmm.committed_bytes() > 0);
+        assert_eq!(p.allocated(), 0);
+        let before = p.vmm.committed_bytes();
+        p.alloc(4).unwrap();
+        assert_eq!(p.vmm.committed_bytes(), before); // already mapped
     }
 }

@@ -1,7 +1,6 @@
-//! KV cache — interface skeleton under review (`docs/kv-cache-design.md`).
+//! KV cache (`docs/kv-cache-design.md`).
 //!
-//! Four review units, bodies deferred (`todo!()`) until the interface
-//! review concludes:
+//! Four units:
 //!
 //! - [`cache_spec`]: the seam below which cache-type differences live —
 //!   two concrete implementations, `AppendCacheSpec` (growing family;
@@ -31,3 +30,18 @@ pub use kv_cache_pool::{
     build_layout, KvCachePool, LayerMajorLayout, Layout, Operand, TokenMajorLayout,
 };
 pub use vmm::VmmManager;
+
+/// Opens the selected backend's first device for kv_cache tests, or `None`
+/// (with a note) when this host has no device or the device offers no VMM.
+#[cfg(test)]
+fn test_ctx() -> Option<std::sync::Arc<dyn hal_api::backend::DeviceContext>> {
+    crate::register();
+    let backend = hal_api::Registry::global().select_best().ok()?;
+    let device = *backend.devices().unwrap_or_default().first()?;
+    let ctx = backend.open(device).ok()?;
+    if ctx.virtual_memory().is_none() {
+        eprintln!("device has no VMM; skipping");
+        return None;
+    }
+    Some(ctx)
+}

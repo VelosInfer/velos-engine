@@ -6,11 +6,10 @@
 //! Shared data lives in [`CacheSpecCore`] (Rust's composition answer to a base
 //! class); the two family structs embed it, and only their `CacheSpec`
 //! behaviour differs.
-//!
-//! Interface skeleton only — every body is `todo!()` pending review.
 
 #![allow(dead_code)]
-#![allow(unused_variables)]  // skeleton: todo!() bodies do not read params yet
+
+use std::ops::Range;
 
 use hal_api::dtype::DType;
 
@@ -21,12 +20,15 @@ use hal_api::dtype::DType;
 pub type Page = u32;
 
 /// One part of one layer's entry — 【K, V】, 【ck,cV】.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `shape` is ONE semantic unit's full tensor shape, outermost first — K/V:
+/// `[kv_heads, head_dim]`; a GDN SSM state: `[v_heads, k_dim, v_dim]`; a
+/// conv state: `[conv_dim, kernel − 1]`. Kept whole (not pre-multiplied) so
+/// kernel strides can be derived from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartSpec {
-    /// Attention (or state) heads in this part.
-    pub heads: usize,
-    /// Per-head dimension.
-    pub head_dim: usize,
+    /// One semantic unit's shape, outermost dimension first.
+    pub shape: Vec<usize>,
     /// Storage dtype.
     pub dtype: DType,
 }
@@ -63,10 +65,10 @@ pub enum LayoutKind {
 /// into separate specs / pools, which the granularity-separation rule
 /// requires anyway (parts with different quanta cannot share an entry).
 pub struct CacheSpecCore {
-    /// The SEMANTIC granularity — tokens per compression unit. Its meaning
-    /// is fixed by the family: Append = the materialisation boundary
-    /// (1 = full, 4/128 = csa); Rolling = the ring size in PAGES
-    /// (1 = state, W/page_tokens = swa's window of W tokens).
+    /// The SEMANTIC granularity, in TOKENS. Its meaning is fixed by the
+    /// family: Append = tokens per compression unit, the materialisation
+    /// boundary (1 = full, 4/128 = csa); Rolling = the eviction window
+    /// (1 = state, W = swa's window size).
     pub ratio: usize,
     /// The ALLOCATION granularity — tokens per page, independent of `ratio`
     /// (vLLM's block_size, HAL's `page_size`): sets the index-table scale
@@ -85,52 +87,38 @@ pub struct CacheSpecCore {
     /// How the composition is arranged (see [`LayoutKind`]); default
     /// [`LayoutKind::LayerMajor`].
     pub layout: LayoutKind,
-    /// The snapshot CADENCE — minimum NEW TOKENS since this type's last
-    /// checkpoint to re-snapshot (0 = every boundary): the knob that
-    /// bounds the replay cost (`matched − r'`). Cost-structure-tied, hence
-    /// per-type: an Append snapshot is free (re-`retain`) → gap 0; a
-    /// Rolling snapshot copies the whole ring (swa's is window-sized) → a
-    /// positive gap trades copy frequency for bounded replay length.
-    pub checkpoint_gap: usize,
 }
 
 impl CacheSpecCore {
     /// The composition of one semantic unit of one layer.
     pub fn parts(&self) -> &[PartSpec] {
-        todo!("interface review pending")
+        &self.parts
     }
 
     /// The layer count (all layers homogeneous).
     pub fn layers(&self) -> usize {
-        todo!("interface review pending")
+        self.layers
     }
 
     /// The allocation granularity: tokens per page.
     pub fn page_tokens(&self) -> usize {
-        todo!("interface review pending")
+        self.page_tokens
     }
 
     /// The layout kind this spec asks for.
     pub fn layout(&self) -> LayoutKind {
-        todo!("interface review pending")
+        self.layout
     }
 
-    /// The snapshot cadence (see the field docs).
-    pub fn checkpoint_gap(&self) -> usize {
-        todo!("interface review pending")
-    }
-
-    /// Builds the core (LayerMajor default). Asserts the granularity
-    /// constraint: compressed types need `page_tokens` to be an integer
-    /// multiple of `ratio`.
-    pub fn new(
-        ratio: usize,
-        page_tokens: usize,
-        layers: usize,
-        parts: Vec<PartSpec>,
-        checkpoint_gap: usize,
-    ) -> Self {
-        todo!("interface review pending")
+    /// Builds the core (LayerMajor default). Asserts only what holds for
+    /// every family — positive granularities and layer count, a non-empty
+    /// composition. The `page_tokens`-multiple-of-`ratio` constraint is
+    /// Append's (Rolling's `ratio` is a window, not a per-page unit), so
+    /// [`AppendCacheSpec::new`] asserts it.
+    pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
+        assert!(ratio > 0 && page_tokens > 0 && layers > 0, "ratio, page_tokens and layers must be positive");
+        assert!(!parts.is_empty(), "a cache spec needs at least one part");
+        Self { ratio, page_tokens, layers, parts, layout: LayoutKind::default() }
     }
 }
 
@@ -165,8 +153,9 @@ pub trait CacheSpec: Send + Sync {
     /// delta — the tail-page case makes delta arithmetic wrong (a 16-token
     /// page holding 4 tokens needs 0 new pages for 2 more tokens).
     /// - `AppendCacheSpec`: `ceil(seq_len / page_tokens)`;
-    /// - `RollingCacheSpec`: `min(ceil(seq_len / page_tokens), ratio)` —
-    ///   the ring saturates at `ratio` pages (ratio = 1 is state).
+    /// - `RollingCacheSpec`: `ceil(min(seq_len, ratio) / page_tokens)` —
+    ///   only the last `ratio` tokens (the window) are kept, so the ring
+    ///   saturates at `ceil(ratio / page_tokens)` pages (state: 1).
     fn pages_for(&self, seq_len: usize) -> usize;
 
     /// The composition of ONE layer (all layers homogeneous — heterogeneous
@@ -191,64 +180,83 @@ pub trait CacheSpec: Send + Sync {
     /// `preserve` matches on it to pick share-vs-copy. Never shapes data.
     fn family(&self) -> Family;
 
-    /// The snapshot cadence — what the manager reads per pool to decide
-    /// refresh-or-carry at a boundary (see [`CacheSpecCore::checkpoint_gap`]).
-    fn checkpoint_gap(&self) -> usize;
+    /// The checkpoint UNIT in tokens: a prefix node ending at a positive
+    /// multiple of it can restore this type exactly. Append = `page_tokens`
+    /// (fixed — a whole page; a csa page is a whole number of compression
+    /// units, so its boundary is also a materialisation boundary); Rolling
+    /// = its configurable `checkpoint_gap` (0 = every depth). Different
+    /// types may use different units; the joint reuse point is wherever all
+    /// of them coincide (see `KvCacheManager::find_reuse_depth`).
+    fn checkpoint_unit(&self) -> usize;
+
+    /// What a prefix node covering `span` holds for this type: `(pages,
+    /// valid)` — `pages` indexes the sequence's owned pages (fill order),
+    /// `valid` says whether `span.end` is a depth this type can be restored
+    /// at. The two are separate: an Append node may hold pages yet be
+    /// invalid (its end falls inside a page). `tokens` is the live
+    /// sequence's cached length.
+    /// - `AppendCacheSpec`: the pages FILLED inside the span,
+    ///   `start/pt .. end/pt` — each page belongs to the node in which it
+    ///   becomes full, so consecutive nodes concatenate to exactly the
+    ///   prefix's full pages and no partial page is ever held; valid iff
+    ///   `span.end` is a multiple of `page_tokens`;
+    /// - `RollingCacheSpec`: the whole ring, only when `span.end` is a
+    ///   checkpoint AND the live frontier (`span.end == tokens` — a ring
+    ///   cannot be read back in time); otherwise no pages and invalid.
+    fn get_segment_payload(&self, span: Range<usize>, tokens: usize) -> (Range<usize>, bool);
 
     /// How the composition is arranged in memory (see [`LayoutKind`]).
     fn layout(&self) -> LayoutKind;
 }
 
 /// The growing family: data is history — append-only, prefix-cacheable
-/// as-is, no checkpoint needed. `ratio` is the compression granularity
-/// (semantic, the materialisation boundary): 1 = full, 4/128 = csa;
-/// `page_tokens` the allocation granularity (k × ratio).
+/// as-is, its checkpoint unit fixed at one page. `ratio` is the compression
+/// granularity (semantic, the materialisation boundary): 1 = full, 4/128 =
+/// csa; `page_tokens` the allocation granularity (k × ratio).
 pub struct AppendCacheSpec {
     /// Shared data (composition).
     pub core: CacheSpecCore,
 }
 
-/// The rolling family: a ring of `ratio` PAGES, overwritten as the
-/// sequence advances — boundaries (sequence end / eviction / next agent
-/// turn / speculative rollback) must checkpoint the current ring, or the
-/// rolling history is lost and prefix reuse fails (recompute = re-prefill).
-/// `ratio` is the ring size in pages: 1 = state (whole-sequence cell),
-/// W/page_tokens = swa's window of W tokens.
+/// The rolling family: a ring covering the last `ratio` tokens, overwritten
+/// as the sequence advances — boundaries (sequence end / eviction / next
+/// agent turn / speculative rollback) must checkpoint the current ring, or
+/// the rolling history is lost and prefix reuse fails (recompute =
+/// re-prefill). `ratio` is the eviction window in tokens: 1 = state
+/// (whole-sequence cell), W = swa's window size; the ring spans
+/// `ceil(ratio / page_tokens)` pages.
 pub struct RollingCacheSpec {
     /// Shared data (composition).
     pub core: CacheSpecCore,
+    /// The snapshot CADENCE in tokens (0 = every depth): a snapshot copies
+    /// the whole ring, so a larger gap trades fewer copies for a longer
+    /// bounded replay (`matched − r'`).
+    pub checkpoint_gap: usize,
 }
 
 impl AppendCacheSpec {
     /// Builds the spec; `parts` is ONE semantic unit's composition (K/V,
     /// compressed aggregates, ...), replicated across `layers` and packed
-    /// `page_tokens/ratio` per page. `checkpoint_gap` is normally 0 here —
-    /// an append snapshot is a free re-`retain`, so every boundary is
-    /// worth one.
-    pub fn new(
-        ratio: usize,
-        page_tokens: usize,
-        layers: usize,
-        parts: Vec<PartSpec>,
-        checkpoint_gap: usize,
-    ) -> Self {
-        todo!("interface review pending")
+    /// `page_tokens/ratio` per page. Asserts the granularity constraint:
+    /// `page_tokens` is an integer multiple of `ratio` (a page packs whole
+    /// compression units).
+    pub fn new(ratio: usize, page_tokens: usize, layers: usize, parts: Vec<PartSpec>) -> Self {
+        assert!(
+            ratio > 0 && page_tokens % ratio == 0,
+            "page_tokens ({page_tokens}) must be a multiple of ratio ({ratio})"
+        );
+        Self { core: CacheSpecCore::new(ratio, page_tokens, layers, parts) }
     }
 }
 
 impl RollingCacheSpec {
     /// Builds the spec; `parts` is ONE semantic unit's composition (K/V per
     /// token for swa, the state tensor for state), replicated across
-    /// `layers`. **Convention: the state form passes `page_tokens = 1`** —
-    /// its token axis degenerates (one whole-sequence cell per page), and
-    /// this is also what distinguishes state from a one-page-ring swa
-    /// (`ratio == 1` for both); it makes the family's
+    /// `layers`. **Convention: the state form passes `ratio = 1,
+    /// page_tokens = 1`** — its token axis degenerates (one whole-sequence
+    /// cell per page); it makes the family's
     /// [`units_per_page`](CacheSpec::units_per_page) uniformly
-    /// `page_tokens`.
-    ///
-    /// `checkpoint_gap` is the copy-frequency/replay-length trade: a
-    /// rolling snapshot copies the whole ring, so a positive gap pays
-    /// fewer copies for a longer bounded replay (`matched − r'`).
+    /// `page_tokens`. `checkpoint_gap`: see the field.
     pub fn new(
         ratio: usize,
         page_tokens: usize,
@@ -256,54 +264,146 @@ impl RollingCacheSpec {
         parts: Vec<PartSpec>,
         checkpoint_gap: usize,
     ) -> Self {
-        todo!("interface review pending")
+        Self { core: CacheSpecCore::new(ratio, page_tokens, layers, parts), checkpoint_gap }
     }
 }
 
 impl CacheSpec for AppendCacheSpec {
     fn pages_for(&self, seq_len: usize) -> usize {
-        todo!("interface review pending") // ceil(seq_len / core.page_tokens)
+        seq_len.div_ceil(self.core.page_tokens)
     }
     fn parts(&self) -> &[PartSpec] {
-        todo!("interface review pending") // forward to core.parts()
+        self.core.parts()
     }
     fn layers(&self) -> usize {
-        todo!("interface review pending") // forward to core.layers()
+        self.core.layers()
     }
     fn units_per_page(&self) -> usize {
-        todo!("interface review pending") // core.page_tokens / core.ratio
+        self.core.page_tokens / self.core.ratio
     }
     fn family(&self) -> Family {
-        todo!("interface review pending") // Family::Append
+        Family::Append
     }
-    fn checkpoint_gap(&self) -> usize {
-        todo!("interface review pending") // forward to core.checkpoint_gap (0 — snapshots are free)
+    fn checkpoint_unit(&self) -> usize {
+        self.core.page_tokens
+    }
+    fn get_segment_payload(&self, span: Range<usize>, _tokens: usize) -> (Range<usize>, bool) {
+        // Pages are history: any past span can be captured, not just the frontier.
+        let pt = self.core.page_tokens;
+        let valid = span.end > 0 && span.end % pt == 0;
+        (span.start / pt..span.end / pt, valid)
     }
     fn layout(&self) -> LayoutKind {
-        todo!("interface review pending") // forward to core.layout()
+        self.core.layout()
     }
 }
 
 impl CacheSpec for RollingCacheSpec {
     fn pages_for(&self, seq_len: usize) -> usize {
-        todo!("interface review pending") // min(ceil(seq_len / core.page_tokens), core.ratio)
+        seq_len.min(self.core.ratio).div_ceil(self.core.page_tokens)
     }
     fn parts(&self) -> &[PartSpec] {
-        todo!("interface review pending") // forward to core.parts()
+        self.core.parts()
     }
     fn layers(&self) -> usize {
-        todo!("interface review pending") // forward to core.layers()
+        self.core.layers()
     }
     fn units_per_page(&self) -> usize {
-        todo!("interface review pending") // core.page_tokens — swa (token entries) and state (page_tokens == 1 by convention) unify on it
+        // swa (token entries) and state (page_tokens == 1 by convention) unify on it.
+        self.core.page_tokens
     }
     fn family(&self) -> Family {
-        todo!("interface review pending") // Family::Rolling
+        Family::Rolling
     }
-    fn checkpoint_gap(&self) -> usize {
-        todo!("interface review pending") // forward to core.checkpoint_gap — the copy-frequency/​replay-length trade
+    fn checkpoint_unit(&self) -> usize {
+        self.checkpoint_gap
+    }
+    fn get_segment_payload(&self, span: Range<usize>, tokens: usize) -> (Range<usize>, bool) {
+        let gap = self.checkpoint_gap;
+        let on_cadence = span.end > 0 && (gap == 0 || span.end % gap == 0);
+        if on_cadence && span.end == tokens {
+            (0..self.pages_for(span.end), true)
+        } else {
+            (0..0, false)
+        }
     }
     fn layout(&self) -> LayoutKind {
-        todo!("interface review pending") // forward to core.layout()
+        self.core.layout()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kv() -> Vec<PartSpec> {
+        let p = PartSpec { shape: vec![2, 8], dtype: DType::Bf16 };
+        vec![p.clone(), p]
+    }
+
+    /// Append pages grow without bound; the tail page absorbs tokens.
+    #[test]
+    fn append_pages_for_is_ceil() {
+        let full = AppendCacheSpec::new(1, 16, 4, kv());
+        assert_eq!(full.pages_for(0), 0);
+        assert_eq!(full.pages_for(1), 1);
+        assert_eq!(full.pages_for(16), 1);
+        assert_eq!(full.pages_for(17), 2);
+        assert_eq!(full.units_per_page(), 16);
+        assert_eq!(full.family(), Family::Append);
+        assert_eq!(full.layout(), LayoutKind::LayerMajor);
+        assert_eq!(full.layers(), 4);
+        assert_eq!(full.parts().len(), 2);
+
+        // csa: 4 tokens per compression unit, 16-token page packs 4 units.
+        let csa = AppendCacheSpec::new(4, 16, 4, kv());
+        assert_eq!(csa.units_per_page(), 4);
+        assert_eq!(csa.pages_for(100), 7);
+    }
+
+    /// Rolling pages saturate at the window's page count.
+    #[test]
+    fn rolling_pages_for_saturates() {
+        // swa: window 64 tokens / 16-token pages = 4-page ring.
+        let swa = RollingCacheSpec::new(64, 16, 2, kv(), 32);
+        assert_eq!(swa.pages_for(0), 0);
+        assert_eq!(swa.pages_for(17), 2);
+        assert_eq!(swa.pages_for(64), 4);
+        assert_eq!(swa.pages_for(10_000), 4);
+        assert_eq!(swa.units_per_page(), 16);
+        assert_eq!(swa.family(), Family::Rolling);
+        assert_eq!(swa.checkpoint_unit(), 32);
+
+        // state: one whole-sequence cell.
+        let state = RollingCacheSpec::new(1, 1, 2, kv(), 0);
+        assert_eq!(state.pages_for(10_000), 1);
+        assert_eq!(state.units_per_page(), 1);
+
+        // A window that is not a page multiple rounds the ring up.
+        assert_eq!(RollingCacheSpec::new(40, 16, 1, kv(), 0).pages_for(1000), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "multiple of ratio")]
+    fn append_rejects_partial_compression_unit() {
+        AppendCacheSpec::new(3, 16, 1, kv());
+    }
+
+    /// Append holds the pages filled inside the span and is valid only on a
+    /// page boundary; Rolling holds the whole ring, at its cadence on the
+    /// live frontier only.
+    #[test]
+    fn segment_payload_and_validity() {
+        let full = AppendCacheSpec::new(1, 16, 1, kv());
+        assert_eq!(full.checkpoint_unit(), 16);
+        assert_eq!(full.get_segment_payload(32..64, 100), (2..4, true));
+        assert_eq!(full.get_segment_payload(0..20, 100), (0..1, false)); // page 1 not full yet
+        assert_eq!(full.get_segment_payload(20..48, 100), (1..3, true)); // page 1 belongs here
+        assert_eq!(full.get_segment_payload(20..30, 100), (1..1, false)); // inside one page
+
+        let swa = RollingCacheSpec::new(32, 16, 1, kv(), 48);
+        assert_eq!(swa.get_segment_payload(64..96, 96), (0..2, true));
+        assert_eq!(swa.get_segment_payload(64..96, 100), (0..0, false)); // not the frontier
+        assert_eq!(swa.get_segment_payload(64..80, 80), (0..0, false)); // off cadence
     }
 }

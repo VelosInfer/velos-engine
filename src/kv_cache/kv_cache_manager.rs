@@ -1,15 +1,13 @@
 //! KvCacheManager — the type table and the per-sequence cache states
-//! (`docs/kv-cache-design.md` step 4). Interface skeleton only — bodies are
-//! `todo!()` pending review.
+//! (`docs/kv-cache-design.md` step 4).
 
 #![allow(dead_code)]
-#![allow(unused_variables)]  // skeleton: todo!() bodies do not read params yet
 
 use std::ops::Range;
 
 use hal_api::error::Result;
 
-use super::cache_spec::Page;
+use super::cache_spec::{Family, Page};
 use super::kv_cache_pool::KvCachePool;
 
 /// One sequence's cache state — its (sequence × type) progress, in two
@@ -23,12 +21,12 @@ use super::kv_cache_pool::KvCachePool;
 ///
 /// **Family-blind by construction** — one shape serves both families; only
 /// the interpretation of a position differs:
-/// - **Append**: page `i` holds tokens `[i·ratio, (i+1)·ratio)` — token
-///   order;
-/// - **Rolling**: page `j` holds token `j` during the fill phase; once the
-///   account is full (`len == ratio`), token `t` lives at `t % len` — the
-///   write cursor is DERIVED at index-build time (`tokens % len`), never
-///   stored.
+/// - **Append**: page `i` holds tokens `[i·page_tokens, (i+1)·page_tokens)`
+///   — token order;
+/// - **Rolling**: slots fill in order; once the account is full (the ring
+///   spans `C = len × page_tokens` slots, `len = ceil(ratio / page_tokens)`),
+///   token `t` lives at slot `t % C` — the write cursor is DERIVED at
+///   index-build time (`tokens % C`), never stored.
 pub struct KvPageTable {
     /// The sequence's cached token count (logical progress). Advances only
     /// on a fully successful `reserve` — all-or-nothing, so a failed one
@@ -43,7 +41,13 @@ impl KvPageTable {
     /// everyone outside (scheduler watermarks, eviction cost, index
     /// building's `t % len` cursor) reads.
     pub fn tokens(&self) -> usize {
-        todo!("interface review pending")
+        self.tokens
+    }
+
+    /// The pages owned in pool `pool`, in fill order — what index building
+    /// reads (Append: page `t / page_tokens`; Rolling: ring slot `t % C`).
+    pub fn pages(&self, pool: usize) -> &[Page] {
+        &self.owned[pool]
     }
 }
 
@@ -61,12 +65,12 @@ impl KvCacheManager {
     /// Assembles the model's type table; each pool was built with its spec
     /// and its own `VmmManager` (same device context, separate reservations).
     pub fn new(pools: Vec<KvCachePool>) -> Self {
-        todo!("interface review pending")
+        Self { pools }
     }
 
     /// The type table (one pool per cache type).
     pub fn pools(&self) -> &[KvCachePool] {
-        todo!("interface review pending")
+        &self.pools
     }
 
     /// A fresh state: zero tokens, one empty account per pool — uniform,
@@ -74,7 +78,7 @@ impl KvCacheManager {
     /// would construct a state pre-filled with the shared prefix's tokens
     /// and pages — reserved extension point.)
     pub fn new_page_table(&self) -> KvPageTable {
-        todo!("interface review pending")
+        KvPageTable { tokens: 0, owned: vec![Vec::new(); self.pools.len()] }
     }
 
     /// Reserves cache capacity for `n` more tokens of the sequence:
@@ -100,7 +104,20 @@ impl KvCacheManager {
     /// sanctioned explicit trait extension, not a reason to keep a dead
     /// read now.
     pub fn reserve(&mut self, state: &mut KvPageTable, n: usize) -> Result<()> {
-        todo!("interface review pending")
+        let end = state.tokens + n;
+        for i in 0..self.pools.len() {
+            let pool = &mut self.pools[i];
+            let owned = &mut state.owned[i];
+            let need = pool.pages_for(end);
+            if need > owned.len() {
+                // Pages already taken by earlier pools stay owned: a retry
+                // sees `delta == 0` there.
+                let fresh = pool.alloc(need - owned.len())?;
+                owned.extend(fresh);
+            }
+        }
+        state.tokens = end;
+        Ok(())
     }
 
     /// Returns a finished sequence's pages to the pools — the counterpart of
@@ -117,7 +134,11 @@ impl KvCacheManager {
     /// a prefix-cache hit takes the other exit — the tree node acquires
     /// (`ensure` + ref++) instead of the pages being freed.
     pub fn release(&mut self, state: &mut KvPageTable) {
-        todo!("interface review pending")
+        for i in 0..self.pools.len() {
+            self.pools[i].free(&state.owned[i]);
+            state.owned[i].clear();
+        }
+        state.tokens = 0;
     }
 
     // ===== The prefix-cache seam =====
@@ -129,60 +150,133 @@ impl KvCacheManager {
     // on its nodes and hands back. Dependency is ONE-WAY (prefix → manager);
     // the manager holds no tree, no hashes, no node links.
 
-    /// CAPTURE one token SEGMENT's pages into a node payload — the prefix
+    /// SAVE one token SEGMENT's pages into a node payload — the prefix
     /// component calls this when inserting a node for `span`
-    /// (`[span.start, span.end)` of the live sequence). Per pool, via
-    /// `pool.preserve` (family-correct):
+    /// (`[span.start, span.end)` of the live sequence). ONE family-blind
+    /// rule per pool: ask the spec ([`CacheSpec::get_segment_payload`]) which owned
+    /// pages the node holds and whether `span.end` is a depth the pool can
+    /// be restored at; hold those pages via `pool.preserve` (share or copy,
+    /// the pool's own call) and record the validity. WHEN to save is the
+    /// caller's choice — any span works: a span ending off some pool's
+    /// checkpoint unit just leaves that pool invalid at this node, and
+    /// [`find_reuse_depth`](Self::find_reuse_depth) sees it.
     ///
-    /// - **Append (path reuse)**: the pages covering THIS segment only —
-    ///   `retain`ed, INCREMENTAL (no overlap with the parent node's
-    ///   payload, so the chain/tree stores each page once — no whole-prefix
-    ///   duplication; a match concatenates the path);
-    /// - **Rolling (checkpoint reuse)**: when `span.end` is this pool's
-    ///   cadence boundary (`checkpoint_gap`), a frontier snapshot at
-    ///   `span.end` (the whole ring, copied intra-pool by `pool.preserve`
-    ///   straight through the HAL stream the pool holds — no copier crosses
-    ///   the seam);
-    ///   otherwise this pool contributes nothing to this node (a hit
-    ///   inherits the deepest ancestor's snapshot).
-    ///
-    /// The live sequence keeps its own holds — capture never disturbs it.
-    pub fn capture(&mut self, state: &KvPageTable, span: Range<usize>) -> Result<PrefixSegment> {
-        todo!("interface review pending")
+    /// The live sequence keeps its own holds — saving never disturbs it.
+    pub fn save_segment(&mut self, state: &KvPageTable, span: Range<usize>) -> Result<PrefixSegment> {
+        assert!(span.start <= span.end && span.end <= state.tokens, "span {span:?} outside the cached {} tokens", state.tokens);
+        let mut pages = Vec::with_capacity(self.pools.len());
+        let mut valid = Vec::with_capacity(self.pools.len());
+        for i in 0..self.pools.len() {
+            let (range, ok) = self.pools[i].spec().get_segment_payload(span.clone(), state.tokens);
+            match self.pools[i].preserve(&state.owned[i][range]) {
+                Ok(held) => {
+                    pages.push(held);
+                    valid.push(ok);
+                }
+                Err(e) => {
+                    // Undo the pools already captured (indices 0..i).
+                    for j in 0..pages.len() {
+                        self.pools[j].free(&pages[j]);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(PrefixSegment { pages, valid, span })
     }
 
     /// The per-pool reuse frontier along a matched `path` — the MANAGER's
-    /// own coverage math (walks the path's segments, reading their internal
-    /// pages/span: per pool the deepest segment that contributed a payload).
-    /// Append pools are continuous to `matched` (pages are a function of
-    /// token position); rolling pools stop at their latest checkpoint on the
-    /// path, or 0 if none (that pool blocks a joint hit). A deterministic
-    /// read, no policy — so it lives here, not in the prefix component. The
-    /// scheduler inspects per-pool reuse with it; [`adopt_joint`](Self::adopt_joint)
-    /// consumes its `joint`; a future per-pool adopt builds on `per_pool`.
-    pub fn reuse_frontier(&self, path: &[&PrefixSegment]) -> ReuseFrontier {
-        todo!("interface review pending")
+    /// own coverage math, ONE family-blind rule: a pool is reusable at a
+    /// segment end iff `save_segment` marked it valid there (append: the end sits
+    /// on a page boundary; rolling: its cadence fired at the frontier).
+    ///
+    /// - `per_pool[i]` = the deepest segment end valid for pool `i` (0 if
+    ///   none);
+    /// - `joint` = the deepest segment end valid for EVERY pool — where the
+    ///   pools' checkpoint units coincide. When save points miss their
+    ///   common multiple, only some pools are valid there and the joint
+    ///   falls back to an earlier common point (or 0 = cold).
+    ///
+    /// Only the path's contiguous prefix from token 0 counts. A deterministic
+    /// read, no policy — so it lives here, not in the prefix component.
+    pub fn find_reuse_depth(&self, path: &[&PrefixSegment]) -> ReuseFrontier {
+        let n_pools = self.pools.len();
+        let mut per_pool = vec![0; n_pools];
+        let mut joint = 0;
+        let mut depth = 0;
+        for seg in path {
+            if seg.span.start != depth {
+                break; // not contiguous: the match ends here
+            }
+            depth = seg.span.end;
+            let mut all_valid = n_pools > 0;
+            for i in 0..n_pools {
+                if seg.valid[i] {
+                    per_pool[i] = depth;
+                } else {
+                    all_valid = false;
+                }
+            }
+            if all_valid {
+                joint = depth;
+            }
+        }
+        ReuseFrontier { per_pool, joint }
     }
 
     /// ADOPT at the JOINT checkpoint point — fills a fresh table from
     /// `path`, every pool reused to the one common depth
-    /// `r' = reuse_frontier(path).joint`, so the whole state is coherent at
-    /// `r'` with NO per-pool replay beyond it. `r' == 0` (any rolling pool
-    /// lacks a checkpoint on the path) yields a cold table. Returns the
-    /// table seeded at `r'` — `owned` filled per pool, `tokens = r'`.
+    /// `r' = find_reuse_depth(path).joint`, so the whole state is coherent at
+    /// `r'` with NO per-pool replay beyond it. `r' == 0` (no segment end is
+    /// valid for every pool) yields a cold table. Returns the table seeded
+    /// at `r'` — `owned` filled per pool, `tokens = r'`.
     ///
-    /// Per pool, via `pool.preserve`: Append SHARES the assembled segment
-    /// pages up to `r'` (`retain`); Rolling COPIES the deepest snapshot ≤
-    /// `r'` (private ring, the node's snapshot stays pristine). Each adopted
-    /// page gains a holder; the path's nodes keep theirs.
+    /// Per pool, via `pool.preserve`: Append SHARES the path's segment pages
+    /// up to `r'` (`retain`) — its payloads are increments (each page held
+    /// by the node it filled in, valid or not), so they are concatenated
+    /// into exactly `r' / page_tokens` pages; Rolling COPIES the snapshot of the segment ending AT
+    /// `r'` (its payloads are whole-ring snapshots; private ring, the node's
+    /// snapshot stays pristine). Each adopted page gains a holder; the path's
+    /// nodes keep theirs.
     ///
     /// (A per-pool adopt — pools ending at different depths, each rolling
     /// pool's `[reuse_i..matched]` gap replayed independently — is a future
     /// variant built on [`ReuseFrontier::per_pool`]; it needs
     /// `KvPageTable.tokens` to become per-pool first, deferred since the
     /// divergence is transient — replay reconverges every pool to matched.)
-    pub fn adopt_joint(&mut self, path: &[&PrefixSegment]) -> Result<KvPageTable> {
-        todo!("interface review pending") // r' = self.reuse_frontier(path).joint; fill owned per pool via preserve; tokens = r'
+    pub fn restore_from_segments(&mut self, path: &[&PrefixSegment]) -> Result<KvPageTable> {
+        let r = self.find_reuse_depth(path).joint;
+        let mut table = self.new_page_table();
+        if r == 0 {
+            return Ok(table);
+        }
+        for i in 0..self.pools.len() {
+            let mut src: Vec<Page> = Vec::new();
+            for seg in path {
+                if seg.span.end > r {
+                    break;
+                }
+                match self.pools[i].spec().family() {
+                    // Increments: concatenate every segment up to r.
+                    Family::Append => src.extend_from_slice(&seg.pages[i]),
+                    // Snapshots: only the one AT r (valid by `joint`'s definition).
+                    Family::Rolling => {
+                        if seg.span.end == r {
+                            src.extend_from_slice(&seg.pages[i]);
+                        }
+                    }
+                }
+            }
+            match self.pools[i].preserve(&src) {
+                Ok(held) => table.owned[i] = held,
+                Err(e) => {
+                    self.release(&mut table);
+                    return Err(e);
+                }
+            }
+        }
+        table.tokens = r;
+        Ok(table)
     }
 
     /// RELEASE one node's holds (the prefix component evicting a node) —
@@ -191,38 +285,39 @@ impl KvCacheManager {
     /// rolling copies return to the free list. The freed PHYSICAL is the
     /// scheduler's separate `reclaim`, as always.
     pub fn release_segment(&mut self, seg: PrefixSegment) {
-        todo!("interface review pending")
+        for i in 0..self.pools.len() {
+            self.pools[i].free(&seg.pages[i]);
+        }
     }
 }
 
 /// One prefix-cache NODE's payload — the opaque handle crossing the seam
 /// between the manager and whatever prefix structure sits above it (chained
 /// hash OR radix tree). The prefix component stores one per node and never
-/// looks inside; the manager produces ([`capture`](KvCacheManager::capture)),
-/// consumes ([`adopt_joint`](KvCacheManager::adopt_joint)) and frees
+/// looks inside; the manager produces ([`save_segment`](KvCacheManager::save_segment)),
+/// consumes ([`restore_from_segments`](KvCacheManager::restore_from_segments)) and frees
 /// ([`release_segment`](KvCacheManager::release_segment)) it.
 ///
 /// INCREMENTAL per node (not a whole-prefix snapshot — that duplicated
-/// pages across consecutive nodes): append pools store only THIS segment's
-/// pages, rolling pools store a frontier snapshot only AT cadence
-/// boundaries. A full reuse assembles the path.
+/// pages across consecutive nodes): append pools store the pages FILLED in
+/// this segment, rolling pools store a frontier snapshot only AT cadence
+/// points. A full reuse assembles the path.
 ///
-/// **Node boundaries align to the page quantum** `L = LCM(pool page_tokens)`
-/// — a `span` edge must not cut a page (an append page straddling two nodes
-/// would be double-counted / mis-truncated). radix-style node splits land
-/// on L; off-grid uncontrolled boundaries (turn end) leave a tail segment
-/// the engine recomputes. Node token-length is otherwise FREE (a split
-/// point / ragged chunk / turn end make it vary) — the page count per pool
-/// is `pool.pages_for(span)`, unequal across pools and across nodes.
+/// Node boundaries are FREE: an append page is held by the node in which it
+/// fills, so no partial page is ever held and consecutive nodes never
+/// double-count one. Alignment only decides REUSABILITY — a node is a joint
+/// reuse point only where every pool's checkpoint unit divides its end
+/// (append: `page_tokens`; rolling: `checkpoint_gap`), so the prefix
+/// component should split chunks on their common multiple.
 pub struct PrefixSegment {
-    /// Per pool, this node's contribution: append = the segment's pages
-    /// (fill order); rolling = a frontier snapshot (present only at a
-    /// cadence boundary, else EMPTY — a pool need not contribute to every
-    /// node). Family-blind storage; the increment-vs-snapshot distinction
-    /// lives in how `capture` filled it. An empty inner `Vec` IS the "no
-    /// valid cache for this pool at this node" signal — [`reuse_frontier`]
-    /// (`KvCacheManager::reuse_frontier`) reads it, no separate flag.
+    /// Per pool, the pages this node holds: append = the pages filled in
+    /// the segment (fill order); rolling = a frontier snapshot or EMPTY.
+    /// Family-blind storage; what was held is the spec's call at `save_segment`.
     pages: Vec<Vec<Page>>,
+    /// Per pool, whether the pool can be restored at `span.end` from the
+    /// path ending at this node — kept apart from `pages` because an append
+    /// node can hold pages yet be invalid (its end falls inside a page).
+    valid: Vec<bool>,
     /// This node's token segment `[from, to)`.
     span: Range<usize>,
 }
@@ -230,36 +325,223 @@ pub struct PrefixSegment {
 impl PrefixSegment {
     /// This node's token segment — the prefix component's own topology key
     /// (where it split a node); the one thing it reads back. Pages stay
-    /// opaque: reuse math is the manager's ([`reuse_frontier`](KvCacheManager::reuse_frontier)),
+    /// opaque: reuse math is the manager's ([`find_reuse_depth`](KvCacheManager::find_reuse_depth)),
     /// not derived from this handle by the prefix component.
     pub fn span(&self) -> Range<usize> {
-        todo!("interface review pending")
+        self.span.clone()
     }
 }
 
 /// The per-pool reuse frontier of a matched path (output of
-/// [`reuse_frontier`](KvCacheManager::reuse_frontier)): what the scheduler
-/// reads to decide reuse, and what [`adopt_joint`](KvCacheManager::adopt_joint)
+/// [`find_reuse_depth`](KvCacheManager::find_reuse_depth)): what the scheduler
+/// reads to decide reuse, and what [`restore_from_segments`](KvCacheManager::restore_from_segments)
 /// consumes.
 pub struct ReuseFrontier {
-    /// Per pool, the deepest reusable token depth along the path (append →
-    /// `matched`; rolling → its latest checkpoint, or 0 if none). Pool
-    /// order. The future per-pool adopt builds on this directly.
+    /// Per pool, the deepest segment end along the path where that pool has
+    /// a payload (0 if none). Pool order. The future per-pool adopt builds
+    /// on this directly.
     per_pool: Vec<usize>,
-    /// The coherent joint depth `min(per_pool)` — where every pool has
-    /// valid cache, so the sequence can start uniformly with no replay
-    /// beyond it. `0` ⇒ some rolling pool has no checkpoint ⇒ cold start.
+    /// The coherent joint depth — the deepest segment end where EVERY pool
+    /// has a payload, so the sequence can start uniformly with no replay
+    /// beyond it. `0` ⇒ no such segment ⇒ cold start.
     joint: usize,
 }
 
 impl ReuseFrontier {
     /// Per-pool deepest reusable depth (pool order).
     pub fn per_pool(&self) -> &[usize] {
-        todo!("interface review pending")
+        &self.per_pool
     }
 
-    /// The coherent joint depth `min(per_pool)` (0 = cold start).
+    /// The coherent joint depth (0 = cold start).
     pub fn joint(&self) -> usize {
-        todo!("interface review pending")
+        self.joint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use hal_api::backend::DeviceContext;
+    use hal_api::dtype::DType;
+
+    use super::*;
+    use crate::kv_cache::test_ctx;
+    use crate::kv_cache::{AppendCacheSpec, CacheSpec, PartSpec, RollingCacheSpec, VmmManager};
+
+    /// K and V, 1 head × 8 dims of bf16 (16 B per unit) — one layer, so a
+    /// 16-token page is 2 × 256 B = 512 B and a state cell 2 × 16 B = 32 B.
+    fn kv() -> Vec<PartSpec> {
+        let p = PartSpec { shape: vec![1, 8], dtype: DType::Bf16 };
+        vec![p.clone(), p]
+    }
+
+    /// Three pools: full (Append, 16-token pages), swa (Rolling, window 32,
+    /// 16-token pages), state (Rolling, ratio = page_tokens = 1).
+    /// `swa_gap` / `state_gap` are the rolling pools' checkpoint cadences. Each pool
+    /// reserves just 16 pages — enough for every test below.
+    fn manager(ctx: &Arc<dyn DeviceContext>, swa_gap: usize, state_gap: usize) -> KvCacheManager {
+        let specs: Vec<Arc<dyn CacheSpec>> = vec![
+            Arc::new(AppendCacheSpec::new(1, 16, 1, kv())),
+            Arc::new(RollingCacheSpec::new(32, 16, 1, kv(), swa_gap)),
+            Arc::new(RollingCacheSpec::new(1, 1, 1, kv(), state_gap)),
+        ];
+        let mut pools = Vec::new();
+        for spec in specs {
+            let vmm = VmmManager::new(ctx.clone(), 16 * 512, 1).unwrap();
+            pools.push(KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap());
+        }
+        KvCacheManager::new(pools)
+    }
+
+    fn allocated(m: &KvCacheManager) -> Vec<usize> {
+        let mut out = Vec::new();
+        for pool in m.pools() {
+            out.push(pool.allocated());
+        }
+        out
+    }
+
+    /// Append grows without bound; swa saturates at its window's pages;
+    /// state stays at one page. Release returns everything.
+    #[test]
+    fn reserve_grows_per_family() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut t = m.new_page_table();
+
+        m.reserve(&mut t, 10).unwrap();
+        assert_eq!(allocated(&m), [1, 1, 1]);
+        m.reserve(&mut t, 30).unwrap(); // 40 tokens
+        assert_eq!(allocated(&m), [3, 2, 1]);
+        m.reserve(&mut t, 100).unwrap(); // 140 tokens
+        assert_eq!(allocated(&m), [9, 2, 1]);
+        assert_eq!(t.tokens(), 140);
+        let state_page = t.pages(2)[0];
+        m.reserve(&mut t, 1).unwrap();
+        assert_eq!(t.pages(2), [state_page]); // same page, reused in place
+
+        m.release(&mut t);
+        assert_eq!(t.tokens(), 0);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    /// Capture at the live frontier, then adopt: append pages are shared
+    /// (same ids), rolling pages are private copies.
+    #[test]
+    fn capture_and_adopt_joint() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut seq = m.new_page_table();
+        m.reserve(&mut seq, 32).unwrap();
+        let seg = m.save_segment(&seq, 0..32).unwrap();
+        assert_eq!(seg.span(), 0..32);
+
+        let f = m.find_reuse_depth(&[&seg]);
+        assert_eq!(f.per_pool(), [32, 32, 32]);
+        assert_eq!(f.joint(), 32);
+
+        let mut hit = m.restore_from_segments(&[&seg]).unwrap();
+        assert_eq!(hit.tokens(), 32);
+        assert_eq!(hit.pages(0), seq.pages(0));
+        for pool in 1..3 {
+            assert_eq!(hit.pages(pool).len(), seq.pages(pool).len());
+            assert!(hit.pages(pool).iter().all(|q| !seq.pages(pool).contains(q)));
+        }
+
+        m.release(&mut seq);
+        m.release(&mut hit);
+        m.release_segment(seg);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    /// Off-cadence save: rolling pools contribute nothing, so the joint
+    /// depth is 0 and adoption is a cold start.
+    #[test]
+    fn off_cadence_capture_is_cold() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 64, 64);
+        let mut seq = m.new_page_table();
+        m.reserve(&mut seq, 32).unwrap();
+        let seg = m.save_segment(&seq, 0..32).unwrap();
+        assert_eq!(m.find_reuse_depth(&[&seg]).per_pool(), [32, 0, 0]);
+        let cold = m.restore_from_segments(&[&seg]).unwrap();
+        assert_eq!(cold.tokens(), 0);
+        m.release(&mut seq);
+        m.release_segment(seg);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    /// Different rolling cadences (swa every 32, state every 48): each pool
+    /// snapshots on its own cadence, and the joint is the deepest segment end
+    /// where all of them have one — 96 = LCM(32, 48) here.
+    #[test]
+    fn joint_is_deepest_common_checkpoint() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 32, 48);
+        let mut seq = m.new_page_table();
+        let mut path = Vec::new();
+        let mut start = 0;
+        // Segment ends: 32 (swa), 48 (state), 64 (swa), 96 (both), 112 (none).
+        for end in [32, 48, 64, 96, 112] {
+            m.reserve(&mut seq, end - start).unwrap();
+            path.push(m.save_segment(&seq, start..end).unwrap());
+            start = end;
+        }
+        let mut refs = Vec::new();
+        for seg in &path {
+            refs.push(seg);
+        }
+
+        let f = m.find_reuse_depth(&refs);
+        assert_eq!(f.per_pool(), [112, 96, 96]);
+        assert_eq!(f.joint(), 96);
+        // Up to 64 no segment end is valid for all three pools: cold.
+        assert_eq!(m.find_reuse_depth(&refs[..3]).per_pool(), [64, 64, 48]);
+        assert_eq!(m.find_reuse_depth(&refs[..3]).joint(), 0);
+
+        let mut hit = m.restore_from_segments(&refs).unwrap();
+        assert_eq!(hit.tokens(), 96);
+        assert_eq!(hit.pages(0), &seq.pages(0)[..6]); // 96 / 16 shared pages
+        assert_eq!(hit.pages(1).len(), 2); // the swa ring at 96
+        assert_eq!(hit.pages(2).len(), 1); // the state cell at 96
+
+        m.release(&mut seq);
+        m.release(&mut hit);
+        for seg in path {
+            m.release_segment(seg);
+        }
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    /// Node boundaries off the page grid: a page belongs to the node it
+    /// fills in, so no partial page is held and the path still concatenates
+    /// to the full prefix; the off-grid node is just not an append reuse
+    /// point.
+    #[test]
+    fn off_grid_nodes_hold_filled_pages_only() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut seq = m.new_page_table();
+        m.reserve(&mut seq, 20).unwrap();
+        let a = m.save_segment(&seq, 0..20).unwrap(); // page 0 full, page 1 not yet
+        m.reserve(&mut seq, 28).unwrap();
+        let b = m.save_segment(&seq, 20..48).unwrap(); // pages 1 and 2 fill here
+
+        let f = m.find_reuse_depth(&[&a]);
+        assert_eq!(f.per_pool(), [0, 20, 20]); // append not restorable at 20
+        assert_eq!(f.joint(), 0);
+        assert_eq!(m.find_reuse_depth(&[&a, &b]).joint(), 48);
+
+        let mut hit = m.restore_from_segments(&[&a, &b]).unwrap();
+        assert_eq!(hit.tokens(), 48);
+        assert_eq!(hit.pages(0), seq.pages(0)); // exactly pages 0, 1, 2
+
+        m.release(&mut seq);
+        m.release(&mut hit);
+        m.release_segment(a);
+        m.release_segment(b);
+        assert_eq!(allocated(&m), [0, 0, 0]);
     }
 }
