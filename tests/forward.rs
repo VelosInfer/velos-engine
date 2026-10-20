@@ -32,11 +32,12 @@ use hal_api::tensor::TensorRef;
 use hal_api::trace::{OpCall, OpTrace};
 use hal_api::{Executor, Registry};
 
-use common::{bf16, download, real_checkpoint_dir, store_random, upload, Rng, Slab};
+use common::{bf16, download, real_checkpoint_dir, store_random, upload, Rng};
 use velos_infer::config::DecoderConfig;
 use velos_infer::models::{family_from_file, ModelFamily};
 use velos_infer::nn::{Ctx, ForwardBatch, Model, ParallelSpec};
 use velos_infer::tensor_mem::{DeviceArena, Frame};
+use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::components::Placement;
 use velos_infer::weights::Checkpoint;
 
@@ -224,19 +225,20 @@ fn init_rank(backend: Arc<dyn KernelBackend>, device: DeviceId, spec: ParallelSp
 
 /// The daemon's side: sizes a slab from the rank's layout, then fills it from
 /// the checkpoint — or with random tensors when there is none.
-fn load_weights(r: &Rank, family: &dyn ModelFamily, ckpt: Option<&Checkpoint>) -> Slab {
+fn load_weights(r: &Rank, family: &dyn ModelFamily, ckpt: Option<&Checkpoint>) -> WeightSlab {
     let layout = family.get_weights_meta(&r.at).unwrap();
-    let mut slab = Slab::for_layout(r.ctx.clone(), &layout);
+    let mut slab = WeightSlab::allocate_for_weights(r.ctx.clone(), &layout).unwrap();
     match ckpt {
         Some(ckpt) => family.load_weights(ckpt, &r.at, &mut slab).unwrap(),
         None => store_random(&layout, &mut slab, 0x5eed).unwrap(),
     }
+    slab.finish_loading();
     slab
 }
 
 /// The engine's side: checks the slab it was handed, then builds the model
 /// over it.
-fn build_model<'w>(r: &Rank, family: &dyn ModelFamily, slab: &'w Slab) -> Model<'w> {
+fn build_model<'w>(r: &Rank, family: &dyn ModelFamily, slab: &'w WeightSlab) -> Model<'w> {
     family.check_weight_meta(&r.at, slab).unwrap();
     let model = family.build_model(slab).unwrap();
     assert_eq!(model.n_layers(), family.config().n_layers());
