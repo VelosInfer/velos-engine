@@ -1,6 +1,6 @@
 //! KV cache (`docs/kv-cache-design.md`).
 //!
-//! Four units:
+//! Five units:
 //!
 //! - [`cache_spec`]: the seam below which cache-type differences live —
 //!   two concrete implementations, `AppendCacheSpec` (growing family;
@@ -15,11 +15,15 @@
 //!   ([`Layout`](kv_cache_pool::Layout)) is likewise one-impl-per-arrangement
 //!   behind a trait;
 //! - [`kv_cache_manager`]: the type table IS the pool list, plus the
-//!   per-sequence `KvPageTable` — family-blind like everything else.
+//!   per-sequence `KvPageTable` — family-blind like everything else;
+//! - [`prefix_cache`]: the prefix-sharing index above the manager — a
+//!   radix tree per namespace at the page quantum, topology only (pages and
+//!   reuse depth stay in the manager).
 
 mod cache_spec;
 mod kv_cache_manager;
 mod kv_cache_pool;
+mod prefix_cache;
 mod vmm;
 
 pub use cache_spec::{
@@ -29,6 +33,7 @@ pub use kv_cache_manager::{KvCacheManager, KvPageTable, PrefixSegment, ReuseFron
 pub use kv_cache_pool::{
     build_layout, KvCachePool, LayerMajorLayout, Layout, Operand, TokenMajorLayout,
 };
+pub use prefix_cache::{PrefixCache, PrefixMatch};
 pub use vmm::VmmManager;
 
 /// Opens the selected backend's first device for kv_cache tests, or `None`

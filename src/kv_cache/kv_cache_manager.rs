@@ -29,7 +29,7 @@ use super::kv_cache_pool::KvCachePool;
 ///   index-build time (`tokens % C`), never stored.
 pub struct KvPageTable {
     /// The sequence's cached token count (logical progress). Advances only
-    /// on a fully successful `reserve` — all-or-nothing, so a failed one
+    /// on a fully successful `allocate_tokens_page` — all-or-nothing, so a failed one
     /// can be retried as-is.
     tokens: usize,
     /// Owned pages per type (one Vec per pool, fill order).
@@ -93,7 +93,7 @@ impl KvCacheManager {
     /// allocation at all).
     ///
     /// **All-or-nothing**: `tokens` advances only when every pool's
-    /// allocation succeeded. A failed `reserve` leaves `tokens` unchanged —
+    /// allocation succeeded. A failed `allocate_tokens_page` leaves `tokens` unchanged —
     /// retrying the same call re-covers the same range (pools that already
     /// allocated see `delta == 0`).
     ///
@@ -103,7 +103,7 @@ impl KvCacheManager {
     /// (zero consumers after the family-blind refactor) that is the
     /// sanctioned explicit trait extension, not a reason to keep a dead
     /// read now.
-    pub fn reserve(&mut self, state: &mut KvPageTable, n: usize) -> Result<()> {
+    pub fn allocate_tokens_page(&mut self, state: &mut KvPageTable, n: usize) -> Result<()> {
         let end = state.tokens + n;
         for i in 0..self.pools.len() {
             let pool = &mut self.pools[i];
@@ -121,19 +121,19 @@ impl KvCacheManager {
     }
 
     /// Returns a finished sequence's pages to the pools — the counterpart of
-    /// [`Self::reserve`], and exactly as family-blind: one uniform loop
+    /// [`Self::allocate_tokens_page`], and exactly as family-blind: one uniform loop
     /// (each pool's owned list → `pool.free`), no match anywhere. Pure
     /// accounting on the fast path (page refs −−, unit acquires returned via
     /// `vmm.release`); reclaiming the freed physical is the scheduler's
     /// separate [`Self::reclaim`](KvCachePool::reclaim) call, paced by its
     /// own policy. After this the table holds zero tokens and no pages.
     ///
-    /// Extension points reserved (same sites as `reserve`): the ROLLING
+    /// Extension points reserved (same sites as `allocate_tokens_page`): the ROLLING
     /// family's boundary checkpoint is step-5 POLICY that must run BEFORE
     /// release (releasing without checkpointing loses the window history);
     /// a prefix-cache hit takes the other exit — the tree node acquires
     /// (`ensure` + ref++) instead of the pages being freed.
-    pub fn release(&mut self, state: &mut KvPageTable) {
+    pub fn release_tokens_page(&mut self, state: &mut KvPageTable) {
         for i in 0..self.pools.len() {
             self.pools[i].free(&state.owned[i]);
             state.owned[i].clear();
@@ -270,7 +270,7 @@ impl KvCacheManager {
             match self.pools[i].preserve(&src) {
                 Ok(held) => table.owned[i] = held,
                 Err(e) => {
-                    self.release(&mut table);
+                    self.release_tokens_page(&mut table);
                     return Err(e);
                 }
             }
@@ -289,6 +289,141 @@ impl KvCacheManager {
             self.pools[i].free(&seg.pages[i]);
         }
     }
+
+    /// The page quantum `L` every prefix-tree boundary must sit on: the LCM
+    /// of the Append pools' checkpoint units (`page_tokens`), so a node end
+    /// never cuts an append page (rolling cadences are NOT included — they
+    /// only decide where a node is a rolling reuse point). 1 when there is
+    /// no Append pool. Also the natural prefill chunk alignment. No policy
+    /// here: whether all Append pools share one `page_tokens` (then `L` is
+    /// simply that value) is the configuring layer's choice.
+    pub fn segment_alignment(&self) -> usize {
+        let mut l = 1;
+        for pool in &self.pools {
+            let spec = pool.spec();
+            if spec.family() == Family::Append {
+                let unit = spec.checkpoint_unit();
+                l = l / gcd(l, unit) * unit;
+            }
+        }
+        l
+    }
+
+    /// Splits a node's segment at token depth `at` (`span.start < at <
+    /// span.end`, `at` a multiple of [`Self::segment_alignment`]) — the
+    /// radix tree splitting an edge where a request forks. Pure data move:
+    /// no page allocated, freed, or re-counted.
+    /// - upper `[start, at)`: Append keeps pages `start/pt .. at/pt` (valid —
+    ///   `at` is page-aligned); Rolling holds nothing (invalid — no snapshot
+    ///   was taken at `at`);
+    /// - lower `[at, end)`: Append keeps the remaining pages; Rolling keeps
+    ///   the original snapshot and validity (it was taken at `end`).
+    pub fn split_segment(&self, seg: PrefixSegment, at: usize) -> (PrefixSegment, PrefixSegment) {
+        let PrefixSegment { mut pages, valid, span } = seg;
+        assert!(span.start < at && at < span.end, "split point {at} not inside {span:?}");
+        let n = self.pools.len();
+        let mut upper = PrefixSegment { pages: Vec::with_capacity(n), valid: Vec::with_capacity(n), span: span.start..at };
+        let mut lower = PrefixSegment { pages: Vec::with_capacity(n), valid: Vec::with_capacity(n), span: at..span.end };
+        for i in 0..n {
+            let mut held = std::mem::take(&mut pages[i]);
+            let spec = self.pools[i].spec();
+            match spec.family() {
+                Family::Append => {
+                    let pt = spec.checkpoint_unit();
+                    // Pages filled in [start, at) — the same rule as `get_segment_payload`.
+                    let tail = held.split_off(at / pt - span.start / pt);
+                    upper.pages.push(held);
+                    upper.valid.push(at % pt == 0);
+                    lower.pages.push(tail);
+                    lower.valid.push(valid[i]);
+                }
+                Family::Rolling => {
+                    upper.pages.push(Vec::new());
+                    upper.valid.push(false);
+                    lower.pages.push(held);
+                    lower.valid.push(valid[i]);
+                }
+            }
+        }
+        (upper, lower)
+    }
+
+    /// Back-fills an EXISTING node from the live sequence: for every pool
+    /// still invalid in `seg` AND holding nothing there, asks
+    /// [`CacheSpec::get_segment_payload`] again and, if valid now, holds
+    /// those pages (`pool.preserve`) and marks it valid. In practice this is
+    /// a rolling snapshot taken because a later request passed
+    /// `seg.span.end` at its frontier on cadence; Append pools are already
+    /// valid on aligned nodes and are left untouched (an invalid append
+    /// payload already holds the node's own pages — re-taking the
+    /// sequence's would double them). On `Err` the pools filled so far stay
+    /// filled (each fill is complete and valid on its own).
+    pub fn fill_segment(&mut self, seg: &mut PrefixSegment, state: &KvPageTable) -> Result<()> {
+        assert!(seg.span.end <= state.tokens, "segment {:?} beyond the cached {} tokens", seg.span, state.tokens);
+        for i in 0..self.pools.len() {
+            if seg.valid[i] || !seg.pages[i].is_empty() {
+                continue;
+            }
+            let (range, ok) = self.pools[i].spec().get_segment_payload(seg.span.clone(), state.tokens);
+            if ok {
+                seg.pages[i] = self.pools[i].preserve(&state.owned[i][range])?;
+                seg.valid[i] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the live sequence's DUPLICATE append pages with the node's:
+    /// for each Append pool, over `seg.span`, every owned page that differs
+    /// from the node's is swapped — the node's page is `retain`ed into the
+    /// table and the sequence's own copy `free`d (back to the free chain
+    /// now, not at request end). Rolling pools are skipped (their ring is
+    /// private and still being written). Only FULL pages are swapped — node
+    /// boundaries are aligned, so every page in `seg.span` is full. Caller
+    /// contract: at a step boundary (a freed page may be re-handed-out and
+    /// overwritten). Per pool all-or-nothing: on `Err` that pool's table is
+    /// unchanged.
+    pub fn dedup_segment(&mut self, state: &mut KvPageTable, seg: &PrefixSegment) -> Result<()> {
+        assert!(seg.span.end <= state.tokens, "segment {:?} beyond the cached {} tokens", seg.span, state.tokens);
+        for i in 0..self.pools.len() {
+            let spec = self.pools[i].spec();
+            if spec.family() != Family::Append {
+                continue;
+            }
+            let (range, _) = spec.get_segment_payload(seg.span.clone(), state.tokens);
+            assert_eq!(seg.pages[i].len(), range.len(), "segment {:?} does not hold pool {i}'s pages", seg.span);
+            // Pair up the differing pages: take the node's, drop the sequence's.
+            let mut take = Vec::new();
+            let mut give_back = Vec::new();
+            for k in 0..range.len() {
+                let own = state.owned[i][range.start + k];
+                let node = seg.pages[i][k];
+                if own != node {
+                    take.push(node);
+                    give_back.push(own);
+                }
+            }
+            if take.is_empty() {
+                continue;
+            }
+            self.pools[i].preserve(&take)?; // Append: retain, same ids
+            self.pools[i].free(&give_back);
+            for k in 0..range.len() {
+                state.owned[i][range.start + k] = seg.pages[i][k];
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Greatest common divisor (for the LCM in `segment_alignment`).
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 /// One prefix-cache NODE's payload — the opaque handle crossing the seam
@@ -406,23 +541,23 @@ mod tests {
     /// Append grows without bound; swa saturates at its window's pages;
     /// state stays at one page. Release returns everything.
     #[test]
-    fn reserve_grows_per_family() {
+    fn allocate_tokens_page_grows_per_family() {
         let Some(ctx) = test_ctx() else { return };
         let mut m = manager(&ctx, 0, 0);
         let mut t = m.new_page_table();
 
-        m.reserve(&mut t, 10).unwrap();
+        m.allocate_tokens_page(&mut t, 10).unwrap();
         assert_eq!(allocated(&m), [1, 1, 1]);
-        m.reserve(&mut t, 30).unwrap(); // 40 tokens
+        m.allocate_tokens_page(&mut t, 30).unwrap(); // 40 tokens
         assert_eq!(allocated(&m), [3, 2, 1]);
-        m.reserve(&mut t, 100).unwrap(); // 140 tokens
+        m.allocate_tokens_page(&mut t, 100).unwrap(); // 140 tokens
         assert_eq!(allocated(&m), [9, 2, 1]);
         assert_eq!(t.tokens(), 140);
         let state_page = t.pages(2)[0];
-        m.reserve(&mut t, 1).unwrap();
+        m.allocate_tokens_page(&mut t, 1).unwrap();
         assert_eq!(t.pages(2), [state_page]); // same page, reused in place
 
-        m.release(&mut t);
+        m.release_tokens_page(&mut t);
         assert_eq!(t.tokens(), 0);
         assert_eq!(allocated(&m), [0, 0, 0]);
     }
@@ -434,7 +569,7 @@ mod tests {
         let Some(ctx) = test_ctx() else { return };
         let mut m = manager(&ctx, 0, 0);
         let mut seq = m.new_page_table();
-        m.reserve(&mut seq, 32).unwrap();
+        m.allocate_tokens_page(&mut seq, 32).unwrap();
         let seg = m.save_segment(&seq, 0..32).unwrap();
         assert_eq!(seg.span(), 0..32);
 
@@ -450,8 +585,8 @@ mod tests {
             assert!(hit.pages(pool).iter().all(|q| !seq.pages(pool).contains(q)));
         }
 
-        m.release(&mut seq);
-        m.release(&mut hit);
+        m.release_tokens_page(&mut seq);
+        m.release_tokens_page(&mut hit);
         m.release_segment(seg);
         assert_eq!(allocated(&m), [0, 0, 0]);
     }
@@ -463,12 +598,12 @@ mod tests {
         let Some(ctx) = test_ctx() else { return };
         let mut m = manager(&ctx, 64, 64);
         let mut seq = m.new_page_table();
-        m.reserve(&mut seq, 32).unwrap();
+        m.allocate_tokens_page(&mut seq, 32).unwrap();
         let seg = m.save_segment(&seq, 0..32).unwrap();
         assert_eq!(m.find_reuse_depth(&[&seg]).per_pool(), [32, 0, 0]);
         let cold = m.restore_from_segments(&[&seg]).unwrap();
         assert_eq!(cold.tokens(), 0);
-        m.release(&mut seq);
+        m.release_tokens_page(&mut seq);
         m.release_segment(seg);
         assert_eq!(allocated(&m), [0, 0, 0]);
     }
@@ -485,7 +620,7 @@ mod tests {
         let mut start = 0;
         // Segment ends: 32 (swa), 48 (state), 64 (swa), 96 (both), 112 (none).
         for end in [32, 48, 64, 96, 112] {
-            m.reserve(&mut seq, end - start).unwrap();
+            m.allocate_tokens_page(&mut seq, end - start).unwrap();
             path.push(m.save_segment(&seq, start..end).unwrap());
             start = end;
         }
@@ -507,8 +642,8 @@ mod tests {
         assert_eq!(hit.pages(1).len(), 2); // the swa ring at 96
         assert_eq!(hit.pages(2).len(), 1); // the state cell at 96
 
-        m.release(&mut seq);
-        m.release(&mut hit);
+        m.release_tokens_page(&mut seq);
+        m.release_tokens_page(&mut hit);
         for seg in path {
             m.release_segment(seg);
         }
@@ -524,9 +659,9 @@ mod tests {
         let Some(ctx) = test_ctx() else { return };
         let mut m = manager(&ctx, 0, 0);
         let mut seq = m.new_page_table();
-        m.reserve(&mut seq, 20).unwrap();
+        m.allocate_tokens_page(&mut seq, 20).unwrap();
         let a = m.save_segment(&seq, 0..20).unwrap(); // page 0 full, page 1 not yet
-        m.reserve(&mut seq, 28).unwrap();
+        m.allocate_tokens_page(&mut seq, 28).unwrap();
         let b = m.save_segment(&seq, 20..48).unwrap(); // pages 1 and 2 fill here
 
         let f = m.find_reuse_depth(&[&a]);
@@ -538,10 +673,64 @@ mod tests {
         assert_eq!(hit.tokens(), 48);
         assert_eq!(hit.pages(0), seq.pages(0)); // exactly pages 0, 1, 2
 
-        m.release(&mut seq);
-        m.release(&mut hit);
+        m.release_tokens_page(&mut seq);
+        m.release_tokens_page(&mut hit);
         m.release_segment(a);
         m.release_segment(b);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    /// The tree quantum is the LCM of the Append pools' page sizes; rolling
+    /// cadences do not enter it.
+    #[test]
+    fn segment_alignment_is_append_page_lcm() {
+        let Some(ctx) = test_ctx() else { return };
+        let m = manager(&ctx, 48, 96);
+        assert_eq!(m.segment_alignment(), 16);
+        assert_eq!(gcd(16, 128), 16);
+        assert_eq!(gcd(48, 32), 16);
+    }
+
+    /// A fork at 32 inside node A `[0, 64)`: split, then request B — which
+    /// recomputed `[0, 32)` into its own pages — back-fills the rolling
+    /// snapshots at 32 and swaps its duplicate append pages for the node's.
+    #[test]
+    fn split_fill_and_dedup() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut a = m.new_page_table();
+        m.allocate_tokens_page(&mut a, 64).unwrap();
+        let seg = m.save_segment(&a, 0..64).unwrap();
+        let held = allocated(&m);
+
+        // Split: pages only move, nothing is (re)counted.
+        let (mut upper, lower) = m.split_segment(seg, 32);
+        assert_eq!((upper.span(), lower.span()), (0..32, 32..64));
+        assert_eq!(upper.pages[0], a.pages(0)[..2]);
+        assert_eq!(lower.pages[0], a.pages(0)[2..]);
+        assert_eq!(upper.valid, [true, false, false]); // no snapshot at 32
+        assert_eq!(lower.valid, [true, true, true]);
+        assert_eq!(allocated(&m), held);
+        assert_eq!(m.find_reuse_depth(&[&upper]).joint(), 0);
+
+        // B recomputes [0, 32) and passes 32 at its frontier.
+        let mut b = m.new_page_table();
+        m.allocate_tokens_page(&mut b, 32).unwrap();
+        m.fill_segment(&mut upper, &b).unwrap();
+        assert_eq!(upper.valid, [true, true, true]);
+        assert_eq!(m.find_reuse_depth(&[&upper]).joint(), 32);
+
+        let before = m.pools()[0].allocated();
+        m.dedup_segment(&mut b, &upper).unwrap();
+        assert_eq!(b.pages(0), upper.pages[0]); // B now reads A's pages
+        assert_eq!(m.pools()[0].allocated(), before - 2); // B's copies freed
+        m.dedup_segment(&mut b, &upper).unwrap(); // idempotent
+        assert_eq!(m.pools()[0].allocated(), before - 2);
+
+        m.release_tokens_page(&mut a);
+        m.release_tokens_page(&mut b);
+        m.release_segment(upper);
+        m.release_segment(lower);
         assert_eq!(allocated(&m), [0, 0, 0]);
     }
 }
