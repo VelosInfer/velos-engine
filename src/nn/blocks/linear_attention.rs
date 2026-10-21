@@ -115,7 +115,7 @@ pub struct LinearAttentionWeights<'w> {
 /// Produces `[tokens, hidden]`. Under tensor parallelism the heads are sharded
 /// and `out_proj` is row-parallel, so the ranks' partials are summed by the
 /// all-reduce epilogue — the same epilogue as
-/// [`Qwen3Attention`](super::Qwen3Attention).
+/// [`GatedAttention`](super::GatedAttention).
 pub struct Qwen3GatedDeltaNet<'w> {
     /// The sub-layer's weights.
     pub weights: LinearAttentionWeights<'w>,
@@ -339,8 +339,9 @@ mod tests {
     use hal_api::ops::position::RopeParams;
     use hal_api::{Executor, Registry};
 
-    use crate::nn::blocks::qwen3::{Qwen3TransformerLayer, TokenMixer};
-    use crate::nn::blocks::{DecoderConfig, MlpModule, MlpWeights};
+    use crate::nn::blocks::{TransformerLayer, TokenMixer};
+    use crate::config::DecoderConfig;
+    use crate::nn::blocks::{MlpModule, MlpWeights};
     use crate::nn::{ForwardBatch, LinearAttnInputs, LinearLayerState};
     use crate::tensor_mem::DeviceArena;
     use crate::testutil::{download, download_bf16, placeholder_fp8_weight, upload, upload_bf16, upload_i32, view};
@@ -532,7 +533,7 @@ mod tests {
         // MLP + residual) around it.
         let decoder_layer;
         let module: &dyn Module = if with_mlp {
-            decoder_layer = Qwen3TransformerLayer {
+            decoder_layer = TransformerLayer {
                 mixer: Some(TokenMixer::Linear(layer)),
                 mlp: MlpModule { weights: MlpWeights { norm: view(&mlp_norm) }, cfg: decoder() },
             };

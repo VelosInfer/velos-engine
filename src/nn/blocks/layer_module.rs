@@ -12,14 +12,14 @@ use crate::nn::blocks::{residual_add, MlpModule};
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{Qwen3Attention, Qwen3GatedDeltaNet};
+use super::{GatedAttention, Qwen3GatedDeltaNet};
 
 /// The token-mixing sub-layer of a decoder layer: softmax attention or Gated
 /// DeltaNet linear attention. Both map `[tokens, hidden]` to `[tokens, hidden]`
 /// and carry their own pre-norm, so the layer treats them uniformly.
 pub enum TokenMixer<'w> {
     /// Gated full attention.
-    Full(Qwen3Attention<'w>),
+    Full(GatedAttention<'w>),
     /// Gated DeltaNet linear attention.
     Linear(Qwen3GatedDeltaNet<'w>),
 }
@@ -52,14 +52,14 @@ impl Module for TokenMixer<'_> {
 /// `mixer` is the parameter the tiny example varies — `None` gives an MLP-only
 /// layer (its odd layers). The mixer and MLP blocks carry their own pre-norm
 /// weights.
-pub struct Qwen3TransformerLayer<'w> {
+pub struct TransformerLayer<'w> {
     /// Token-mixing sub-layer, absent on an MLP-only layer.
     pub mixer: Option<TokenMixer<'w>>,
     /// MLP sub-layer.
     pub mlp: MlpModule<'w>,
 }
 
-impl Module for Qwen3TransformerLayer<'_> {
+impl Module for TransformerLayer<'_> {
     fn forward<'f, 'a>(
         &self,
         h: &Tensor<'f>,

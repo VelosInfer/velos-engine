@@ -5,9 +5,9 @@
 //!   [`Inputs`] the per-forward inputs.
 //! - [`Model`] is an ordered stack of layers — a layer is just a `Module`, so
 //!   the wiring inside it (norm, residual, sub-layer order) lives in the block.
-//! - [`blocks`] is the **pool**: generic sub-blocks (MLP, `QkvPrepare`, the
-//!   helpers) plus per-family namespaces (e.g. `blocks::qwen3`) that a model
-//!   factory stacks.
+//! - [`blocks`] is the **pool** of reusable blocks (gated attention, the
+//!   decoder layer, MLP, `QkvPrepare`, the helpers) the model families in
+//!   [`crate::models`] assemble.
 
 pub mod blocks;
 mod batch;

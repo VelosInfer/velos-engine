@@ -28,6 +28,18 @@ hal_api_cpu = { path = "../velos-kernel/crates/backends/cpu", optional = true }
 hal_api_cuda = { path = "../velos-kernel/crates/backends/cuda", optional = true }
 # Parses the checkpoint's config.json (pinned exactly).
 serde_json = "=1.0.152"
+# Derives the manifest's (de)serialization and TensorMeta's, so the daemon
+# writes a manifest the engine reads back. Pinned.
+serde = { version = "=1.0.229", features = ["derive"] }
+# Memory-maps checkpoint files (`mm`), so loading reads only the pages a rank's
+# slices touch. `process` is for the weight daemon's pid liveness probe
+# (`kill(pid, 0)`). Already in the tree through the kernel's backends; pinned.
+rustix = { version = "=1.1.5", features = ["mm", "process"] }
+# Structured logging. The library emits `tracing` events (no-ops unless a
+# subscriber is installed), and binaries install the subscriber. `env-filter`
+# lets `RUST_LOG` tune levels per module at run time. Pinned.
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 
 [features]
 default = ["backend-cpu"]
@@ -37,3 +49,12 @@ backend-cpu = ["dep:hal_api_cpu"]
 backend-cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
 # Adds FlashInfer attention kernels (needs the prebuilt nvcc archive).
 backend-cuda-flashinfer = ["backend-cuda", "hal_api_cuda/flashinfer"]
+# Bringup stubs (a single-request `ForwardBatch`) for the integration tests,
+# until the scheduler builds real batches. Never enabled by a production build.
+test-stubs = []
+
+# The integration tests (`tests/`) see the crate as an external one, so they
+# get the stubs through this self dev-dependency (backend features unify with
+# the ones the build selects).
+[dev-dependencies]
+velos-infer = { path = ".", default-features = false, features = ["test-stubs"] }

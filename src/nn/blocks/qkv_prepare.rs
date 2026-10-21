@@ -10,7 +10,8 @@ use hal_api::tensor::TensorRef;
 use crate::nn::{Ctx, ParallelSpec};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{contiguous, linear, DecoderConfig, Weight};
+use super::{contiguous, linear, Weight};
+use crate::config::DecoderConfig;
 
 /// The split projection outputs: `q`/`k`/`v` as `[tokens, heads, head_dim]`
 /// (heads already TP-sharded), plus `gate` when `attn_output_gate` is set.
@@ -159,5 +160,97 @@ impl QkvPrepare<'_> {
         }
 
         Ok(QkvGate { q, k, v, gate })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::device::OpGroup;
+    use hal_api::dtype::DType;
+    use hal_api::ops::position::RopeParams;
+    use hal_api::{Executor, Registry};
+
+    use super::*;
+    use crate::config::DecoderConfig;
+    use crate::tensor_mem::DeviceArena;
+
+    /// SGLang `forward_prepare_native` as a block: fused QKV projection → split
+    /// → QK-norm → RoPE. Runs on both backends (Norm + Matmul + Position),
+    /// with and without the attention-output gate.
+    #[test]
+    fn qkv_prepare_forward_prepare_native() {
+        const T: usize = 4;
+        const HID: usize = 16;
+        const QO: u32 = 2;
+        const KV: u32 = 2;
+        const HD: u32 = 4;
+
+        crate::register();
+        let Ok(backend) = Registry::global().select_best() else {
+            eprintln!("no backend; skipping");
+            return;
+        };
+        let Some(&dev) = backend.devices().unwrap_or_default().first() else {
+            eprintln!("no device; skipping");
+            return;
+        };
+        let ctx = backend.open(dev).expect("open device context");
+        for g in [OpGroup::Norm, OpGroup::Matmul, OpGroup::Position, OpGroup::Transform, OpGroup::Quant] {
+            if !ctx.capabilities().op_groups.contains(&g) {
+                eprintln!("backend missing {g:?}; skipping");
+                return;
+            }
+        }
+
+        let stream = ctx.default_stream().clone();
+        let exec = Executor::new(ctx.clone(), stream.clone());
+        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
+        let frame = arena.frame();
+
+        // Shared weights + positions (per-head QK-norm weight is [head_dim]).
+        // bf16, matching the activation chain the block derives from `hidden`.
+        let qn = frame.tensor(DType::Bf16, &[HD as usize]);
+        let kn = frame.tensor(DType::Bf16, &[HD as usize]);
+        let pos = frame.tensor(DType::I32, &[T]);
+        let ones = vec![1.0f32; HD as usize];
+        crate::testutil::upload_bf16(&ctx, &*stream, qn.ptr(), &ones);
+        crate::testutil::upload_bf16(&ctx, &*stream, kn.ptr(), &ones);
+        crate::testutil::upload_i32(&ctx, &*stream, pos.ptr(), &(0..T as i32).collect::<Vec<_>>());
+
+        let cx = Ctx { exec: &exec, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
+        // Partial rotary: only the first half of each head is rotated.
+        let rope = RopeParams { rotary_dim: (HD as usize) / 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false };
+
+        for gated in [false, true] {
+            let hidden = frame.tensor(DType::Bf16, &[T, HID]);
+            let hv: Vec<f32> = (0..T * HID).map(|i| (i as f32 * 0.1).sin()).collect();
+            crate::testutil::upload_bf16(&ctx, &*stream, hidden.ptr(), &hv);
+
+            let cfg = DecoderConfig {
+                hidden: HID,
+                qo_heads: QO,
+                kv_heads: KV,
+                head_dim: HD,
+                page_size: 16,
+                eps: 1e-6,
+                rope,
+                attn_output_gate: gated,
+            };
+            // The fused projection weight this config produces — sized by the
+            // block's own width arithmetic, so it matches the split.
+            let wq = QkvPrepare::widths(&cfg, ParallelSpec::single());
+            let qkv_proj = crate::testutil::placeholder_fp8_weight(&frame, wq.fused, HID);
+
+            let prep = QkvPrepare { qkv_proj, q_norm_w: qn.as_ref(), k_norm_w: kn.as_ref(), cfg };
+            let out = prep.forward(pos.as_ref(), &hidden, &frame, &cx).expect("qkv prepare runs");
+
+            assert_eq!(&out.q.desc().shape.dims[..3], &[T, QO as usize, HD as usize], "q shape");
+            assert_eq!(&out.k.desc().shape.dims[..3], &[T, KV as usize, HD as usize], "k shape");
+            assert_eq!(&out.v.desc().shape.dims[..3], &[T, KV as usize, HD as usize], "v shape");
+            assert_eq!(out.gate.is_some(), gated, "gate present iff attn_output_gate");
+            if let Some(g) = &out.gate {
+                assert_eq!(&g.desc().shape.dims[..3], &[T, QO as usize, HD as usize], "gate shape");
+            }
+        }
     }
 }

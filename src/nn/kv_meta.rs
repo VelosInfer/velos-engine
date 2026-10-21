@@ -16,15 +16,15 @@ use hal_api::ops::attention::{KvLayout, PagedRagged};
 
 use crate::tensor_mem::Tensor;
 
-// Only the `#[cfg(test)]` stub constructor needs these; the permanent API
+// Only the test-gated stub constructor needs these; the permanent API
 // (`ragged`, the fields) does not.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::dtype::DType;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::error::Result;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::{Executor, PinnedScratch};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use crate::tensor_mem::Frame;
 
 /// Owns one forward's paged-prefill ragged backing. Build it from the frame in
@@ -53,14 +53,14 @@ pub struct KvMeta<'f> {
     /// accelerator, after every launch that read the device copies has been
     /// issued. A bringup-stub concern (the pinned staging is hardcoded here, not
     /// in the executor); the real scheduler-driven path stages its own way.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-stubs"))]
     _staging: Vec<PinnedScratch>,
 }
 
 impl<'f> KvMeta<'f> {
-    /// **Bringup stub** (`#[cfg(test)]`-gated, so no production path can reach it).
+    /// **Bringup stub** (gated to tests and the `test-stubs` feature, so no production path can reach it).
     /// Metadata for a single request of `tokens` query rows whose KV is its own
-    /// freshly-allocated page — the degenerate shape the tiny model runs (one
+    /// freshly-allocated page — the degenerate shape the test forwards run (one
     /// request, one page, so `tokens <= page_size`). Not a mock: the kernel really
     /// dereferences these buffers; this is just the simplest *valid* topology. The
     /// real scheduler-driven constructor will build the multi-request / multi-page
@@ -74,7 +74,7 @@ impl<'f> KvMeta<'f> {
     /// — the same contract the attention layer relied on when it built these
     /// inline. The pinned sources are kept in `_staging` so the enqueue-only
     /// copies can complete before they free.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-stubs"))]
     pub fn stub_single_request(
         frame: &'f Frame<'_>,
         exec: &Executor,
@@ -131,7 +131,7 @@ impl<'f> KvMeta<'f> {
 /// Under a sizing dry run the `copy_h2d` is vetoed, so the device placeholder is
 /// never dereferenced; the pinned buffer is plain host memory, so writing it is
 /// harmless and it is absent from the device high-water mark.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 fn stage_i32<'f>(frame: &'f Frame<'_>, exec: &Executor, data: &[i32]) -> Result<(Tensor<'f>, PinnedScratch)> {
     let mut dev = frame.tensor(DType::I32, &[data.len()]);
     let pin = exec.pinned_scratch(core::mem::size_of_val(data))?;

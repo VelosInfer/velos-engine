@@ -33,15 +33,15 @@ use hal_api::{Executor, PinnedScratch, PreparedAttn};
 
 use crate::tensor_mem::Tensor;
 
-// Only the `#[cfg(test)]` stub constructor needs these; the permanent API
+// Only the test-gated stub constructor needs these; the permanent API
 // (`shape`, `prepared`, the fields) does not.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::dtype::DType;
-#[cfg(test)]
-use crate::nn::blocks::DecoderConfig;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
+use crate::config::DecoderConfig;
+#[cfg(any(test, feature = "test-stubs"))]
 use crate::tensor_mem::Frame;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-stubs"))]
 use super::ParallelSpec;
 
 /// Owns one forward's paged-prefill plan resources: the batch *shape*, the
@@ -67,7 +67,7 @@ pub struct PrefillPlan<'f> {
 }
 
 impl<'f> PrefillPlan<'f> {
-    /// **Bringup stub** (`#[cfg(test)]`-gated). A plan for one single-shape batch:
+    /// **Bringup stub** (gated to tests and the `test-stubs` feature). A plan for one single-shape batch:
     /// the per-rank attention shape from `cfg` + `spec`, over the `ragged` batch of
     /// `tokens` query rows. Sizes and allocates the workspace; does not yet run the
     /// scheduler (see [`Self::prepared`]). The real scheduler-driven path replaces
@@ -76,7 +76,7 @@ impl<'f> PrefillPlan<'f> {
     /// Allocating the device workspace from `frame` is what keeps the sizing dry
     /// run honest; the workspace-size query is pure host computation and runs for
     /// real even under the dry-run executor, so the counted bytes are exact.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-stubs"))]
     pub fn stub_single_shape(
         frame: &'f Frame<'_>,
         exec: &Executor,

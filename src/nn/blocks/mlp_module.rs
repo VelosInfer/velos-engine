@@ -8,7 +8,8 @@ use hal_api::shape::{Shape, MAX_RANK};
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{all_reduce, rms_norm, DecoderConfig, MlpWeights};
+use super::{all_reduce, rms_norm, MlpWeights};
+use crate::config::DecoderConfig;
 
 /// Pre-RMSNorm then a (mock) dense FP8 GEMM back to `[tokens, hidden]`.
 pub struct MlpModule<'w> {
@@ -39,7 +40,7 @@ impl Module for MlpModule<'_> {
         //
         // Dense, not a grouped (MoE) GEMM: the DeepGEMM m-grouped *contiguous*
         // kernel requires the token count M to be a multiple of 128, and the
-        // tiny model runs only a handful of tokens. The dense form handles a
+        // test forwards run only a handful of tokens. The dense form handles a
         // partial final tile, so it is the one that runs this batch on a real
         // accelerator; the CPU reference is laxer, which is why a grouped stub
         // also passed there.

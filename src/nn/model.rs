@@ -1,8 +1,7 @@
 //! [`Model`]: an ordered stack of layer modules.
 //!
-//! A **layer is just a [`Module`]** — typically a family block like
-//! [`Qwen3TransformerLayer`](crate::nn::blocks::qwen3::Qwen3TransformerLayer), or
-//! a model-specific one when the architecture differs enough. The wiring
+//! A **layer is just a [`Module`]** — typically a pool block like
+//! [`TransformerLayer`](crate::nn::blocks::TransformerLayer). The wiring
 //! *inside* a layer (norm placement, residual adds, attention/MLP order) lives
 //! there, so the model is only a stack.
 
@@ -13,8 +12,8 @@ use crate::tensor_mem::{Frame, Tensor};
 use super::module::{Ctx, Inputs, Module};
 
 /// A model = an ordered stack of (possibly heterogeneous) layer modules.
-/// Produced by a [`ModelFactory`](crate::models::ModelFactory); runs the full
-/// forward.
+/// Produced by [`ModelFamily::build_model`](crate::models::ModelFamily::build_model);
+/// runs the full forward.
 pub struct Model<'w> {
     layers: Vec<Box<dyn Module + 'w>>,
 }

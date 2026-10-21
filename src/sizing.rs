@@ -15,7 +15,7 @@
 //! owns the dry run — lets the caller decide when each pass runs and against what
 //! arena, and guarantees the measurement and the real run issue through the exact
 //! same executor and hooks, so they cannot drift apart. The canonical shape is
-//! the test below (and [`crate::models::tiny`]'s `run_rank`):
+//! the test below (and the `tests/forward.rs` integration test):
 //!
 //! ```ignore
 //! let mut exec = Executor::new(ctx.clone(), stream);
@@ -38,12 +38,10 @@ mod tests {
     use hal_api::ops::position::RopeParams;
     use hal_api::{Executor, Registry};
 
-    use crate::models::tiny::TinyModel;
-    use crate::models::{
-        AttentionWeights, LayerKind, LayerWeights, MixerWeights, MlpWeights, ModelConfig, ModelFactory, Weights,
-    };
-    use crate::nn::blocks::{DecoderConfig, QkvPrepare};
-    use crate::nn::{Ctx, ForwardBatch, ParallelSpec};
+    use crate::config::{DecoderConfig, LayerKind, ModelConfig};
+    use crate::models::qwen3_5::model::layer;
+    use crate::nn::blocks::{AttentionWeights, MlpWeights, QkvPrepare};
+    use crate::nn::{Ctx, ForwardBatch, Model, ParallelSpec};
     use crate::tensor_mem::{DeviceArena, Frame};
 
     const T: usize = 4;
@@ -52,7 +50,6 @@ mod tests {
     fn cfg() -> ModelConfig {
         ModelConfig {
             layers: vec![LayerKind::FullAttention; 3],
-            linear: None,
             decoder: DecoderConfig {
                 hidden: H,
                 // Wider head shard than the residual stream, so the o_proj is in the
@@ -71,29 +68,27 @@ mod tests {
         }
     }
 
-    /// The model's weights, in the persistent arena — allocated once, outside the
-    /// per-forward arena the sizing pass measures.
-    fn weights<'f>(frame: &'f Frame<'_>, spec: ParallelSpec) -> Weights<'f> {
+    /// The model, over placeholder weights in the persistent arena — allocated
+    /// once, outside the per-forward arena the sizing pass measures.
+    fn model<'f>(frame: &'f Frame<'_>, spec: ParallelSpec) -> Model<'f> {
         let c = cfg();
         let hd = c.decoder.head_dim as usize;
         let qw = QkvPrepare::widths(&c.decoder, spec);
 
-        // The weights mirror the model's structure: even layers have attention.
+        // Even layers have attention, odd ones are MLP only.
         let mut layers = Vec::with_capacity(c.n_layers());
         for l in 0..c.n_layers() {
-            let mixer = (l % 2 == 0).then(|| {
-                MixerWeights::Full(AttentionWeights {
-                    input_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
-                    qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
-                    o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
-                    q_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
-                    k_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
-                })
+            let attention = (l % 2 == 0).then(|| AttentionWeights {
+                input_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
+                qkv_proj: crate::testutil::placeholder_fp8_weight(frame, qw.fused, H),
+                o_proj: crate::testutil::placeholder_fp8_weight(frame, H, qw.q_size),
+                q_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
+                k_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
             });
             let mlp = MlpWeights { norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])) };
-            layers.push(LayerWeights { mixer, mlp });
+            layers.push(layer(&c.decoder, attention, mlp));
         }
-        Weights { layers }
+        Model::new(layers)
     }
 
     #[test]
@@ -127,7 +122,7 @@ mod tests {
         // their own arena, outside the per-forward one the sizing pass measures.
         let mut weights_arena = DeviceArena::with_capacity(real.clone(), 1 << 16).unwrap();
         let weights_frame = weights_arena.frame();
-        let model = TinyModel.build(&cfg(), &weights(&weights_frame, spec));
+        let model = model(&weights_frame, spec);
         let positions = weights_frame.tensor(DType::I32, &[T]);
 
         // The one description of a forward: allocate the batch's tensors from the
