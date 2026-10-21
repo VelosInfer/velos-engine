@@ -16,7 +16,7 @@ KV 接口已按 `velos-engine` 的 `KvCacheManager` 接缝对齐。
 | 模块 | 职责 |
 | --- | --- |
 | `SchedulerCore` | 请求历史、三个队列、主循环、执行顺序、输出发布 |
-| `ContextCacheGateway` | 可续算上下文查询、页表适配、执行前准备、逻辑确认和释放 |
+| `ContextCacheManager` | 可续算上下文查询、页表适配、执行前准备、逻辑确认和释放 |
 | `WorkerExecutor` | 解释后端句柄、运行模型、返回采样结果 |
 | `SchedulingPolicy` | 持有自己的 Budget 配置，在同一个决定中给出预算、候选顺序和切片大小，或选择抢占 |
 
@@ -26,7 +26,7 @@ flowchart LR
     S -->|事件通道| E
     S -->|候选与运行时约束| P[SchedulingPolicy]
     P -->|策略 Budget 与工作选择 / 抢占| S
-    S -->|lookup / reserve / commit / abort / release| C[ContextCacheGateway]
+    S -->|lookup / reserve / commit / abort / release| C[ContextCacheManager]
     S -->|batch + opaque reservation| W[WorkerExecutor]
     W -->|ExecutionReport| S
 ```
@@ -398,7 +398,7 @@ lookup 只读，不分配、不修改页表，因此失败可以按请求隔离�
 初版对 Request 错误直接判 Failed。后续可放宽为先 release 页表、从 0 按历史重算，
 再次失败才判 Failed；这需要逐请求重试计数以保证有界，本版不提供。
 
-## 6. Scheduler ↔ ContextCacheGateway
+## 6. Scheduler ↔ ContextCacheManager
 
 对应代码：`src/scheduler/cache.rs`。Gateway 是 Engine Manager 的薄适配器，不增加独立服务。
 

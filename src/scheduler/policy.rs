@@ -26,7 +26,7 @@ pub struct Candidate {
 
 /// Core 提供的按需只读候选视图，绑定一次 `decide` 调用。
 ///
-/// 每次 `next_*` 才对该请求调用一次 `ContextCacheGateway::lookup` 并构造 [`Candidate`]；
+/// 每次 `next_*` 才对该请求调用一次 `ContextCacheManager::lookup` 并构造 [`Candidate`]；
 /// 策略预算用尽后停止获取，后续请求不会被 lookup。每个队列按顺序只遍历一次。
 ///
 /// lookup 错误不交给策略：

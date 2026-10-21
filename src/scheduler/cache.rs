@@ -88,7 +88,7 @@ pub enum ReserveOutcome {
 }
 
 /// 方法返回前完成自己发起的 TokenContext<'_>lease / reclaim 前也须先等待相关访问结束。
-pub trait ContextCacheGateway {
+pub trait ContextCacheManager {
     fn constraints(&self) -> CacheConstraints;
 
     /// 检查 token 内容和 namespace；返回可实际采用且不超过 max_prefix_tokens 的前沿。

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    cache::ContextCacheGateway,
+    cache::ContextCacheManager,
     policy::SchedulingPolicy,
     types::{GenerationRequest, InterfaceResult, RequestId, TokenId, TokenLogprobs},
     worker::WorkerExecutor,
@@ -96,7 +96,7 @@ pub enum SchedulerEvent {
 // 调度循环实现前，依赖字段只被构造、尚未读取。
 #[allow(dead_code)]
 pub struct SchedulerCore<'runtime> {
-    cache: Box<dyn ContextCacheGateway + 'runtime>,
+    cache: Box<dyn ContextCacheManager + 'runtime>,
     worker: Box<dyn WorkerExecutor + 'runtime>,
     policy: Box<dyn SchedulingPolicy + 'runtime>,
 }
@@ -104,7 +104,7 @@ pub struct SchedulerCore<'runtime> {
 impl<'runtime> SchedulerCore<'runtime> {
     /// 校验依赖给出的静态约束（如 prefill 对齐大于零），不合法时返回 Err。
     pub fn new(
-        cache: Box<dyn ContextCacheGateway + 'runtime>,
+        cache: Box<dyn ContextCacheManager + 'runtime>,
         worker: Box<dyn WorkerExecutor + 'runtime>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
     ) -> InterfaceResult<Self> {
