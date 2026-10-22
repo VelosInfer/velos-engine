@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 use hal_api::Registry;
 
-use common::{real_checkpoint_dir, store_random};
+use common::real_checkpoint_dir;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
 use velos_infer::weight_daemon::{attach, LoadedRank, Manifest, WeightSlab};
+use velos_infer::weights::store_random;
 use velos_infer::weights::components::Placement;
 
 fn fixture_config() -> std::path::PathBuf {

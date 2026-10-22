@@ -1,0 +1,116 @@
+//! Where the server gets its weights: either random (standalone, no
+//! checkpoint — for bringing the data path up without a daemon) or attached
+//! to a running `velos-weightd` (the real weights, mapped from its slab).
+//!
+//! Both produce a `dyn WeightLookup`, so everything downstream (the future
+//! worker's `build_model` / forward) is identical either way. Held for the
+//! process lifetime: a random slab stays allocated, an attached mapping stays
+//! mapped (and the daemon must stay alive).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use hal_api::backend::DeviceContext;
+
+use crate::models::ModelFamily;
+use crate::weight_daemon::{attach, WeightSlab};
+use crate::weights::{store_random, WeightLookup, WeightResult};
+use crate::weights::components::Placement;
+
+/// Seed for the standalone random weights — fixed so a run repeats.
+const RANDOM_SEED: u64 = 0x5eed;
+
+/// Loads rank `at`'s weights on `ctx`'s device. `weights_dir` present →
+/// attach to the daemon's published slab; absent → fill a fresh slab with
+/// random values. Either way the result is validated against the family's
+/// weights-meta before it is returned.
+pub(crate) fn load(
+    ctx: Arc<dyn DeviceContext>,
+    family: &dyn ModelFamily,
+    at: Placement,
+    weights_dir: Option<&Path>,
+) -> WeightResult<Box<dyn WeightLookup>> {
+    match weights_dir {
+        // `attach` checks the manifest and the weights-meta itself.
+        Some(dir) => Ok(Box::new(attach(ctx, family, at, dir)?)),
+        None => {
+            let layout = family.get_weights_meta(&at)?;
+            let mut slab = WeightSlab::allocate_for_weights(ctx, &layout)?;
+            store_random(&layout, &mut slab, RANDOM_SEED)?;
+            slab.finish_loading();
+            family.check_weight_meta(&at, &slab)?;
+            Ok(Box::new(slab))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use hal_api::Registry;
+
+    use super::*;
+    use crate::models::family_from_file;
+    use crate::nn::ParallelSpec;
+    use crate::weight_daemon::{LoadedRank, WeightSlab};
+
+    fn fixture_config() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny/config.json")
+    }
+
+    fn open_ctx() -> Option<Arc<dyn DeviceContext>> {
+        crate::register();
+        let backend = Registry::global().select_best().ok()?;
+        let &device = backend.devices().unwrap_or_default().first()?;
+        Some(backend.open(device).unwrap())
+    }
+
+    /// Standalone: random weights fill a slab and validate against the model.
+    #[test]
+    fn random_source_loads_a_valid_lookup() {
+        let Some(ctx) = open_ctx() else {
+            eprintln!("no device; skipping");
+            return;
+        };
+        let family = family_from_file(&fixture_config()).unwrap();
+        let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
+        let weights = load(ctx, &*family, at, None).unwrap();
+        // The lookup resolves the whole model — build_model is the real proof.
+        let model = family.build_model(&*weights).unwrap();
+        assert_eq!(model.n_layers(), family.config().n_layers());
+    }
+
+    /// Attached: a slab published in-process is mapped back by `load`.
+    #[test]
+    fn attached_source_maps_a_published_slab() {
+        let Some(ctx) = open_ctx() else {
+            eprintln!("no device; skipping");
+            return;
+        };
+        if ctx.ipc_memory().is_none() {
+            eprintln!("backend has no IPC memory; skipping");
+            return;
+        }
+        let family = family_from_file(&fixture_config()).unwrap();
+        let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
+        let dir = std::env::temp_dir().join(format!("velos-server-resident-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Stand in for the daemon: random slab → export → publish.
+        let meta = family.get_weights_meta(&at).unwrap();
+        let mut slab = WeightSlab::allocate_for_weights(ctx.clone(), &meta).unwrap();
+        store_random(&meta, &mut slab, 0x51ab).unwrap();
+        let loaded = LoadedRank::export(slab, family.model_type(), at).unwrap();
+        loaded.publish(&dir).unwrap();
+
+        let weights = load(ctx, &*family, at, Some(&dir)).unwrap();
+        let model = family.build_model(&*weights).unwrap();
+        assert_eq!(model.n_layers(), family.config().n_layers());
+
+        drop(model);
+        drop(weights);
+        drop(loaded);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

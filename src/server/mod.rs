@@ -17,6 +17,7 @@
 mod api;
 mod chat;
 mod pipeline;
+mod resident;
 mod scheduler_stage;
 
 use std::fmt;
@@ -25,10 +26,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
+use hal_api::Registry;
+
 use crate::chat_template::ChatTemplate;
 use crate::models::family_from_file;
+use crate::nn::ParallelSpec;
 use crate::scheduler::types::{CacheNamespace, TokenId};
 use crate::tokenizer::Tokenizer;
+use crate::weight_daemon::{device_for, placements};
 
 use api::{AppState, ModelInfo};
 use pipeline::{Job, OutputStage, PromptStage, Routes};
@@ -46,7 +51,8 @@ impl std::error::Error for ServerError {}
 
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
-/// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N] [--api-key K] [--chat]`.
+/// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N]
+/// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -61,15 +67,25 @@ pub struct ServerConfig {
     /// Chat on the console instead of serving HTTP (`--host`, `--port` and
     /// `--api-key` then do nothing).
     pub chat: bool,
+    /// Where a `velos-weightd` published its manifests. `Some` → attach to
+    /// that rank's slab; `None` → fill a fresh slab with random weights
+    /// (standalone, no checkpoint).
+    pub weights_dir: Option<PathBuf>,
+    /// The parallel layout the weights were loaded for, and which rank this
+    /// server instance serves (`rank` indexes [`placements`], ep-major).
+    pub spec: ParallelSpec,
+    pub rank: usize,
 }
 
 impl ServerConfig {
     pub fn from_args(args: impl Iterator<Item = String>) -> ServerResult<Self> {
         let (mut model_dir, mut host, mut port, mut name, mut api_key) = (None, "127.0.0.1".to_string(), 8000u16, None, None);
         let mut chat = false;
+        let (mut weights_dir, mut tp, mut ep, mut rank) = (None, 1u32, 1u32, 0usize);
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
+            let num = |v: String, flag: &str| v.parse().map_err(|_| ServerError(format!("{flag} expects a number, got `{v}`")));
             match arg.as_str() {
                 "--host" => host = value("--host")?,
                 "--port" => {
@@ -79,13 +95,26 @@ impl ServerConfig {
                 "--served-model-name" => name = Some(value("--served-model-name")?),
                 "--api-key" => api_key = Some(value("--api-key")?),
                 "--chat" => chat = true,
+                "--weights-dir" => weights_dir = Some(PathBuf::from(value("--weights-dir")?)),
+                "--tp" => tp = num(value("--tp")?, "--tp")?,
+                "--ep" => ep = num(value("--ep")?, "--ep")?,
+                "--rank" => {
+                    let v = value("--rank")?;
+                    rank = v.parse().map_err(|_| ServerError(format!("--rank expects a number, got `{v}`")))?;
+                }
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
                 _ => return Err(ServerError(format!("unexpected argument `{arg}`"))),
             }
         }
         let model_dir = model_dir.ok_or_else(|| ServerError("missing <model_dir>".into()))?;
-        Ok(Self { model_dir, host, port, served_model_name: name, api_key, chat })
+        if tp == 0 || ep == 0 {
+            return Err(ServerError("--tp and --ep must be >= 1".into()));
+        }
+        if rank >= (tp * ep) as usize {
+            return Err(ServerError(format!("--rank {rank} is out of range for tp*ep = {}", tp * ep)));
+        }
+        Ok(Self { model_dir, host, port, served_model_name: name, api_key, chat, weights_dir, spec: ParallelSpec { tp, ep }, rank })
     }
 }
 
@@ -103,6 +132,22 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
         Some(n) => n.clone(),
         None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into()),
     };
+
+    // Acquire this rank's weights on its device: attach to a running daemon
+    // (`--weights-dir`) or fill a fresh slab with random values (standalone).
+    // Held for the process lifetime; the worker will consume it once the real
+    // forward pass lands (today the scheduler stage only echoes the prompt).
+    crate::register();
+    let backend = Registry::global().select_best().map_err(|e| ServerError(format!("no backend: {e:?}")))?;
+    let at = placements(cfg.spec)[cfg.rank];
+    let device = device_for(&*backend, &at).map_err(|e| ServerError(e.0))?;
+    let ctx = backend.open(device).map_err(|e| ServerError(format!("open device: {e:?}")))?;
+    let _weights = resident::load(ctx, &*family, at, cfg.weights_dir.as_deref()).map_err(|e| ServerError(e.0))?;
+    tracing::info!(
+        ?at,
+        source = if cfg.weights_dir.is_some() { "attached" } else { "random" },
+        "weights ready (no consumer yet: the scheduler stage echoes)",
+    );
 
     let jobs = start_pipeline(tokenizer, template, max_model_len, CacheNamespace(name.clone()))?;
     let model = ModelInfo {
@@ -318,8 +363,22 @@ mod tests {
         assert_eq!((cfg.model_dir, cfg.host.as_str(), cfg.port), (PathBuf::from("m"), "127.0.0.1", 9000));
         assert_eq!((cfg.served_model_name.as_deref(), cfg.api_key.as_deref()), (Some("q"), Some("k")));
         assert!(!cfg.chat);
+        assert_eq!((cfg.weights_dir, cfg.spec.tp, cfg.spec.ep, cfg.rank), (None, 1, 1, 0));
         assert!(ServerConfig::from_args(["m", "--chat"].into_iter().map(String::from)).unwrap().chat);
         assert!(ServerConfig::from_args(["--port", "1"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--port", "x"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn from_args_parses_weight_source() {
+        let cfg = ServerConfig::from_args(
+            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1"].into_iter().map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cfg.weights_dir.as_deref(), Some(Path::new("/dev/shm/w")));
+        assert_eq!((cfg.spec.tp, cfg.spec.ep, cfg.rank), (2, 1, 1));
+        // rank must be in range for tp*ep.
+        assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "2"].into_iter().map(String::from)).is_err());
+        assert!(ServerConfig::from_args(["m", "--tp", "0"].into_iter().map(String::from)).is_err());
     }
 }

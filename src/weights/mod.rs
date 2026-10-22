@@ -11,9 +11,11 @@
 
 pub mod components;
 mod checkpoint;
+mod random;
 mod store;
 
 pub use checkpoint::{Checkpoint, HostTensor, TensorMeta, TensorView};
+pub use random::store_random;
 pub use store::{check_weights_meta, WeightLookup, WeightStore};
 
 #[cfg(test)]

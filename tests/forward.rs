@@ -32,13 +32,14 @@ use hal_api::tensor::TensorRef;
 use hal_api::trace::{OpCall, OpTrace};
 use hal_api::{Executor, Registry};
 
-use common::{bf16, download, real_checkpoint_dir, store_random, upload, Rng};
+use common::{bf16, download, real_checkpoint_dir, upload, Rng};
 use velos_infer::config::DecoderConfig;
 use velos_infer::models::{family_from_file, ModelFamily};
 use velos_infer::nn::{Ctx, ForwardBatch, Model, ParallelSpec};
 use velos_infer::tensor_mem::{DeviceArena, Frame};
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::components::Placement;
+use velos_infer::weights::store_random;
 use velos_infer::weights::Checkpoint;
 
 /// Tokens in the batch.

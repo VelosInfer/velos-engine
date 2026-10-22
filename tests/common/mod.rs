@@ -8,12 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hal_api::backend::DeviceContext;
-use hal_api::dtype::DType;
 use hal_api::memory::MemoryKind;
 use hal_api::stream::Stream;
 use hal_api::tensor::DevicePtr;
-
-use velos_infer::weights::{TensorMeta, WeightResult, WeightStore};
 
 /// The downloaded first four layers of Qwen3.6-35B-A3B-FP8 (git-ignored).
 pub fn real_checkpoint_dir() -> Option<PathBuf> {
@@ -42,33 +39,6 @@ impl Rng {
     pub fn uniform(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * ((self.next_u64() >> 40) as f32 / (1u64 << 24) as f32)
     }
-}
-
-/// Stands in for the checkpoint: every tensor of `layout` stored with random,
-/// finite values of its dtype — BF16 in `[-0.5, 0.5)`, F32 (block scales and
-/// the like) in `[0.001, 0.01)`, FP8 E4M3 with magnitudes below 2.
-pub fn store_random(layout: &[TensorMeta], out: &mut dyn WeightStore, seed: u64) -> WeightResult<()> {
-    let mut rng = Rng::new(seed);
-    for meta in layout {
-        let dtype = meta.dtype;
-        out.store_tensor(meta.clone(), &mut |dst| match dtype {
-            DType::Bf16 => {
-                for b in dst.chunks_exact_mut(2) {
-                    b.copy_from_slice(&bf16(rng.uniform(-0.5, 0.5)));
-                }
-            }
-            DType::F32 => {
-                for b in dst.chunks_exact_mut(4) {
-                    b.copy_from_slice(&rng.uniform(0.001, 0.01).to_le_bytes());
-                }
-            }
-            // Sign, 4 exponent bits, 3 mantissa bits: capping the exponent's
-            // top bit keeps clear of NaN (S.1111.111) and of large values.
-            DType::F8E4M3 => dst.iter_mut().for_each(|b| *b = (rng.next_u64() as u8) & 0b1011_1111),
-            other => panic!("no random fill for {other:?} (`{}`)", meta.name),
-        })?;
-    }
-    Ok(())
 }
 
 // ---- host <-> device --------------------------------------------------------
