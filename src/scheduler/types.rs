@@ -54,6 +54,39 @@ pub enum PromptInput {
     Pending,
 }
 
+/// 某请求已派发但尚未 wait / commit 的批次将产生的 token 个数（闭区间 `[min, max]`）。
+///
+/// 同一组 token 既是在途批次的输出，也是下一批的输入，因此类型不带方向：
+/// `Candidate.pending_outputs` 与 `WorkItem.pending_inputs` 取值相同。
+///
+/// 这些 token 由在途批次在设备上产出，Core 规划下一批时还不知道具体值与确切个数：
+/// - 同步模式（`max_inflight_batches == 1`）或无在途批次：`[0, 0]`；
+/// - 异步、上一批 Normal 采样：`[1, 1]`；
+/// - 异步、上一批投机深度 k：`[1, 1 + k]`（乐观规划按 `max`，见设计文档 §4.5）；
+/// - 上一批不采样（prefill 中间 chunk）：`[0, 0]`。
+///
+/// 多个在途批次时为各批区间之和。完整序列长度落在
+/// `[known + min, known + max]`，其中 `known` 为已确认长度。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingTokens {
+    pub min: usize,
+    pub max: usize,
+}
+
+impl PendingTokens {
+    pub const NONE: Self = Self { min: 0, max: 0 };
+
+    /// 是否没有任何在途输出。
+    pub fn is_none(self) -> bool {
+        self.max == 0
+    }
+
+    /// 个数是否已确定（min == max），即下一批位置无需乐观假设。
+    pub fn is_exact(self) -> bool {
+        self.min == self.max
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GenerationRequest {
     pub request_id: RequestId,
