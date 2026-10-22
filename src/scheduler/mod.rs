@@ -16,4 +16,5 @@ pub mod worker;
 pub use cache::{ContextCacheManager, LookupError};
 pub use policy::{CandidateSource, SchedulingPolicy};
 pub use scheduler_core::*;
-pub use worker::WorkerExecutor;
+pub use types::PendingTokens;
+pub use worker::{InFlight, WorkerCapabilities, WorkerExecutor};

@@ -1,6 +1,7 @@
-//! Scheduler 拥有请求表、三个队列和执行循环；Engine 不调用 step。
+//! Scheduler 拥有请求表、三个队列、在途批次队列和执行循环；Engine 不调用 step。
 
 use std::{
+    num::NonZeroUsize,
     sync::mpsc::{Receiver, Sender},
     time::Duration,
 };
@@ -12,6 +13,30 @@ use super::{
     worker::WorkerExecutor,
 };
 
+/// Core 的运行模式配置。默认同步。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    /// 同时在途（已 launch、未 wait）的批次上限。
+    /// - 1：同步。launch 后立即 wait，行为与逐批执行完全一致，所有在途相关字段为空。
+    /// - ≥ 2：异步流水线。wait 前一批时已规划并 launch 下一批，用 CPU 调度开销
+    ///   覆盖 GPU 执行时间；要求 `WorkerCapabilities::chained_inputs`。
+    pub max_inflight_batches: NonZeroUsize,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_inflight_batches: NonZeroUsize::MIN,
+        }
+    }
+}
+
+impl SchedulerConfig {
+    pub fn is_async(&self) -> bool {
+        self.max_inflight_batches.get() > 1
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SchedulerCommand {
     Submit(GenerationRequest),
@@ -20,10 +45,10 @@ pub enum SchedulerCommand {
         request_id: RequestId,
         token_ids: Vec<TokenId>,
     },
-    /// 在下一个 batch 边界生效，不打断正在执行的同步 batch；
+    /// 在下一个 batch 边界生效，不打断已 launch 的批次；该请求在途批次的结果被丢弃。
     /// 最坏延迟约为一个 batch 的执行时间，可由策略 Budget 的 prefill_tokens 限制。
     Cancel(RequestId),
-    /// 在当前同步批次结束后取消剩余请求并退出。
+    /// 不再规划新批次；等待全部在途批次结束后取消剩余请求并退出。
     Shutdown,
 }
 
@@ -56,10 +81,16 @@ pub struct StepStats {
     pub lookups: usize,
     /// 形成本批之前发生的抢占次数。
     pub preemptions: usize,
-    /// 从开始规划到 reserve 成功的耗时（含重新规划）。
+    /// 本批中结果被标为 discarded 的请求数（仅异步模式可能非零）。
+    pub discarded_requests: usize,
+    /// 本批 launch 时的在途批次数（不含本批）；同步模式恒为 0。
+    pub inflight_at_launch: usize,
+    /// 从开始规划到 launch 返回的耗时（含重新规划）。异步模式下与前一批执行重叠。
     pub schedule_time: Duration,
-    /// worker.execute 耗时。
+    /// 从 launch 返回到 wait 返回的耗时。
     pub execute_time: Duration,
+    /// wait 中实际阻塞的耗时；异步模式下明显小于 execute_time 说明重叠生效。
+    pub wait_time: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -87,23 +118,27 @@ pub enum SchedulerEvent {
     StepStats(StepStats),
 }
 
-/// 初版：单进程、单 Worker、单 batch in flight、同步 Cache / Worker。
+/// 单进程、单 Worker、同步 Cache；在途批次数由 [`SchedulerConfig`] 决定（默认 1，即同步）。
 /// 依赖在执行线程创建；不要求 Engine 的 Model / Module 实现 Send。
 /// runtime 生命周期允许 Worker 持有 Model<'runtime> 的权重借用。
 ///
-/// 只有这一个实现，因此是具体类型而非 trait。请求表与三个队列为私有状态，
-/// 随调度循环实现时加入（见 `docs/scheduler-design.md` §2）。
+/// 只有这一个实现，因此是具体类型而非 trait。请求表、三个队列与在途批次队列为私有状态，
+/// 随调度循环实现时加入（见 `docs/scheduler-design.md` §2、§8）。
 // 调度循环实现前，依赖字段只被构造、尚未读取。
 #[allow(dead_code)]
 pub struct SchedulerCore<'runtime> {
+    config: SchedulerConfig,
     cache: Box<dyn ContextCacheManager + 'runtime>,
     worker: Box<dyn WorkerExecutor + 'runtime>,
     policy: Box<dyn SchedulingPolicy + 'runtime>,
 }
 
 impl<'runtime> SchedulerCore<'runtime> {
-    /// 校验依赖给出的静态约束（如 prefill 对齐大于零），不合法时返回 Err。
+    /// 校验依赖给出的静态约束，不合法时返回 Err：
+    /// - prefill 对齐大于零；
+    /// - 异步模式要求 Worker 支持 `chained_inputs`。
     pub fn new(
+        config: SchedulerConfig,
         cache: Box<dyn ContextCacheManager + 'runtime>,
         worker: Box<dyn WorkerExecutor + 'runtime>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
@@ -111,7 +146,13 @@ impl<'runtime> SchedulerCore<'runtime> {
         if cache.constraints().prefill_chunk_alignment == 0 {
             return Err("CacheConstraints.prefill_chunk_alignment must be > 0".into());
         }
+        if config.is_async() && !worker.capabilities().chained_inputs {
+            return Err(
+                "max_inflight_batches > 1 requires WorkerCapabilities::chained_inputs".into(),
+            );
+        }
         Ok(Self {
+            config,
             cache,
             worker,
             policy,
@@ -119,8 +160,8 @@ impl<'runtime> SchedulerCore<'runtime> {
     }
 
     /// Engine 通常在专用线程调用一次 run，通过标准库通道发送命令、接收事件。
-    /// run 自己完成 lookup -> 策略 -> reserve -> execute -> commit -> 输出。
-    /// 命令通道关闭等同 Shutdown；空闲时阻塞等待命令，不忙轮询。
+    /// run 自己完成 lookup -> 策略 -> reserve -> launch -> wait -> commit -> 输出。
+    /// 命令通道关闭等同 Shutdown；没有在途批次且无可执行工作时阻塞等待命令，不忙轮询。
     ///
     /// 调度循环尚未实现，当前直接返回 Err，不 panic。
     pub fn run(

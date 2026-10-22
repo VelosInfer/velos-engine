@@ -25,13 +25,16 @@ use std::sync::Arc;
 
 use hal_api::Registry;
 
+pub mod chat_template;
 pub mod config;
 pub mod kv_cache;
 pub mod models;
 pub mod nn;
 pub mod scheduler;
+pub mod server;
 pub mod sizing;
 pub mod tensor_mem;
+pub mod tokenizer;
 pub mod weight_daemon;
 pub mod weights;
 
