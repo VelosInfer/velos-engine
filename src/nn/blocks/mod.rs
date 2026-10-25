@@ -4,7 +4,7 @@
 //!
 //! The blocks — gated full attention ([`GatedAttention`]), the pre-norm
 //! decoder layer ([`TransformerLayer`]), the MLP, the SGLang `QkvPrepare` —
-//! the `linear` / `rms_norm` / `residual_add` helpers, and the shared
+//! the `linear` / `gemma_rms_norm` / `residual_add` helpers, and the shared
 //! vocabulary: the `Weight` type, the
 //! [`DecoderConfig`](crate::config::DecoderConfig) knobs and the sub-layer
 //! weight bundles [`AttentionWeights`] / [`MlpWeights`]. Blocks are named for
@@ -67,23 +67,9 @@ pub(crate) fn contiguous<'f, 'a>(
     Ok(t)
 }
 
-/// RMSNorm into a fresh output of the same shape/dtype as `h` — the shared
-/// pre-norm used by the blocks below.
-pub(crate) fn rms_norm<'f, 'a>(
-    exec: &Executor,
-    frame: &'f Frame<'a>,
-    h: &Tensor<'_>,
-    weight: TensorRef<'_>,
-    eps: f32,
-) -> Result<Tensor<'f>> {
-    let s = &h.desc().shape;
-    let mut out = frame.tensor(h.desc().dtype, &s.dims[..s.rank as usize]);
-    exec.rms_norm(out.as_mut(), h.as_ref(), weight, eps)?;
-    Ok(out)
-}
-
-/// [`rms_norm`] with Gemma's zero-centred `(1 + weight)` gain — the layer norm
-/// Qwen3.5 (`Qwen3NextRMSNorm`) applies to its linear-attention layers.
+/// RMSNorm into a fresh output with Qwen3.5's zero-centered `(1 + weight)`
+/// gain. The checkpoint stores raw offsets for input/post-attention norms;
+/// the gated GDN output norm has its own, direct-gain kernel.
 pub(crate) fn gemma_rms_norm<'f, 'a>(
     exec: &Executor,
     frame: &'f Frame<'a>,

@@ -12,8 +12,13 @@ use hal_api::memory::MemoryKind;
 use hal_api::stream::Stream;
 use hal_api::tensor::DevicePtr;
 
-/// The downloaded first four layers of Qwen3.6-35B-A3B-FP8 (git-ignored).
+/// An explicit checkpoint override, or the downloaded first four layers (git-ignored).
 pub fn real_checkpoint_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("VELOS_TEST_WEIGHTS") {
+        let dir = PathBuf::from(path);
+        assert!(dir.join("config.json").is_file(), "VELOS_TEST_WEIGHTS must contain config.json: {}", dir.display());
+        return Some(dir);
+    }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".weight/qwen3.6-4layers");
     dir.exists().then_some(dir)
 }
@@ -72,4 +77,65 @@ pub fn download(ctx: &Arc<dyn DeviceContext>, stream: &dyn Stream, src: DevicePt
     // SAFETY: allocated above by this allocator; the copy has completed.
     unsafe { alloc.deallocate(staging).unwrap() };
     out
+}
+
+/// The Qwen-only state shape used by the forward tests, read beside the
+/// family-agnostic model config. Production ModelConfig stays family-agnostic.
+pub fn linear_config(
+    path: &Path,
+    d: &velos_infer::config::DecoderConfig,
+) -> velos_infer::nn::blocks::GatedDeltaNetConfig {
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let t = &doc["text_config"];
+    let n = |key: &str| t[key].as_u64().unwrap() as usize;
+    velos_infer::nn::blocks::GatedDeltaNetConfig {
+        hidden: d.hidden,
+        eps: d.eps,
+        key_heads: n("linear_num_key_heads"),
+        key_head_dim: n("linear_key_head_dim"),
+        value_heads: n("linear_num_value_heads"),
+        value_head_dim: n("linear_value_head_dim"),
+        conv_kernel: n("linear_conv_kernel_dim"),
+    }
+}
+
+/// An append pool plus a state pool for this rank's four-layer decoder.
+pub fn cache_manager(
+    ctx: &Arc<dyn DeviceContext>,
+    c: &velos_infer::config::ModelConfig,
+    lin: velos_infer::nn::blocks::GatedDeltaNetConfig,
+    spec: velos_infer::nn::ParallelSpec,
+    pages: usize,
+) -> velos_infer::kv_cache::KvCacheManager {
+    use velos_infer::config::LayerKind;
+    use velos_infer::kv_cache::{
+        AppendCacheSpec, CacheSpec, KvCacheManager, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout,
+    };
+    let count = |kind| c.layers.iter().filter(|&&k| k == kind).count();
+    let d = c.decoder;
+    let kv = PartSpec { shape: vec![spec.shard(d.kv_heads as usize), d.head_dim as usize], dtype: DType::Bf16 };
+    let w = lin.widths(spec);
+    let specs: Vec<Arc<dyn CacheSpec>> = vec![
+        Arc::new(AppendCacheSpec::new(1, d.page_size as usize, count(LayerKind::FullAttention), vec![kv.clone(), kv])),
+        Arc::new(RollingCacheSpec::new(
+            1,
+            1,
+            count(LayerKind::LinearAttention),
+            vec![
+                PartSpec { shape: vec![w.conv_dim, lin.conv_kernel - 1], dtype: DType::Bf16 },
+                PartSpec { shape: vec![w.value_heads, lin.value_head_dim, lin.key_head_dim], dtype: DType::F32 },
+            ],
+            0,
+        )),
+    ];
+    KvCacheManager::new(
+        specs
+            .into_iter()
+            .map(|s| {
+                let bytes = build_layout(s.layout(), s.layers(), s.parts(), s.units_per_page(), 1).page_bytes();
+                let vmm = VmmManager::new(ctx.clone(), pages * bytes, 1).unwrap();
+                KvCachePool::new(s, vmm, ctx.default_stream().clone()).unwrap()
+            })
+            .collect(),
+    )
 }

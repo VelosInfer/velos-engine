@@ -73,6 +73,6 @@ impl ModelFamily for Qwen35 {
     }
 
     fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>> {
-        Ok(model::build_model(&self.common.decoder, &self.weights().lookup_weights(w)?))
+        Ok(model::build_model(&self.common.decoder, &self.extra.linear_attention, &self.weights().lookup_weights(w)?))
     }
 }

@@ -11,8 +11,8 @@ use hal_api::ops::attention::PagedPrefillData;
 use hal_api::tensor::TensorRef;
 
 use crate::config::DecoderConfig;
-use crate::nn::blocks::{all_reduce, linear, rms_norm, AttentionWeights, QkvPrepare};
-use crate::nn::{Ctx, Inputs, Module};
+use crate::nn::blocks::{all_reduce, gemma_rms_norm, linear, AttentionWeights, QkvPrepare};
+use crate::nn::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
 /// The gated full-attention sub-layer: `input_layernorm` → [`QkvPrepare`]
@@ -35,6 +35,10 @@ pub struct GatedAttention<'w> {
     /// Shared decoder knobs (head counts, `head_dim`, `page_size`, `eps`, rope,
     /// gate flag).
     pub cfg: DecoderConfig,
+    /// This layer's ordinal among the model's full-attention layers — the index
+    /// of its cache in [`KvCacheInputs::layers`] (not its depth: linear-attention
+    /// layers in between have no KV cache).
+    pub attn_index: usize,
 }
 
 impl Module for GatedAttention<'_> {
@@ -52,7 +56,7 @@ impl Module for GatedAttention<'_> {
 
         // input_layernorm, then SGLang's forward_prepare_native: one fused QKV
         // projection → split → per-head QK-norm → RoPE, yielding q/k/v (+ gate).
-        let n = rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
+        let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
         let prep = QkvPrepare { qkv_proj: w.qkv_proj, q_norm_w: w.q_norm, k_norm_w: w.k_norm, cfg };
         let g = prep.forward(inputs.positions, &n, frame, ctx)?;
 
@@ -83,14 +87,29 @@ impl Module for GatedAttention<'_> {
         // the fused projection's output width is independent of `hidden`.
         let local_q_size = local_qo * hd;
         let mut attn = frame.tensor(h.desc().dtype, &[tokens, local_q_size]);
+        // With a KV cache bound, this forward's k/v rows are appended to it and
+        // attention reads the cache — history included — through its paged
+        // strides. Without one, attention runs over the forward's own k/v as a
+        // single page (page stride 0), which is only valid for the stub ragged.
+        let row_strides = [0, (local_kv * hd) as i64, hd as i64];
+        let (k, v, k_strides, v_strides) = match inputs.kv {
+            Some(kv) => {
+                let layer = kv.layers[self.attn_index];
+                if !ctx.exec.is_sizing() {
+                    append_kv(&kv, &layer, &g.k, &g.v, local_kv * hd)?;
+                }
+                (layer.k, layer.v, layer.k_strides, layer.v_strides)
+            }
+            None => (g.k.as_ref(), g.v.as_ref(), row_strides, row_strides),
+        };
         let data = PagedPrefillData {
             q: g.q.as_ref(),
             q_stride_row: local_q_size as i64,
             q_stride_head: hd as i64,
-            k: g.k.as_ref(),
-            v: g.v.as_ref(),
-            k_strides: [0, (local_kv * hd) as i64, hd as i64],
-            v_strides: [0, (local_kv * hd) as i64, hd as i64],
+            k,
+            v,
+            k_strides,
+            v_strides,
             out: attn.as_mut(),
             lse: None,
             sm_scale: 0.0,
@@ -139,4 +158,47 @@ impl Module for GatedAttention<'_> {
     fn name(&self) -> &str {
         "gated_attention"
     }
+}
+
+/// Appends this forward's `[tokens, local_kv, head_dim]` key and value rows to
+/// the layer's paged cache, at the slots the runner assigned
+/// ([`KvCacheInputs::slots`]).
+///
+/// There is no paged-append op in the kernel interface yet, so this is a run
+/// of stream-ordered device-to-device copies on the executor's stream — ordered
+/// ahead of the attention launch that reads the rows back. Consecutive tokens
+/// landing in consecutive slots of one page are contiguous on both sides, so
+/// they are coalesced into one copy: a prefill chunk costs one copy per page
+/// touched, a decode step one per sequence.
+///
+/// A cache row is `row` elements wide and must be dense within a slot — the
+/// slot stride equals the row and the head stride `head_dim` — which is the
+/// NHD layout [`KvBinding`](crate::runner) builds. The copy moves bytes and
+/// never casts, so the cache dtype must equal the activation dtype.
+fn append_kv(kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Tensor<'_>, row: usize) -> Result<()> {
+    let tokens = k.desc().shape.dims[0];
+    assert_eq!(kv.slots.len(), tokens, "one cache slot per new token");
+    for (src, dst, strides) in [(k, layer.k, layer.k_strides), (v, layer.v, layer.v_strides)] {
+        assert_eq!(src.desc().dtype, dst.desc.dtype, "KV cache dtype must match the activations (no cast on append)");
+        assert_eq!(strides[1] as usize, row, "cache slot stride must equal the k/v row");
+        let elem = dst.desc.dtype.size_bytes();
+        let row_bytes = row * elem;
+        let mut t = 0;
+        while t < tokens {
+            // Extend the run while the next token lands in the next slot of the
+            // same page.
+            let CacheSlot { page, slot } = kv.slots[t];
+            let mut n = 1;
+            while t + n < tokens && kv.slots[t + n] == (CacheSlot { page, slot: slot + n as u32 }) {
+                n += 1;
+            }
+            let mut s = src.ptr();
+            s.byte_offset += t * row_bytes;
+            let mut d = dst.ptr;
+            d.byte_offset += (page as usize * strides[0] as usize + slot as usize * strides[1] as usize) * elem;
+            kv.stream.copy_d2d(d, s, n * row_bytes)?;
+            t += n;
+        }
+    }
+    Ok(())
 }

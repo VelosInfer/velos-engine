@@ -1,6 +1,6 @@
 //! Qwen3.5 linear attention: the Gated DeltaNet sub-layer that fills the
 //! non-full-attention slots of the stack, assembled the way SGLang's
-//! `Qwen3GatedDeltaNet.forward` is — input layernorm, the four input projections,
+//! `Qwen3GatedDeltaNet.forward` is — input layernorm, the fused input projections,
 //! a short causal conv over the packed `q|k|v`, per-head L2 norm of `q`/`k`, the
 //! gated delta-rule scan, a SiLU-gated RMSNorm and the out-projection.
 //!
@@ -13,7 +13,8 @@ use core::marker::PhantomData;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::ops::gated_delta::{
-    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaPrefillData, GatedDeltaPrefillOpts,
+    CausalConv1dData, CausalConv1dOpts, CausalConv1dState, GatedDeltaDecodeData, GatedDeltaPrefillData,
+    GatedDeltaPrefillOpts,
     GatedDeltaRagged, GatedDeltaShape, GatedDeltaState, GdnGatingData,
 };
 use hal_api::shape::DimRange;
@@ -80,21 +81,17 @@ impl GatedDeltaNetConfig {
 /// A Gated DeltaNet layer's weights, at this rank's shard.
 ///
 /// Column-parallel weights are cut per projection segment, so a rank's
-/// `in_proj_qkv` and `conv1d` hold its own `q | k | v` heads packed in that
-/// order — the loader slices each segment separately rather than taking a
+/// `in_proj_qkvz` holds its own `q | k | v | z` heads and `conv1d` its
+/// `q | k | v` channels — the loader slices each segment separately rather than taking a
 /// contiguous row range of the fused tensor.
 #[derive(Clone, Copy)]
 pub struct LinearAttentionWeights<'w> {
     /// `input_layernorm` `[hidden]`, zero-centred (applied as `1 + w`).
     pub input_norm: TensorRef<'w>,
-    /// `in_proj_qkv` `[conv_dim, hidden]`.
-    pub in_proj_qkv: Weight<'w>,
-    /// `in_proj_z` `[value_size, hidden]` — the output gate.
-    pub in_proj_z: Weight<'w>,
-    /// `in_proj_a` `[value_heads, hidden]` — the raw decay projection.
-    pub in_proj_a: Weight<'w>,
-    /// `in_proj_b` `[value_heads, hidden]` — the raw write-strength projection.
-    pub in_proj_b: Weight<'w>,
+    /// Fused `[q | k | v | z]`, `[conv_dim + value_size, hidden]`.
+    pub in_proj_qkvz: Weight<'w>,
+    /// Fused raw `[b | a]` gates, `[2 * value_heads, hidden]`, plain float.
+    pub in_proj_ba: Weight<'w>,
     /// `conv1d.weight` `[conv_dim, conv_kernel]` (the checkpoint's unit axis
     /// dropped), in the activation dtype.
     pub conv1d: TensorRef<'w>,
@@ -191,12 +188,15 @@ impl Module for Qwen3GatedDeltaNet<'_> {
             total_tokens: tokens as u32,
         };
 
-        // input_layernorm (zero-centred gain), then the four input projections.
+        // Split the fused projection outputs, keeping FP8 block scales
+        // attached to the resident weights the loader produced.
         let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
-        let qkv = linear(ctx.exec, frame, n.as_ref(), w.in_proj_qkv, ctx.capabilities)?;
-        let z = linear(ctx.exec, frame, n.as_ref(), w.in_proj_z, ctx.capabilities)?;
-        let a = linear(ctx.exec, frame, n.as_ref(), w.in_proj_a, ctx.capabilities)?;
-        let b = linear(ctx.exec, frame, n.as_ref(), w.in_proj_b, ctx.capabilities)?;
+        let qkvz = linear(ctx.exec, frame, n.as_ref(), w.in_proj_qkvz, ctx.capabilities)?;
+        let ba = linear(ctx.exec, frame, n.as_ref(), w.in_proj_ba, ctx.capabilities)?;
+        let qkv = contiguous(ctx.exec, frame, qkvz.as_ref().slice(1, DimRange { start: 0, end: conv_dim }))?;
+        let z = contiguous(ctx.exec, frame, qkvz.as_ref().slice(1, DimRange { start: conv_dim, end: conv_dim + value_size }))?;
+        let b = contiguous(ctx.exec, frame, ba.as_ref().slice(1, DimRange { start: 0, end: value_heads }))?;
+        let a = contiguous(ctx.exec, frame, ba.as_ref().slice(1, DimRange { start: value_heads, end: 2 * value_heads }))?;
 
         // Depthwise causal conv (+SiLU) over the packed `q|k|v`, seeded from and
         // writing back to each sequence's rolling window. The slots are zeroed
@@ -250,23 +250,8 @@ impl Module for Qwen3GatedDeltaNet<'_> {
             ctx.exec.l2_norm(o, x, L2_EPS, 1.0)?;
         }
 
-        // Gating: α = exp(-exp(A_log) · softplus(a + dt_bias)), β = σ(b), in f32.
-        let mut g = frame.tensor(DType::F32, &[tokens, value_heads]);
-        let mut beta = frame.tensor(DType::F32, &[tokens, value_heads]);
-        {
-            let data = GdnGatingData {
-                a: a.as_ref(),
-                b: b.as_ref(),
-                a_log: w.a_log,
-                dt_bias: w.dt_bias,
-                g: g.as_mut(),
-                beta: beta.as_mut(),
-            };
-            ctx.exec.gdn_gating(&data)?;
-        }
-
-        // The gated delta-rule scan, seeded from and writing back to each
-        // sequence's recurrent state.
+        // The gated delta rule, seeded from and writing back to each sequence's
+        // recurrent state.
         let shape = GatedDeltaShape {
             num_q_heads: key_heads as u32,
             num_k_heads: key_heads as u32,
@@ -274,8 +259,41 @@ impl Module for Qwen3GatedDeltaNet<'_> {
             head_k_dim: kd as u32,
             head_v_dim: vd as u32,
         };
+        let state = GatedDeltaState {
+            pool: pool_mut(pools.ssm),
+            state_indices: linear_in.slots,
+            state_indices_host: linear_in.slots_host,
+            pool_size: linear_in.pool_size,
+        };
         let mut core = frame.tensor(dtype, &[tokens, value_heads, vd]);
-        {
+        if tokens == ragged.num_sequences as usize {
+            // One token per sequence (decode, or a one-token chunk — the same
+            // step): the recurrent update takes the raw `a`/`b` and forms the
+            // gates in-kernel, so no separate gating launch.
+            let data = GatedDeltaDecodeData {
+                q: q.as_ref(),
+                k: k.as_ref(),
+                v: v.as_ref(),
+                out: core.as_mut(),
+                a: a.as_ref(),
+                b: b.as_ref(),
+                a_log: w.a_log,
+                dt_bias: w.dt_bias,
+            };
+            ctx.exec.gated_delta_decode(&shape, &data, state)?;
+        } else {
+            // Gating: α = exp(-exp(A_log) · softplus(a + dt_bias)), β = σ(b), in f32.
+            let mut g = frame.tensor(DType::F32, &[tokens, value_heads]);
+            let mut beta = frame.tensor(DType::F32, &[tokens, value_heads]);
+            let gating = GdnGatingData {
+                a: a.as_ref(),
+                b: b.as_ref(),
+                a_log: w.a_log,
+                dt_bias: w.dt_bias,
+                g: g.as_mut(),
+                beta: beta.as_mut(),
+            };
+            ctx.exec.gdn_gating(&gating)?;
             let data = GatedDeltaPrefillData {
                 q: q.as_ref(),
                 k: k.as_ref(),
@@ -283,12 +301,6 @@ impl Module for Qwen3GatedDeltaNet<'_> {
                 g: g.as_ref(),
                 beta: beta.as_ref(),
                 out: core.as_mut(),
-            };
-            let state = GatedDeltaState {
-                pool: pool_mut(pools.ssm),
-                state_indices: linear_in.slots,
-                state_indices_host: linear_in.slots_host,
-                pool_size: linear_in.pool_size,
             };
             let mut opts = GatedDeltaPrefillOpts::default();
             opts.use_initial_state = true;
@@ -498,8 +510,7 @@ mod tests {
             t
         };
         let input_norm = staged_bf16(&[h], &|_| 0.0);
-        let a_w = staged_bf16(&[hv, h], &|i| ((i as f32) * 0.01).sin() * 0.02);
-        let b_w = staged_bf16(&[hv, h], &|i| ((i as f32) * 0.03).cos() * 0.02);
+        let ba_w = staged_bf16(&[2 * hv, h], &|i| ((i as f32) * 0.01).sin() * 0.02);
         let conv1d = staged_bf16(&[wd.conv_dim, taps], &|i| 0.25 - 0.05 * (i % taps) as f32);
         let a_log = staged_f32(&[hv], &|_| 0.0);
         let dt_bias = staged_f32(&[hv], &|_| 1.0);
@@ -516,10 +527,8 @@ mod tests {
         let layer = Qwen3GatedDeltaNet {
             weights: LinearAttentionWeights {
                 input_norm: view(&input_norm),
-                in_proj_qkv: placeholder_fp8_weight(&pf, wd.conv_dim, h),
-                in_proj_z: placeholder_fp8_weight(&pf, wd.value_size, h),
-                in_proj_a: Weight::Float(view(&a_w)),
-                in_proj_b: Weight::Float(view(&b_w)),
+                in_proj_qkvz: placeholder_fp8_weight(&pf, wd.conv_dim + wd.value_size, h),
+                in_proj_ba: Weight::Float(view(&ba_w)),
                 conv1d: view(&conv1d),
                 a_log: view(&a_log),
                 dt_bias: view(&dt_bias),
@@ -603,9 +612,9 @@ mod tests {
         for op in expected {
             assert!(ops.contains(&op), "[rank {rank}] layer issued `{op}`: {ops:?}");
         }
-        // in_proj_qkv, in_proj_z and out_proj; the decoder layer adds the MLP's.
+        // Fused qkvz and out_proj; the MLP remains a norm-only stand-in.
         let fp8_gemms = ops.iter().filter(|&&o| o == "quant_gemm").count();
-        assert_eq!(fp8_gemms, if with_mlp { 4 } else { 3 }, "[rank {rank}] FP8 GEMMs: {ops:?}");
+        assert_eq!(fp8_gemms, 2, "[rank {rank}] FP8 GEMMs: {ops:?}");
         // The pipeline order: conv before the scan, the scan before its norm.
         let at = |op: &str| ops.iter().position(|&o| o == op).unwrap();
         assert!(at("causal_conv1d") < at("gated_delta_prefill"));
@@ -895,10 +904,8 @@ mod tests {
             t
         };
         let input_norm = bf(&[h], &hw.input_norm);
-        let qkv_w = bf(&[wd.conv_dim, h], &hw.qkv);
-        let z_w = bf(&[wd.value_size, h], &hw.z);
-        let a_w = bf(&[hv, h], &hw.a);
-        let b_w = bf(&[hv, h], &hw.b);
+        let qkvz_w = bf(&[wd.conv_dim + wd.value_size, h], &[hw.qkv.as_slice(), hw.z.as_slice()].concat());
+        let ba_w = bf(&[2 * hv, h], &[hw.b.as_slice(), hw.a.as_slice()].concat());
         let conv1d = bf(&[wd.conv_dim, taps], &hw.conv1d);
         let a_log = f32s(&[hv], &hw.a_log);
         let dt_bias = f32s(&[hv], &hw.dt_bias);
@@ -915,10 +922,8 @@ mod tests {
         let layer = Qwen3GatedDeltaNet {
             weights: LinearAttentionWeights {
                 input_norm: view(&input_norm),
-                in_proj_qkv: Weight::Float(view(&qkv_w)),
-                in_proj_z: Weight::Float(view(&z_w)),
-                in_proj_a: Weight::Float(view(&a_w)),
-                in_proj_b: Weight::Float(view(&b_w)),
+                in_proj_qkvz: Weight::Float(view(&qkvz_w)),
+                in_proj_ba: Weight::Float(view(&ba_w)),
                 conv1d: view(&conv1d),
                 a_log: view(&a_log),
                 dt_bias: view(&dt_bias),
@@ -932,12 +937,16 @@ mod tests {
         let slots_host = [0i32];
         let linear_in = LinearAttnInputs { slots_host: &slots_host, slots: slots.ptr(), pool_size: 1, layers: &states };
 
-        // Two forwards over the same request — a 3-token prefill, then the last
-        // token as a continuation — so the second only matches the oracle's
-        // unbroken scan if both pools carried the state across.
-        let exec = Executor::new(ctx.clone(), stream.clone());
+        // Three forwards over the same request — a one-token step from the zeroed
+        // state (the decode kernel), a two-token continuation (the prefill scan
+        // seeded from the pools), then one more step (decode again) — so the
+        // pieces only match the oracle's unbroken scan if both kernels read and
+        // write the pools the same way.
+        let mut exec = Executor::new(ctx.clone(), stream.clone());
+        let counter = Arc::new(OpCounter::default());
+        exec.add_post_hook(counter.clone());
         let mut got = Vec::with_capacity(T * h);
-        for (start, len) in [(0, T - 1), (T - 1, 1)] {
+        for (start, len) in [(0, 1), (1, T - 2), (T - 1, 1)] {
             let rows = input.as_ref().slice(0, DimRange { start, end: start + len });
             let pos = positions.as_ref().slice(0, DimRange { start, end: start + len });
             let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<Option<Vec<f32>>> {
@@ -963,6 +972,12 @@ mod tests {
             let frame = arena.frame();
             let cx = Ctx { exec: &exec, spec, comm: None, capabilities: ctx.capabilities() };
             got.extend(forward(&frame, &cx).expect("GDN layer runs").expect("real pass downloads"));
+        }
+        {
+            let ops = counter.0.lock().unwrap();
+            for op in ["gated_delta_decode", "gated_delta_prefill", "gdn_gating"] {
+                assert!(ops.contains(&op), "the chunks exercised `{op}`: {ops:?}");
+            }
         }
 
         assert_close("layer output", &got, &want.out, 2e-2);

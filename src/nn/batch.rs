@@ -18,7 +18,7 @@
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
-use super::{Ctx, Inputs, KvMeta, LinearAttnInputs, PrefillPlan};
+use super::{Ctx, Inputs, KvCacheInputs, KvMeta, LinearAttnInputs, PrefillPlan};
 
 // Only the test-gated stub constructor needs these; `with_inputs` and the
 // fields do not.
@@ -38,6 +38,9 @@ pub struct ForwardBatch<'f> {
     /// The linear-attention state binding, for a model with Gated DeltaNet
     /// layers (see [`Self::with_linear`]); `None` otherwise.
     linear: Option<LinearAttnInputs<'f>>,
+    /// The paged KV-cache binding (see [`Self::with_kv`]); `None` runs
+    /// attention over the forward's own `k`/`v` only.
+    kv_cache: Option<KvCacheInputs<'f>>,
 }
 
 impl<'f> ForwardBatch<'f> {
@@ -58,7 +61,23 @@ impl<'f> ForwardBatch<'f> {
     ) -> Result<Self> {
         let kv = KvMeta::stub_single_request(frame, cx.exec, tokens, cfg.page_size)?;
         let plan = PrefillPlan::stub_single_shape(frame, cx.exec, cfg, cx.spec, &kv.ragged(), tokens)?;
-        Ok(Self { positions, kv, plan, linear: None })
+        Ok(Self::new(positions, kv, plan))
+    }
+
+    /// Compose a batch from its already-staged parts: the `[tokens]` positions,
+    /// the ragged metadata ([`KvMeta::from_tables`]) and the plan prepared for
+    /// it ([`PrefillPlan::new`]). Neither state binding is attached; add them
+    /// with [`Self::with_linear`] / [`Self::with_kv`].
+    pub fn new(positions: TensorRef<'f>, kv: KvMeta<'f>, plan: PrefillPlan<'f>) -> Self {
+        Self { positions, kv, plan, linear: None, kv_cache: None }
+    }
+
+    /// Bind the paged KV cache this forward's full-attention layers append to
+    /// and attend over. Like the linear state, the caches belong to the
+    /// [`KvCacheManager`](crate::kv_cache::KvCacheManager) and are only lent.
+    pub fn with_kv(mut self, kv: KvCacheInputs<'f>) -> Self {
+        self.kv_cache = Some(kv);
+        self
     }
 
     /// Bind the linear-attention state (slot table + per-layer pools) this
@@ -82,6 +101,7 @@ impl<'f> ForwardBatch<'f> {
             prefill_shape: self.plan.shape(),
             prefill: &prepared,
             linear: self.linear,
+            kv: self.kv_cache,
         })
     }
 }
