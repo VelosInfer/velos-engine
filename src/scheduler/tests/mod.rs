@@ -1,0 +1,620 @@
+//! SchedulerCore 同步、关投机闭环的单元测试。
+
+mod fakes;
+
+use std::{
+    num::NonZeroUsize,
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Sender},
+    },
+    thread,
+    time::Duration,
+};
+
+use fakes::{CacheState, FakeCache, FakeWorker, WorkerState, token_for};
+
+use super::{
+    FcfsPolicy, FinishReason, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent,
+    SchedulingPolicy, StepStats,
+    policy::{Budget, PolicyInput, SchedulingDecision},
+    types::{
+        CacheNamespace, GenerationRequest, InterfaceResult, PromptInput, RequestId, SamplingParams,
+        TokenId,
+    },
+    worker::DecodeMode,
+};
+
+type CmdHook = Box<dyn FnMut(usize, &Sender<SchedulerCommand>) + Send>;
+
+struct Setup {
+    alignment: usize,
+    capacity: usize,
+    budget: Budget,
+    config: SchedulerConfig,
+    fail_wait_at: Option<usize>,
+    fail_lookup: Vec<RequestId>,
+    /// 每次 wait 时以批次序号调用，可在执行期间发送命令。
+    hook: Option<CmdHook>,
+    /// 包一层策略（例如把选择改成投机）。
+    wrap_policy: Option<fn(FcfsPolicy) -> Box<dyn SchedulingPolicy>>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            alignment: 4,
+            capacity: 1 << 20,
+            budget: Budget {
+                total_tokens: 64,
+                prefill_tokens: 64,
+                decode_tokens: 64,
+                max_requests: 8,
+            },
+            config: SchedulerConfig::default(),
+            fail_wait_at: None,
+            fail_lookup: Vec::new(),
+            hook: None,
+            wrap_policy: None,
+        }
+    }
+}
+
+struct Outcome {
+    result: RunResult,
+    events: Vec<SchedulerEvent>,
+    cache: Arc<Mutex<CacheState>>,
+    worker: Arc<Mutex<WorkerState>>,
+}
+
+/// `run` 的返回值；按引用断言，不移出 Outcome。
+struct RunResult(InterfaceResult<()>);
+
+impl RunResult {
+    fn unwrap(&self) {
+        if let Err(e) = &self.0 {
+            panic!("run failed: {e}");
+        }
+    }
+
+    fn is_err(&self) -> bool {
+        self.0.is_err()
+    }
+}
+
+impl Outcome {
+    fn tokens(&self, id: u64) -> Vec<TokenId> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                SchedulerEvent::Token {
+                    request_id,
+                    token_id,
+                    ..
+                } if request_id.0 == id => Some(*token_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish(&self, id: u64) -> Option<FinishReason> {
+        self.events.iter().find_map(|e| match e {
+            SchedulerEvent::Finished { request_id, reason } if request_id.0 == id => {
+                Some(reason.clone())
+            }
+            _ => None,
+        })
+    }
+
+    fn stats(&self) -> Vec<StepStats> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                SchedulerEvent::StepStats(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rejected(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| matches!(e, SchedulerEvent::CommandRejected { .. }))
+            .count()
+    }
+
+    /// Worker 收到的各批 (request, range, sample)。
+    fn batches(&self) -> Vec<Vec<(u64, std::ops::Range<usize>, bool)>> {
+        self.worker
+            .lock()
+            .unwrap()
+            .batches
+            .iter()
+            .map(|b| b.iter().map(|(id, r, s)| (id.0, r.clone(), *s)).collect())
+            .collect()
+    }
+}
+
+/// 先排入 `commands`，在执行线程运行 Core；收到 `finished` 个 Finished 后发送 Shutdown。
+fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Outcome {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    for c in commands {
+        cmd_tx.send(c).unwrap();
+    }
+    let cache = Arc::new(Mutex::new(CacheState {
+        alignment: setup.alignment,
+        capacity: setup.capacity,
+        fail_lookup: setup.fail_lookup.iter().copied().collect(),
+        ..CacheState::default()
+    }));
+    let worker = Arc::new(Mutex::new(WorkerState {
+        fail_wait_at: setup.fail_wait_at,
+        ..WorkerState::default()
+    }));
+    let hook = setup.hook.take().map(|mut h| {
+        let tx = cmd_tx.clone();
+        Box::new(move |seq| h(seq, &tx)) as fakes::Hook
+    });
+    let (c, w, budget, config, wrap) = (
+        cache.clone(),
+        worker.clone(),
+        setup.budget,
+        setup.config,
+        setup.wrap_policy,
+    );
+    let handle = thread::spawn(move || {
+        let fcfs = FcfsPolicy::new(budget);
+        let policy = match wrap {
+            Some(f) => f(fcfs),
+            None => Box::new(fcfs),
+        };
+        let mut core = SchedulerCore::new(
+            config,
+            Box::new(FakeCache(c)),
+            Box::new(FakeWorker { state: w, hook }),
+            policy,
+        )?;
+        core.run(cmd_rx, ev_tx)
+    });
+
+    let mut events = Vec::new();
+    let mut seen = 0;
+    loop {
+        match ev_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(e) => {
+                if matches!(e, SchedulerEvent::Finished { .. }) {
+                    seen += 1;
+                    if seen == finished {
+                        let _ = cmd_tx.send(SchedulerCommand::Shutdown);
+                    }
+                }
+                events.push(e);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("scheduler hung; events: {events:?}"),
+        }
+    }
+    let result = RunResult(handle.join().unwrap());
+    Outcome {
+        result,
+        events,
+        cache,
+        worker,
+    }
+}
+
+fn params(stop: &[TokenId], logprobs: Option<usize>) -> Arc<SamplingParams> {
+    Arc::new(SamplingParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        seed: 0,
+        stop_token_ids: stop.into(),
+        logprobs,
+    })
+}
+
+fn submit_with(
+    id: u64,
+    prompt: Vec<TokenId>,
+    max_new: usize,
+    ns: &str,
+    p: Arc<SamplingParams>,
+) -> SchedulerCommand {
+    SchedulerCommand::Submit(GenerationRequest {
+        request_id: RequestId(id),
+        namespace: CacheNamespace(ns.into()),
+        prompt: PromptInput::Ready(prompt),
+        max_new_tokens: max_new,
+        sampling: p,
+    })
+}
+
+fn submit(id: u64, prompt_len: usize, max_new: usize) -> SchedulerCommand {
+    // 按 ID 区分 prompt，避免不同请求意外命中共享前缀。
+    let base = id as TokenId * 100;
+    let prompt = (0..prompt_len as TokenId).map(|t| base + t).collect();
+    submit_with(id, prompt, max_new, "m", params(&[], None))
+}
+
+fn outputs(id: u64, n: usize) -> Vec<TokenId> {
+    (0..n).map(|i| token_for(RequestId(id), i)).collect()
+}
+
+#[test]
+fn generates_until_length() {
+    let o = run(Setup::default(), vec![submit(1, 5, 3)], 1);
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 3));
+    assert_eq!(o.finish(1), Some(FinishReason::Length));
+    assert_eq!(
+        o.batches(),
+        vec![
+            vec![(1, 0..5, true)],
+            vec![(1, 5..6, true)],
+            vec![(1, 6..7, true)]
+        ]
+    );
+    let stats = o.stats();
+    assert_eq!(stats.len(), 3);
+    assert_eq!((stats[0].prefill_tokens, stats[0].decode_tokens), (5, 0));
+    assert_eq!((stats[1].prefill_tokens, stats[1].decode_tokens), (0, 1));
+    assert_eq!(
+        (
+            stats[0].lookups,
+            stats[0].batch_requests,
+            stats[0].accepted_tokens
+        ),
+        (1, 1, 1)
+    );
+    // 结束时 Cache 与 Worker 都被 release。
+    assert!(o.cache.lock().unwrap().releases.contains(&RequestId(1)));
+    assert!(o.worker.lock().unwrap().releases.contains(&RequestId(1)));
+}
+
+#[test]
+fn stop_token_ends_request_and_is_published() {
+    let stop = token_for(RequestId(1), 1);
+    let o = run(
+        Setup::default(),
+        vec![submit_with(
+            1,
+            vec![1, 2, 3],
+            10,
+            "m",
+            params(&[stop], None),
+        )],
+        1,
+    );
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 2));
+    assert_eq!(o.finish(1), Some(FinishReason::StopToken));
+}
+
+#[test]
+fn chunked_prefill_aligns_intermediate_chunks() {
+    let setup = Setup {
+        budget: Budget {
+            total_tokens: 64,
+            prefill_tokens: 6,
+            decode_tokens: 64,
+            max_requests: 8,
+        },
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 13, 1)], 1);
+    o.result.unwrap();
+    // prefill 预算 6 按对齐 4 截成 4；尾段 [8, 13) 离格并采样。
+    assert_eq!(
+        o.batches(),
+        vec![
+            vec![(1, 0..4, false)],
+            vec![(1, 4..8, false)],
+            vec![(1, 8..13, true)]
+        ]
+    );
+    assert_eq!(o.tokens(1), outputs(1, 1));
+    // 不采样的 chunk 也发 StepStats，但没有 Token。
+    assert_eq!(
+        o.stats()
+            .iter()
+            .map(|s| s.accepted_tokens)
+            .collect::<Vec<_>>(),
+        [0, 0, 1]
+    );
+}
+
+#[test]
+fn running_first_then_fcfs_admission_within_budget() {
+    let setup = Setup {
+        budget: Budget {
+            total_tokens: 6,
+            prefill_tokens: 8,
+            decode_tokens: 8,
+            max_requests: 8,
+        },
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 6, 2), submit(2, 6, 2)], 2);
+    o.result.unwrap();
+    let b = o.batches();
+    // 第一批：1 整段 prefill 用尽 total，不再 lookup 2。
+    assert_eq!(b[0], vec![(1, 0..6, true)]);
+    assert_eq!(o.stats()[0].lookups, 1);
+    // 第二批：running 的 1 先 decode；2 剩 5 个预算，中间边界对齐到 4。
+    assert_eq!(b[1], vec![(1, 6..7, true), (2, 0..4, false)]);
+    assert_eq!(o.tokens(1), outputs(1, 2));
+    assert_eq!(o.tokens(2), outputs(2, 2));
+    assert_eq!(o.stats()[1].lookups, 2);
+}
+
+#[test]
+fn prefix_reuse_skips_cached_aligned_prefix() {
+    let prompt: Vec<TokenId> = (1..=8).collect();
+    let p = prompt.clone();
+    let setup = Setup {
+        hook: Some(Box::new(move |seq, tx| {
+            if seq == 0 {
+                tx.send(submit_with(2, p.clone(), 1, "m", params(&[], None)))
+                    .unwrap();
+                tx.send(submit_with(3, p.clone(), 1, "other", params(&[], None)))
+                    .unwrap();
+            }
+        })),
+        ..Setup::default()
+    };
+    let o = run(
+        setup,
+        vec![submit_with(1, prompt, 1, "m", params(&[], None))],
+        3,
+    );
+    o.result.unwrap();
+    let b = o.batches();
+    assert_eq!(b[0], vec![(1, 0..8, true)]);
+    // 上限 known - 1 = 7，对齐后复用 4；不同 namespace 不命中。
+    assert_eq!(b[1], vec![(2, 4..8, true), (3, 0..8, true)]);
+}
+
+#[test]
+fn preemption_recomputes_and_keeps_output_sequence() {
+    let setup = Setup {
+        capacity: 13,
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 6, 4), submit(2, 6, 4)], 2);
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 4));
+    assert_eq!(o.tokens(2), outputs(2, 4));
+    assert_eq!(o.finish(2), Some(FinishReason::Length));
+    let stats = o.stats();
+    assert!(stats.iter().map(|s| s.preemptions).sum::<usize>() >= 1);
+    // 2 被抢占后从复用的对齐前缀 4 开始，回放 prompt 尾部与已确认输出。
+    let resumed = o
+        .batches()
+        .into_iter()
+        .flatten()
+        .filter(|(id, r, _)| *id == 2 && r.start == 4)
+        .count();
+    assert_eq!(resumed, 1);
+}
+
+#[test]
+fn unsatisfiable_request_fails_alone() {
+    let setup = Setup {
+        capacity: 8,
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 20, 1), submit(2, 3, 1)], 2);
+    o.result.unwrap();
+    assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
+    assert!(o.tokens(1).is_empty());
+    assert_eq!(o.tokens(2), outputs(2, 1));
+}
+
+#[test]
+fn lookup_request_error_fails_only_that_request() {
+    let setup = Setup {
+        fail_lookup: vec![RequestId(1)],
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 2), submit(2, 4, 2)], 2);
+    o.result.unwrap();
+    assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
+    assert_eq!(o.tokens(2), outputs(2, 2));
+}
+
+#[test]
+fn worker_failure_aborts_and_fails_everyone() {
+    let setup = Setup {
+        fail_wait_at: Some(1),
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 5), submit(2, 4, 5)], usize::MAX);
+    assert!(o.result.is_err());
+    // 第一批的输出已发布；失败批次不发布任何 token。
+    assert_eq!(o.tokens(1), outputs(1, 1));
+    assert_eq!(o.cache.lock().unwrap().aborts, 1);
+    assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
+    assert!(matches!(o.finish(2), Some(FinishReason::Failed(_))));
+}
+
+#[test]
+fn cancel_takes_effect_at_batch_boundary() {
+    let setup = Setup {
+        hook: Some(Box::new(|seq, tx| {
+            if seq == 1 {
+                tx.send(SchedulerCommand::Cancel(RequestId(1))).unwrap();
+            }
+        })),
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 100)], 1);
+    o.result.unwrap();
+    // 第 1 批已在执行，其输出照常发布。
+    assert_eq!(o.tokens(1), outputs(1, 2));
+    assert_eq!(o.finish(1), Some(FinishReason::Cancelled));
+}
+
+#[test]
+fn shutdown_finishes_remaining_requests() {
+    let setup = Setup {
+        hook: Some(Box::new(|seq, tx| {
+            if seq == 0 {
+                tx.send(SchedulerCommand::Shutdown).unwrap();
+            }
+        })),
+        ..Setup::default()
+    };
+    let pending = SchedulerCommand::Submit(GenerationRequest {
+        request_id: RequestId(2),
+        namespace: CacheNamespace("m".into()),
+        prompt: PromptInput::Pending,
+        max_new_tokens: 1,
+        sampling: params(&[], None),
+    });
+    let o = run(setup, vec![submit(1, 4, 100), pending], 2);
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 1));
+    assert_eq!(o.finish(1), Some(FinishReason::Shutdown));
+    assert_eq!(o.finish(2), Some(FinishReason::Shutdown));
+}
+
+#[test]
+fn pending_prompt_waits_for_provide_prompt() {
+    let pending = SchedulerCommand::Submit(GenerationRequest {
+        request_id: RequestId(1),
+        namespace: CacheNamespace("m".into()),
+        prompt: PromptInput::Pending,
+        max_new_tokens: 2,
+        sampling: params(&[], None),
+    });
+    let provide = SchedulerCommand::ProvidePrompt {
+        request_id: RequestId(1),
+        token_ids: vec![5, 6, 7],
+    };
+    let o = run(Setup::default(), vec![pending, provide], 1);
+    o.result.unwrap();
+    assert_eq!(o.batches()[0], vec![(1, 0..3, true)]);
+    assert_eq!(o.tokens(1), outputs(1, 2));
+}
+
+#[test]
+fn invalid_commands_are_rejected() {
+    let commands = vec![
+        submit(1, 0, 1),
+        submit(2, 3, 0),
+        submit(3, 3, 1),
+        submit(3, 3, 1),
+        SchedulerCommand::ProvidePrompt {
+            request_id: RequestId(3),
+            token_ids: vec![1],
+        },
+        SchedulerCommand::ProvidePrompt {
+            request_id: RequestId(9),
+            token_ids: vec![1],
+        },
+        submit_with(
+            4,
+            vec![1],
+            1,
+            "m",
+            Arc::new(SamplingParams {
+                top_p: 0.0,
+                ..(*params(&[], None)).clone()
+            }),
+        ),
+        SchedulerCommand::Cancel(RequestId(42)),
+    ];
+    let o = run(Setup::default(), commands, 1);
+    o.result.unwrap();
+    assert_eq!(o.rejected(), 6);
+    assert_eq!(o.tokens(3), outputs(3, 1));
+}
+
+#[test]
+fn logprobs_follow_tokens_when_requested() {
+    let o = run(
+        Setup::default(),
+        vec![submit_with(1, vec![1, 2], 2, "m", params(&[], Some(1)))],
+        1,
+    );
+    o.result.unwrap();
+    let with_logprobs = o
+        .events
+        .iter()
+        .filter(
+            |e| matches!(e, SchedulerEvent::Token { logprobs: Some(l), .. } if l.top.len() == 1),
+        )
+        .count();
+    assert_eq!(with_logprobs, 2);
+}
+
+/// 把 FCFS 的每个选择都改成投机，验证开关关闭时 Worker 只收到 Normal。
+struct AlwaysSpeculative(FcfsPolicy);
+
+impl SchedulingPolicy for AlwaysSpeculative {
+    fn decide(&mut self, input: PolicyInput<'_>) -> SchedulingDecision {
+        assert_eq!(input.max_draft_tokens, 0, "speculation is switched off");
+        match self.0.decide(input) {
+            SchedulingDecision::Run {
+                mut selections,
+                budget,
+            } => {
+                for s in &mut selections {
+                    s.decode_mode = DecodeMode::Speculative {
+                        max_draft_tokens: 4,
+                    };
+                }
+                SchedulingDecision::Run { selections, budget }
+            }
+            d => d,
+        }
+    }
+}
+
+#[test]
+fn speculative_selections_run_as_normal_when_switched_off() {
+    let setup = Setup {
+        wrap_policy: Some(|p| Box::new(AlwaysSpeculative(p))),
+        ..Setup::default()
+    };
+    // FakeWorker 断言每个采样项都是 Normal。
+    let o = run(setup, vec![submit(1, 3, 3)], 1);
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 3));
+}
+
+#[test]
+fn unimplemented_modes_are_rejected_at_construction() {
+    let build = |config| {
+        let cache = Arc::new(Mutex::new(CacheState {
+            alignment: 1,
+            ..CacheState::default()
+        }));
+        SchedulerCore::new(
+            config,
+            Box::new(FakeCache(cache)),
+            Box::new(FakeWorker {
+                state: Arc::default(),
+                hook: None,
+            }),
+            Box::new(FcfsPolicy::new(Setup::default().budget)),
+        )
+        .map(|_| ())
+    };
+    assert!(build(SchedulerConfig::default()).is_ok());
+    assert!(
+        build(SchedulerConfig {
+            speculative: true,
+            ..SchedulerConfig::default()
+        })
+        .is_err()
+    );
+    assert!(
+        build(SchedulerConfig {
+            max_inflight_batches: NonZeroUsize::new(2).unwrap(),
+            ..SchedulerConfig::default()
+        })
+        .is_err()
+    );
+}

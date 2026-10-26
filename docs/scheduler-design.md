@@ -1,7 +1,7 @@
 # 简化版 Scheduler 接口设计（Rust 初版）
 
-本文是本版代码的接口依据。当前交付只有 Rust 类型和 trait 声明，尚未实现调度循环、
-调度策略、缓存后端或模型执行。
+本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9）；
+异步流水线、投机路径、缓存后端和模型执行适配器尚未实现。
 KV 接口已按 `velos-engine` 的 `KvCacheManager` 接缝对齐。
 调度模块位于 `src/scheduler/`，只依赖标准库，不依赖 `kv_cache`、`nn` 或 HAL。
 
@@ -55,7 +55,7 @@ blocked:   VecDeque<RequestId>   // 等待 Engine 提供 prompt
 inflight:  VecDeque<InFlightBatch>  // 已 launch 未 wait，按 launch 顺序；长度 ≤ max_inflight_batches
 ```
 
-这些是未来实现的内部结构，不作为公共 Rust 类型暴露。每个非终态请求恰好在
+这些是 Core 的私有结构（前四项已在 `request.rs` 实现，`inflight` 随异步模式加入），不作为公共 Rust 类型暴露。每个非终态请求恰好在
 admission / running / blocked 之一；`inflight` 记录批次而非请求，同一 running 请求
 可以出现在多个在途批次中（异步模式）。`InFlightBatch` 保存 Worker 的 `InFlight`、
 ContextCacheManager 的 `CacheReservation`、本批各项规划时的元数据（请求、乐观坐标、`pending_inputs`）。
@@ -90,7 +90,7 @@ KV 覆盖由 ContextCacheManager 查询，Scheduler 不维护另一套物理容�
 
 ## 3. Engine ↔ Scheduler
 
-对应代码：`src/scheduler/scheduler_core.rs`、`src/scheduler/types.rs`。
+对应代码：`src/scheduler/scheduler_core/mod.rs`、`src/scheduler/types.rs`。
 
 ### 3.1 创建与运行
 
@@ -99,12 +99,14 @@ KV 覆盖由 ContextCacheManager 查询，Scheduler 不维护另一套物理容�
 - `prefill_chunk_alignment > 0`；
 - `config.max_inflight_batches > 1` 时要求 `WorkerCapabilities::chained_inputs`。
 
-`SchedulerConfig` 目前只有 `max_inflight_batches: NonZeroUsize`，默认 1（同步）。
-它是 Core 的运行模式开关，不是调度策略参数；Budget 仍由策略持有。
+`SchedulerConfig` 有 `max_inflight_batches: NonZeroUsize`（默认 1，同步）与
+`speculative: bool`（默认 false）。二者是 Core 的运行模式开关，不是调度策略参数；
+Budget 仍由策略持有。`speculative = false` 时不论 Worker 能力如何都只做普通执行。
 `SchedulerCore` 是具体结构体而非 trait：只有一个实现，trait 带构造函数没有收益。
-请求表与队列为私有字段，随调度循环实现时加入；当前 `run` 直接返回 Err。
+请求表与队列为私有字段；尚未实现的模式在 `new` 中拒绝（§9）。
 策略通过 `Box<dyn SchedulingPolicy>` 注入，无需 registry、factory 或多种子策略。
-Core 读取 `WorkerExecutor::capabilities()`，将投机深度上限交给策略；0 表示仅普通执行。
+Core 在 `speculative` 开启时读取 `WorkerExecutor::capabilities()`，将投机深度上限交给策略；
+关闭或为 0 表示仅普通执行。
 具体策略对象自己保存 Budget 配置；Scheduler 不通过 `SchedulerConfig` 或 `PolicyInput`
 传入 Budget。策略返回的 Run 决定包含本批有效 Budget，Core 只负责校验它的正值、溢出、
 对齐、Worker 能力和实际执行扣账，不替策略选择预算。
@@ -419,7 +421,7 @@ Run 最终必须能生成非空批次；存在可执行（`schedulable`）候选
 
 未来默认策略先采用 running 优先 + admission FCFS（被抢占请求在 admission 队首）+ chunked prefill。
 发生容量不足时优先暂缓新准入、尝试已有 running；必要时选择 running 尾部进行抢占。
-此策略当前只规定行为，不提供具体实现。
+该策略已实现为 `FcfsPolicy`（`src/scheduler/fcfs.rs`），目前只产生 Normal。
 
 ### 5.1 候选准备与扫描约束
 
@@ -651,7 +653,7 @@ token（设备上）、实际接受数、投机时的下一批草稿。launch �
 
 ## 8. Scheduler 内部循环与失败处理
 
-以下是未来实现顺序，不是 Engine 接口。同步与异步共用同一个循环，差别只在在途上限：
+以下是主循环顺序（同步部分已实现于 `scheduler_core/core_loop.rs` / `scheduler_core/step.rs`），不是 Engine 接口。同步与异步共用同一个循环，差别只在在途上限：
 
 ```text
 loop {
@@ -725,18 +727,46 @@ loop {
 
 ## 9. 本次交付与后续实现
 
-`src/scheduler/` 包含五个接口模块：`types`、`scheduler_core`、`policy`、`cache`、`worker`。
-`SchedulerCore` 是具体结构体，`new` 校验依赖约束与运行模式，`run` 尚未实现、直接返回 Err。
-没有默认策略、假 Worker、假 Cache 或算法实现。
-接口的编译通过只证明声明一致，不表示上述运行合同已经实现或验证。
+`src/scheduler/` 包含五个接口模块：`types`、`scheduler_core`、`policy`、`cache`、`worker`，
+以及第 1 步的实现：
+
+| 文件 | 内容 |
+| --- | --- |
+| `fcfs.rs` | `FcfsPolicy`：running 优先 + admission FCFS + chunked prefill，容量不足时抢占 running 尾部；只产生 Normal |
+| `budget.rs` | 本批剩余预算、已知范围截短与对齐（§4.3、§5），Core 与策略共用 |
+| `candidates.rs` | Core 的 `CandidateSource`：按需 lookup，记录请求级 / 后端级错误与统计 |
+| `request.rs` | 请求表与三个队列 |
+| `scheduler_core/core_loop.rs` | 命令处理、结束 / 关闭 / 失败清理（`scheduler_core` 的子模块，直接访问 `SchedulerCore` 私有字段） |
+| `scheduler_core/step.rs` | 一批的规划 → reserve → launch → wait → 校验 → commit → 发布 |
+| `tests/` | 内存假 Cache / 确定性假 Worker 及闭环测试 |
+
+**当前只实现同步、关投机的路径。** `SchedulerConfig` 有两个开关：
+
+| 开关 | 默认 | 关闭 / 默认时的行为 | 开启 |
+| --- | --- | --- | --- |
+| `speculative` | false | 策略收到的 `max_draft_tokens` 恒为 0；策略若仍返回 `Speculative`，Core 一律按 Normal 规划，Worker 只收到 Normal 项；与 Worker 是否支持投机无关 | 未实现，`new` 返回 Err |
+| `max_inflight_batches` | 1 | 同步：launch 后立即 wait | ≥ 2 未实现，`new` 返回 Err |
+
+未实现的模式在构造时拒绝而非静默降级，避免调用方误以为已生效。
+实现与接口合同的差异（均为合同允许的简化）：
+
+- Core 对单步内的重新规划轮次设了上限，只用于发现违反 §8.1 的策略或 Cache，超限按 Core 级错误处理。
+- reserve 返回 NoCapacity、且本批只有该请求、running 中也没有其他可抢占请求时，按 §8.1 最后一条视为 Unsatisfiable。
+- `capacity_blocked` 在该请求成功执行或任一请求 release 后清空。
+
+测试覆盖：生成到长度 / stop、分块 prefill 对齐、running 优先与按需 lookup、前缀复用与 namespace
+隔离、抢占重算后输出连续、Unsatisfiable、lookup 请求级错误、Worker 失败 abort、取消与关闭、
+Pending prompt、非法命令、logprobs、投机开关关闭时的降级，以及未实现模式的构造拒绝。
+假 Cache / Worker 只验证调度逻辑，不代表真实 `KvCacheManager` 适配器与模型执行已接入。
 velos-engine 的 `KvCacheManager` / Pool 目前同样是接口骨架；页表只读视图、生产 ForwardBatch
 构造和持久 KV 读写路径仍需后续接入，详见 Engine 对接说明。
 
 实现顺序：
 
-1. 同步闭环（`max_inflight_batches = 1`）：分块 prefill、普通 decode、前缀复用、取消、
-   容量不足及抢占重算。
-2. Worker 内部 draft + verify：全拒绝、部分接受、全接受、stop 截断和投机后页表裁尾。
+1. 同步闭环（`max_inflight_batches = 1`，`speculative = false`）：分块 prefill、普通 decode、
+   前缀复用、取消、容量不足及抢占重算。**已实现。**
+2. 打开 `speculative`：Core 的投机深度限制与扣账、投机报告校验；全拒绝、部分接受、全接受、
+   stop 截断和投机后页表裁尾。
 3. 异步流水线（`max_inflight_batches = 2`，`optimistic_positions = false`）：在途 Normal decode
    与 discarded 处理；投机请求自动退回逐批同步。用 `StepStats` 的三段耗时评估收益。
 4. 异步 + 乐观投机（`optimistic_positions = true`）：先在 velos-kernel 确认 attention 支持
