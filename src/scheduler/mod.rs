@@ -7,13 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 pub mod cache;
+mod candidates;
+pub mod fcfs;
 pub mod policy;
+mod request;
 pub mod scheduler_core;
+#[cfg(test)]
+mod tests;
 pub mod types;
 pub mod worker;
 
 pub use cache::{ContextCacheManager, LookupError};
+pub use fcfs::FcfsPolicy;
 pub use policy::{CandidateSource, SchedulingPolicy};
 pub use scheduler_core::*;
 pub use types::PendingTokens;

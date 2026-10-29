@@ -1,4 +1,11 @@
 //! Scheduler 拥有请求表、三个队列、在途批次队列和执行循环；Engine 不调用 step。
+//!
+//! 主循环拆在两个子模块里，作为子模块它们可以直接访问 [`SchedulerCore`] 的私有字段：
+//! - `core_loop`：命令处理、请求结束与失败清理；
+//! - `step`：一个批次的规划、执行与提交。
+
+mod core_loop;
+mod step;
 
 use std::{
     num::NonZeroUsize,
@@ -9,6 +16,7 @@ use std::{
 use super::{
     cache::ContextCacheManager,
     policy::SchedulingPolicy,
+    request::CoreState,
     types::{GenerationRequest, InterfaceResult, RequestId, TokenId, TokenLogprobs},
     worker::WorkerExecutor,
 };
@@ -20,13 +28,21 @@ pub struct SchedulerConfig {
     /// - 1：同步。launch 后立即 wait，行为与逐批执行完全一致，所有在途相关字段为空。
     /// - ≥ 2：异步流水线。wait 前一批时已规划并 launch 下一批，用 CPU 调度开销
     ///   覆盖 GPU 执行时间；要求 `WorkerCapabilities::chained_inputs`。
+    ///   尚未实现，`new` 对 ≥ 2 返回 Err。
     pub max_inflight_batches: NonZeroUsize,
+    /// 投机解码开关，默认关闭。
+    /// - 关闭：Core 交给策略的 `max_draft_tokens` 恒为 0，策略返回的 `Speculative`
+    ///   一律降为 Normal，Worker 只收到 Normal 项；与 Worker 是否支持投机无关。
+    /// - 开启：Core 把 `WorkerCapabilities::max_draft_tokens` 交给策略并下发投机项。
+    ///   投机路径尚未实现，`new` 对开启返回 Err。
+    pub speculative: bool,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
             max_inflight_batches: NonZeroUsize::MIN,
+            speculative: false,
         }
     }
 }
@@ -122,21 +138,21 @@ pub enum SchedulerEvent {
 /// 依赖在执行线程创建；不要求 Engine 的 Model / Module 实现 Send。
 /// runtime 生命周期允许 Worker 持有 Model<'runtime> 的权重借用。
 ///
-/// 只有这一个实现，因此是具体类型而非 trait。请求表、三个队列与在途批次队列为私有状态，
-/// 随调度循环实现时加入（见 `docs/scheduler-design.md` §2、§8）。
-// 调度循环实现前，依赖字段只被构造、尚未读取。
-#[allow(dead_code)]
+/// 只有这一个实现，因此是具体类型而非 trait。请求表与三个队列为私有状态
+/// （见 `docs/scheduler-design.md` §2、§8）；当前只实现同步、关投机的循环。
 pub struct SchedulerCore<'runtime> {
     config: SchedulerConfig,
     cache: Box<dyn ContextCacheManager + 'runtime>,
     worker: Box<dyn WorkerExecutor + 'runtime>,
     policy: Box<dyn SchedulingPolicy + 'runtime>,
+    state: CoreState,
 }
 
 impl<'runtime> SchedulerCore<'runtime> {
     /// 校验依赖给出的静态约束，不合法时返回 Err：
     /// - prefill 对齐大于零；
-    /// - 异步模式要求 Worker 支持 `chained_inputs`。
+    /// - 异步模式要求 Worker 支持 `chained_inputs`；
+    /// - 尚未实现的模式（异步流水线、投机开关打开）直接拒绝。
     pub fn new(
         config: SchedulerConfig,
         cache: Box<dyn ContextCacheManager + 'runtime>,
@@ -151,11 +167,18 @@ impl<'runtime> SchedulerCore<'runtime> {
                 "max_inflight_batches > 1 requires WorkerCapabilities::chained_inputs".into(),
             );
         }
+        if config.is_async() {
+            return Err("async pipeline (max_inflight_batches > 1) is not implemented yet".into());
+        }
+        if config.speculative {
+            return Err("speculative decoding is not implemented yet; keep SchedulerConfig::speculative = false".into());
+        }
         Ok(Self {
             config,
             cache,
             worker,
             policy,
+            state: CoreState::default(),
         })
     }
 
@@ -163,13 +186,16 @@ impl<'runtime> SchedulerCore<'runtime> {
     /// run 自己完成 lookup -> 策略 -> reserve -> launch -> wait -> commit -> 输出。
     /// 命令通道关闭等同 Shutdown；没有在途批次且无可执行工作时阻塞等待命令，不忙轮询。
     ///
-    /// 调度循环尚未实现，当前直接返回 Err，不 panic。
+    /// 返回 Err 前尽力 release 全部活跃请求，并为清理成功者发送 `Finished { Failed }`。
     pub fn run(
         &mut self,
         commands: Receiver<SchedulerCommand>,
         events: Sender<SchedulerEvent>,
     ) -> InterfaceResult<()> {
-        drop((commands, events));
-        Err("SchedulerCore::run is not implemented yet (docs/scheduler-design.md §8)".into())
+        let result = self.run_loop(&commands, &events);
+        if let Err(e) = &result {
+            self.fail_all(&events, &e.to_string());
+        }
+        result
     }
 }
