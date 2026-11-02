@@ -15,9 +15,9 @@ use std::{
 use fakes::{CacheState, FakeCache, FakeWorker, WorkerState, token_for};
 
 use super::{
-    FcfsPolicy, FinishReason, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent,
-    SchedulingPolicy, StepStats,
-    policy::{Budget, PolicyInput, SchedulingDecision},
+    BatchBuilder, FcfsPolicy, FinishReason, SchedulerCommand, SchedulerConfig, SchedulerCore,
+    SchedulerEvent, SchedulingPolicy, StepStats,
+    policy::{Budget, Candidate, ScheduleOutcome, WorkSelection},
     types::{
         CacheNamespace, GenerationRequest, InterfaceResult, PromptInput, RequestId, SamplingParams,
         TokenId,
@@ -33,11 +33,10 @@ struct Setup {
     budget: Budget,
     config: SchedulerConfig,
     fail_wait_at: Option<usize>,
-    fail_lookup: Vec<RequestId>,
     /// 每次 wait 时以批次序号调用，可在执行期间发送命令。
     hook: Option<CmdHook>,
-    /// 包一层策略（例如把选择改成投机）。
-    wrap_policy: Option<fn(FcfsPolicy) -> Box<dyn SchedulingPolicy>>,
+    /// 以 `budget` 构造策略，替换默认的 [`FcfsPolicy`]。
+    policy: Option<fn(Budget) -> Box<dyn SchedulingPolicy>>,
 }
 
 impl Default for Setup {
@@ -53,9 +52,8 @@ impl Default for Setup {
             },
             config: SchedulerConfig::default(),
             fail_wait_at: None,
-            fail_lookup: Vec::new(),
             hook: None,
-            wrap_policy: None,
+            policy: None,
         }
     }
 }
@@ -145,7 +143,6 @@ fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Ou
     let cache = Arc::new(Mutex::new(CacheState {
         alignment: setup.alignment,
         capacity: setup.capacity,
-        fail_lookup: setup.fail_lookup.iter().copied().collect(),
         ..CacheState::default()
     }));
     let worker = Arc::new(Mutex::new(WorkerState {
@@ -156,18 +153,17 @@ fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Ou
         let tx = cmd_tx.clone();
         Box::new(move |seq| h(seq, &tx)) as fakes::Hook
     });
-    let (c, w, budget, config, wrap) = (
+    let (c, w, budget, config, make_policy) = (
         cache.clone(),
         worker.clone(),
         setup.budget,
         setup.config,
-        setup.wrap_policy,
+        setup.policy,
     );
     let handle = thread::spawn(move || {
-        let fcfs = FcfsPolicy::new(budget);
-        let policy = match wrap {
-            Some(f) => f(fcfs),
-            None => Box::new(fcfs),
+        let policy = match make_policy {
+            Some(f) => f(budget),
+            None => Box::new(FcfsPolicy::new(budget)),
         };
         let mut core = SchedulerCore::new(
             config,
@@ -259,13 +255,11 @@ fn generates_until_length() {
     assert_eq!(stats.len(), 3);
     assert_eq!((stats[0].prefill_tokens, stats[0].decode_tokens), (5, 0));
     assert_eq!((stats[1].prefill_tokens, stats[1].decode_tokens), (0, 1));
+    assert_eq!((stats[0].batch_requests, stats[0].accepted_tokens), (1, 1));
+    // 只有准入时 lookup 一次；running 请求的起点来自 Core 记录的已计算数。
     assert_eq!(
-        (
-            stats[0].lookups,
-            stats[0].batch_requests,
-            stats[0].accepted_tokens
-        ),
-        (1, 1, 1)
+        stats.iter().map(|s| s.lookups).collect::<Vec<_>>(),
+        [1, 0, 0]
     );
     // 结束时 Cache 与 Worker 都被 release。
     assert!(o.cache.lock().unwrap().releases.contains(&RequestId(1)));
@@ -341,11 +335,61 @@ fn running_first_then_fcfs_admission_within_budget() {
     // 第一批：1 整段 prefill 用尽 total，不再 lookup 2。
     assert_eq!(b[0], vec![(1, 0..6, true)]);
     assert_eq!(o.stats()[0].lookups, 1);
-    // 第二批：running 的 1 先 decode；2 剩 5 个预算，中间边界对齐到 4。
+    // 第二批：running 的 1 先 decode（不 lookup）；2 剩 5 个预算，中间边界对齐到 4。
     assert_eq!(b[1], vec![(1, 6..7, true), (2, 0..4, false)]);
     assert_eq!(o.tokens(1), outputs(1, 2));
     assert_eq!(o.tokens(2), outputs(2, 2));
-    assert_eq!(o.stats()[1].lookups, 2);
+    assert_eq!(o.stats()[1].lookups, 1);
+}
+
+#[test]
+fn admission_stops_at_first_request_over_budget() {
+    let setup = Setup {
+        budget: Budget {
+            total_tokens: 64,
+            prefill_tokens: 6,
+            decode_tokens: 64,
+            max_requests: 8,
+        },
+        ..Setup::default()
+    };
+    let o = run(
+        setup,
+        vec![submit(1, 10, 1), submit(2, 10, 1), submit(3, 10, 1)],
+        3,
+    );
+    o.result.unwrap();
+    // 1 切出 [0, 4) 后 prefill 只剩 2，对齐后 2 截不出范围：停在 2，不再 lookup 3。
+    assert_eq!(o.batches()[0], vec![(1, 0..4, false)]);
+    assert_eq!(o.stats()[0].lookups, 2);
+    assert_eq!(o.stats()[0].candidates_visited, 2);
+    for id in 1..=3 {
+        assert_eq!(o.tokens(id), outputs(id, 1));
+    }
+}
+
+#[test]
+fn admission_waits_for_capacity_without_preemption() {
+    let setup = Setup {
+        capacity: 9,
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 3), submit(2, 6, 1)], 2);
+    o.result.unwrap();
+    let b = o.batches();
+    // 1 准入后 2 放不下：2 留在 admission 队首，等 1 结束释放容量，不抢占 running。
+    assert_eq!(b[0], vec![(1, 0..4, true)]);
+    assert_eq!(b[3], vec![(2, 0..6, true)]);
+    let stats = o.stats();
+    assert_eq!(stats.iter().map(|s| s.preemptions).sum::<usize>(), 0);
+    // 每批最多为 admission 队首 lookup 一次。
+    assert!(stats.iter().all(|s| s.lookups <= 2));
+    assert_eq!(
+        stats.iter().map(|s| s.lookups).collect::<Vec<_>>(),
+        [2, 1, 1, 1]
+    );
+    assert_eq!(o.tokens(1), outputs(1, 3));
+    assert_eq!(o.tokens(2), outputs(2, 1));
 }
 
 #[test]
@@ -412,19 +456,7 @@ fn unsatisfiable_request_fails_alone() {
 }
 
 #[test]
-fn lookup_request_error_fails_only_that_request() {
-    let setup = Setup {
-        fail_lookup: vec![RequestId(1)],
-        ..Setup::default()
-    };
-    let o = run(setup, vec![submit(1, 4, 2), submit(2, 4, 2)], 2);
-    o.result.unwrap();
-    assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
-    assert_eq!(o.tokens(2), outputs(2, 2));
-}
-
-#[test]
-fn worker_failure_aborts_and_fails_everyone() {
+fn worker_failure_fails_everyone() {
     let setup = Setup {
         fail_wait_at: Some(1),
         ..Setup::default()
@@ -433,9 +465,11 @@ fn worker_failure_aborts_and_fails_everyone() {
     assert!(o.result.is_err());
     // 第一批的输出已发布；失败批次不发布任何 token。
     assert_eq!(o.tokens(1), outputs(1, 1));
-    assert_eq!(o.cache.lock().unwrap().aborts, 1);
     assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
     assert!(matches!(o.finish(2), Some(FinishReason::Failed(_))));
+    // 没有批次级回滚：Core 级失败后逐请求 release。
+    let releases = &o.cache.lock().unwrap().releases;
+    assert!(releases.contains(&RequestId(1)) && releases.contains(&RequestId(2)));
 }
 
 #[test]
@@ -553,35 +587,210 @@ fn logprobs_follow_tokens_when_requested() {
 struct AlwaysSpeculative(FcfsPolicy);
 
 impl SchedulingPolicy for AlwaysSpeculative {
-    fn decide(&mut self, input: PolicyInput<'_>) -> SchedulingDecision {
-        assert_eq!(input.max_draft_tokens, 0, "speculation is switched off");
-        match self.0.decide(input) {
-            SchedulingDecision::Run {
-                mut selections,
-                budget,
-            } => {
-                for s in &mut selections {
-                    s.decode_mode = DecodeMode::Speculative {
-                        max_draft_tokens: 4,
-                    };
-                }
-                SchedulingDecision::Run { selections, budget }
-            }
-            d => d,
-        }
+    fn budget(&mut self) -> Budget {
+        self.0.budget()
+    }
+
+    fn schedule(&mut self, batch: &mut dyn BatchBuilder) {
+        assert_eq!(batch.max_draft_tokens(), 0, "speculation is switched off");
+        self.0.schedule(&mut Speculate(batch));
+    }
+}
+
+/// 转交给 Core 的构造器，只把选择的 decode_mode 改成投机。
+struct Speculate<'a>(&'a mut dyn BatchBuilder);
+
+impl BatchBuilder for Speculate<'_> {
+    fn has_room(&self) -> bool {
+        self.0.has_room()
+    }
+
+    fn max_draft_tokens(&self) -> usize {
+        self.0.max_draft_tokens()
+    }
+
+    fn next_running(&mut self) -> Option<Candidate> {
+        self.0.next_running()
+    }
+
+    fn next_admission(&mut self) -> Option<Candidate> {
+        self.0.next_admission()
+    }
+
+    fn schedule(&mut self, selection: WorkSelection) -> ScheduleOutcome {
+        self.0.schedule(WorkSelection {
+            decode_mode: DecodeMode::Speculative {
+                max_draft_tokens: 4,
+            },
+            ..selection
+        })
+    }
+
+    fn running_tail(&self) -> Option<RequestId> {
+        self.0.running_tail()
+    }
+
+    fn preempt(&mut self, request_id: RequestId) -> bool {
+        self.0.preempt(request_id)
     }
 }
 
 #[test]
 fn speculative_selections_run_as_normal_when_switched_off() {
     let setup = Setup {
-        wrap_policy: Some(|p| Box::new(AlwaysSpeculative(p))),
+        policy: Some(|b| Box::new(AlwaysSpeculative(FcfsPolicy::new(b)))),
         ..Setup::default()
     };
     // FakeWorker 断言每个采样项都是 Normal。
     let o = run(setup, vec![submit(1, 3, 3)], 1);
     o.result.unwrap();
     assert_eq!(o.tokens(1), outputs(1, 3));
+}
+
+/// 计算上限交给 Core 按剩余预算截短。
+fn select(request_id: RequestId) -> WorkSelection {
+    WorkSelection {
+        request_id,
+        max_tokens: usize::MAX,
+        decode_mode: DecodeMode::Normal,
+    }
+}
+
+/// 先准入、再跑 running；`preempt_for_admission` 时为放不下的 admission 请求抢占
+/// running 尾部。两个队列的先后与抢占时机都由策略决定，Core 不强制。
+struct AdmissionFirst {
+    budget: Budget,
+    preempt_for_admission: bool,
+}
+
+impl SchedulingPolicy for AdmissionFirst {
+    fn budget(&mut self) -> Budget {
+        self.budget
+    }
+
+    fn schedule(&mut self, batch: &mut dyn BatchBuilder) {
+        while batch.has_room() {
+            let Some(c) = batch.next_admission() else {
+                break;
+            };
+            while batch.schedule(select(c.request_id)) == ScheduleOutcome::NoCapacity {
+                let victim = batch.running_tail().filter(|_| self.preempt_for_admission);
+                let Some(victim) = victim else {
+                    break;
+                };
+                assert!(batch.preempt(victim));
+            }
+        }
+        // 本步准入的请求已在 running 尾部，next_running 不会再返回它们。
+        while batch.has_room() {
+            let Some(c) = batch.next_running() else {
+                break;
+            };
+            batch.schedule(select(c.request_id));
+        }
+    }
+}
+
+#[test]
+fn policy_may_admit_before_running() {
+    let setup = Setup {
+        budget: Budget {
+            total_tokens: 8,
+            prefill_tokens: 8,
+            decode_tokens: 8,
+            max_requests: 8,
+        },
+        hook: Some(Box::new(|seq, tx| {
+            if seq == 0 {
+                tx.send(submit(2, 6, 1)).unwrap();
+            }
+        })),
+        policy: Some(|budget| {
+            Box::new(AdmissionFirst {
+                budget,
+                preempt_for_admission: false,
+            })
+        }),
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 3)], 2);
+    o.result.unwrap();
+    let b = o.batches();
+    assert_eq!(b[0], vec![(1, 0..4, true)]);
+    // 2 先准入、用掉 6 个预算，running 的 1 再 decode；FCFS 会先 decode 1。
+    assert_eq!(b[1], vec![(2, 0..6, true), (1, 4..5, true)]);
+    assert_eq!(o.tokens(1), outputs(1, 3));
+    assert_eq!(o.tokens(2), outputs(2, 1));
+}
+
+#[test]
+fn policy_may_preempt_running_for_admission() {
+    let setup = Setup {
+        capacity: 9,
+        hook: Some(Box::new(|seq, tx| {
+            if seq == 0 {
+                tx.send(submit(2, 6, 1)).unwrap();
+            }
+        })),
+        policy: Some(|budget| {
+            Box::new(AdmissionFirst {
+                budget,
+                preempt_for_admission: true,
+            })
+        }),
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 5)], 2);
+    o.result.unwrap();
+    let b = o.batches();
+    assert_eq!(b[0], vec![(1, 0..4, true)]);
+    // 2 放不下：抢占 running 的 1 腾出容量后准入；FCFS 会让 2 等 1 结束。
+    assert_eq!(b[1], vec![(2, 0..6, true)]);
+    assert_eq!(o.stats()[1].preemptions, 1);
+    // 1 下一步从复用的对齐前缀 4 恢复，输出序列连续。
+    assert_eq!(b[2], vec![(1, 4..5, true)]);
+    assert_eq!(o.tokens(1), outputs(1, 5));
+    assert_eq!(o.tokens(2), outputs(2, 1));
+}
+
+/// 第一批正常准入；之后抢占 running 中的请求，并试图在同一步把它重新选入。
+struct ReadmitPreempted(Budget);
+
+impl SchedulingPolicy for ReadmitPreempted {
+    fn budget(&mut self) -> Budget {
+        self.0
+    }
+
+    fn schedule(&mut self, batch: &mut dyn BatchBuilder) {
+        let Some(c) = batch.next_running() else {
+            while let Some(c) = batch.next_admission() {
+                batch.schedule(select(c.request_id));
+            }
+            return;
+        };
+        assert!(batch.preempt(c.request_id));
+        // 被抢占者已在 admission 队首，但本步不会再被取出。
+        assert!(batch.next_admission().is_none());
+        assert_eq!(
+            batch.schedule(select(c.request_id)),
+            ScheduleOutcome::Failed
+        );
+    }
+}
+
+#[test]
+fn preempted_request_is_not_readmitted_in_the_same_step() {
+    let setup = Setup {
+        policy: Some(|b| Box::new(ReadmitPreempted(b))),
+        ..Setup::default()
+    };
+    let o = run(setup, vec![submit(1, 4, 3)], usize::MAX);
+    let RunResult(Err(e)) = &o.result else {
+        panic!("re-selecting a preempted request must fail the run");
+    };
+    assert!(e.to_string().contains("after preempting it"), "{e}");
+    assert_eq!(o.tokens(1), outputs(1, 1));
+    assert!(matches!(o.finish(1), Some(FinishReason::Failed(_))));
 }
 
 #[test]

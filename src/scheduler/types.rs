@@ -15,8 +15,8 @@ pub struct RequestId(pub u64);
 pub struct CacheNamespace(pub String);
 
 /// 已知 token 序列的借用视图：prompt + 已确认输出。
-/// 历史由 Scheduler 以 `Vec` 持有并原地追加；视图只存在于一次 lookup，或一个批次的
-/// reserve → execute → commit 期间，其间 Core 不修改历史，因此每步无需整段拷贝。
+/// 历史由 Scheduler 以 `Vec` 持有并原地追加；视图只存在于一次 lookup / cache_computed，
+/// 或一个批次的 prepare → launch 期间，其间 Core 不修改历史，因此每步无需整段拷贝。
 /// Cache 必须结合 namespace 与实际 token 前缀判定命中。
 #[derive(Clone, Copy, Debug)]
 pub struct TokenContext<'a> {
@@ -54,7 +54,7 @@ pub enum PromptInput {
     Pending,
 }
 
-/// 某请求已派发但尚未 wait / commit 的批次将产生的 token 个数（闭区间 `[min, max]`）。
+/// 某请求已派发但尚未 wait 的批次将产生的 token 个数（闭区间 `[min, max]`）。
 ///
 /// 同一组 token 既是在途批次的输出，也是下一批的输入，因此类型不带方向：
 /// `Candidate.pending_outputs` 与 `WorkItem.pending_inputs` 取值相同。

@@ -1,10 +1,18 @@
 //! Scheduler 拥有请求表、三个队列、在途批次队列和执行循环；Engine 不调用 step。
 //!
-//! 主循环拆在两个子模块里，作为子模块它们可以直接访问 [`SchedulerCore`] 的私有字段：
+//! Core 的私有实现都在本目录的私有子模块里：
+//! - `state`：请求表与三个队列；
 //! - `core_loop`：命令处理、请求结束与失败清理；
-//! - `step`：一个批次的规划、执行与提交。
+//! - `step`：一个批次的规划、执行与提交；
+//! - `builder`：交给策略的 `BatchBuilder` 实现，选入时 lookup、截短、allocate；
+//! - `budget`：本批剩余预算与已知范围截短。
+//!
+//! `core_loop` 与 `step` 作为子模块可以直接访问 [`SchedulerCore`] 的私有字段。
 
+mod budget;
+mod builder;
 mod core_loop;
+mod state;
 mod step;
 
 use std::{
@@ -16,10 +24,10 @@ use std::{
 use super::{
     cache::ContextCacheManager,
     policy::SchedulingPolicy,
-    request::CoreState,
     types::{GenerationRequest, InterfaceResult, RequestId, TokenId, TokenLogprobs},
     worker::WorkerExecutor,
 };
+use state::CoreState;
 
 /// Core 的运行模式配置。默认同步。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,9 +99,9 @@ pub struct StepStats {
     pub verified_tokens: usize,
     /// 本批确认并发布的输出 token 数。
     pub accepted_tokens: usize,
-    /// 形成本批的所有决策轮次中，策略获取的候选数。
+    /// 形成本批的所有规划轮次中，策略获取的候选数。
     pub candidates_visited: usize,
-    /// 同上，Core 调用 lookup 的次数。
+    /// 同上，Core 调用 lookup 的次数；只有 admission 请求会 lookup。
     pub lookups: usize,
     /// 形成本批之前发生的抢占次数。
     pub preemptions: usize,
@@ -111,7 +119,7 @@ pub struct StepStats {
 
 #[derive(Clone, Debug)]
 pub enum SchedulerEvent {
-    /// 只发布已经 cache commit 确认且已追加到逻辑历史的 token。
+    /// 只发布已经校验、计入已计算数且已追加到逻辑历史的 token。
     /// 投机 accepted 序列按顺序拆成多个 Token 事件。
     Token {
         request_id: RequestId,
@@ -130,7 +138,7 @@ pub enum SchedulerEvent {
         request_id: RequestId,
         message: String,
     },
-    /// 每个成功 commit 的批次一条，在该批 Token / Finished 事件之后发送。
+    /// 每个成功执行的批次一条，在该批 Token / Finished 事件之后发送。
     StepStats(StepStats),
 }
 
@@ -183,7 +191,8 @@ impl<'runtime> SchedulerCore<'runtime> {
     }
 
     /// Engine 通常在专用线程调用一次 run，通过标准库通道发送命令、接收事件。
-    /// run 自己完成 lookup -> 策略 -> reserve -> launch -> wait -> commit -> 输出。
+    /// run 自己完成选批（admission lookup → allocate）-> prepare -> launch -> wait
+    /// -> 推进已计算数 -> 输出。
     /// 命令通道关闭等同 Shutdown；没有在途批次且无可执行工作时阻塞等待命令，不忙轮询。
     ///
     /// 返回 Err 前尽力 release 全部活跃请求，并为清理成功者发送 `Finished { Failed }`。

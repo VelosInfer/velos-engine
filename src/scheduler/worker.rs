@@ -7,7 +7,7 @@
 use std::{any::Any, ops::Range, sync::Arc};
 
 use super::{
-    cache::CacheReservation,
+    cache::CacheView,
     types::{
         InterfaceResult, PendingTokens, RequestId, SamplingParams, TokenContext, TokenId,
         TokenLogprobs,
@@ -93,7 +93,7 @@ pub struct RequestExecutionResult {
     pub verified_tokens: usize,
     /// 仅异步模式可能为 true：本项依赖的前一在途批次中该请求已结束（stop / 长度），
     /// 或该批被丢弃。此时 accepted_tokens / logprobs 为空、verified_tokens 仍计实际计算量，
-    /// Core 不发布输出，ContextCacheManager commit 时不保留本项任何新 KV。
+    /// Core 不发布输出，也不把本项范围计入已计算数。
     pub discarded: bool,
 }
 
@@ -121,20 +121,17 @@ pub trait WorkerExecutor {
 
     /// 派发一个批次，入队设备工作后即返回，不等待完成。
     ///
-    /// - `batch` / `reservation` 只在本调用期间借用：Worker 须在返回前把所需的
+    /// - `batch` / `view` 只在本调用期间借用：Worker 须在返回前把所需的
     ///   token、位置与 slot mapping 拷入自有（pinned / 设备）缓冲区。
     /// - `pending_inputs` 非空的项，从前一在途批次留在设备上的输出接入输入，并按
     ///   实际在途个数在设备上修正位置（§4.5）；Worker 按 request_id 维护这份跨批状态。
     /// - 前一在途批次中已结束的请求，本项结果标 `discarded`，不得写入可见 KV。
-    /// - Err 表示没有派发任何工作，Core 随后 abort 该 reservation。
+    /// - Err 表示没有派发任何工作；Core 按 Core 级错误处理。
     ///
     /// 采样验证必须保持目标模型分布（greedy 时保持其选择），不能直接确认草稿。
     /// 物理 block table / slot mapping 只在 Worker 与缓存后端内部解释。
-    fn launch(
-        &mut self,
-        batch: &ExecutionBatch<'_>,
-        reservation: &CacheReservation,
-    ) -> InterfaceResult<InFlight>;
+    fn launch(&mut self, batch: &ExecutionBatch<'_>, view: &CacheView)
+    -> InterfaceResult<InFlight>;
 
     /// 等待 `inflight` 完成并返回其报告。Core 按 launch 顺序（FIFO）调用；
     /// 传入非本 Worker 创建的句柄属于 Core 错误，Worker 返回 Err。
@@ -145,6 +142,6 @@ pub trait WorkerExecutor {
     fn wait(&mut self, inflight: InFlight) -> InterfaceResult<ExecutionReport>;
 
     /// 丢弃该请求的跨批设备侧状态（上一批输出、草稿、接受数）。
-    /// Core 在请求被 release（结束、抢占、abort 清理）后调用；无状态时为无操作。
+    /// Core 在请求被 release（结束、抢占、失败清理）后调用；无状态时为无操作。
     fn release(&mut self, request_id: RequestId);
 }

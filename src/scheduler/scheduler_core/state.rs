@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::types::{CacheNamespace, RequestId, SamplingParams, TokenContext, TokenId};
+use crate::scheduler::types::{CacheNamespace, RequestId, SamplingParams, TokenContext, TokenId};
 
 /// 请求表与三个队列。队列只保存 ID；每个非终态请求恰好在其中之一。
 #[derive(Default)]
@@ -17,8 +17,6 @@ pub(super) struct CoreState {
     pub(super) running: VecDeque<RequestId>,
     /// 等待 Engine 提供 prompt。
     pub(super) blocked: VecDeque<RequestId>,
-    /// 上次 reserve 因容量不足失败的请求；任一请求 release 后清空（容量可能已释放）。
-    pub(super) capacity_blocked: Option<RequestId>,
 }
 
 impl CoreState {
@@ -58,6 +56,10 @@ pub(super) struct RequestRuntime {
     /// prompt + 已确认输出，原地追加；blocked 时为空。
     pub(super) tokens: Vec<TokenId>,
     pub(super) prompt_len: usize,
+    /// 已计算 token 数（vLLM 的 `num_computed_tokens`）：`[0, computed)` 的 KV 已写入且可读。
+    /// 由 Core 维护，不向 Cache 查询：admission 中恒为 0（没有页表），准入时设为采用的
+    /// 前缀长度，每批执行成功后推进到该项 end，抢占时清零（§4.2）。
+    pub(super) computed: usize,
     pub(super) max_new_tokens: usize,
     pub(super) sampling: Arc<SamplingParams>,
     pub(super) queue: QueueState,

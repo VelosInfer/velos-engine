@@ -1,12 +1,12 @@
-//! 本批剩余预算与已知范围截短，供 Core 扣账与内置策略规划共用（设计文档 §4.3、§5）。
+//! 本批剩余预算与已知范围截短，供 Core 在选入时扣账（设计文档 §4.3、§5）。
 
-use super::policy::Budget;
+use crate::scheduler::policy::Budget;
 
 /// 一个执行批次的剩余预算。按 §5 计费：`[start, end)` 中 prompt 内的位置记 prefill，
 /// 其后的位置记 decode，两者之和记 total；每个工作项占一个 request 名额。
 /// 投机草稿位置尚未计入（投机关闭时 k = 0）。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BudgetLeft {
+pub(super) struct BudgetLeft {
     total: usize,
     prefill: usize,
     decode: usize,
@@ -14,7 +14,7 @@ pub(crate) struct BudgetLeft {
 }
 
 impl BudgetLeft {
-    pub(crate) fn new(budget: Budget) -> Self {
+    pub(super) fn new(budget: Budget) -> Self {
         Self {
             total: budget.total_tokens,
             prefill: budget.prefill_tokens,
@@ -24,7 +24,7 @@ impl BudgetLeft {
     }
 
     /// 还能否再选入工作项：total 未用尽且 request 名额未满。
-    pub(crate) fn has_room(&self) -> bool {
+    pub(super) fn has_room(&self) -> bool {
         self.total > 0 && self.requests > 0
     }
 
@@ -33,7 +33,7 @@ impl BudgetLeft {
     /// 同时受 `max_tokens` 与三项 token 预算约束；prompt 内的计算必须连续完成才能进入
     /// decode 部分。未完成 prompt 的中间边界（end < prompt）向下对齐到 `align`；
     /// prompt 尾段与 prompt 之后的回放允许离格。得不到非空范围时返回 None。
-    pub(crate) fn clamp_end(
+    pub(super) fn clamp_end(
         &self,
         start: usize,
         known: usize,
@@ -66,7 +66,7 @@ impl BudgetLeft {
 
     /// 扣除 `[start, end)` 的计费并占用一个 request 名额，返回 `(prefill, decode)`。
     /// `end` 必须来自同一状态下的 [`Self::clamp_end`]。
-    pub(crate) fn charge(&mut self, start: usize, end: usize, prompt: usize) -> (usize, usize) {
+    pub(super) fn charge(&mut self, start: usize, end: usize, prompt: usize) -> (usize, usize) {
         let (prefill, decode) = split_charge(start, end, prompt);
         self.total -= prefill + decode;
         self.prefill -= prefill;
@@ -77,7 +77,7 @@ impl BudgetLeft {
 }
 
 /// `[start, end)` 中属于 prompt 的位置数与其后的位置数。
-pub(crate) fn split_charge(start: usize, end: usize, prompt: usize) -> (usize, usize) {
+pub(super) fn split_charge(start: usize, end: usize, prompt: usize) -> (usize, usize) {
     let prefill = end.min(prompt).saturating_sub(start);
     (prefill, end - start - prefill)
 }

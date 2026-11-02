@@ -6,10 +6,7 @@ use std::{
 };
 
 use crate::scheduler::{
-    cache::{
-        CacheConstraints, CacheReservation, CommitFailure, ContextCacheManager, ContextCoverage,
-        LookupError, ReservationMiss, ReserveOutcome,
-    },
+    cache::{AllocateOutcome, CacheConstraints, CacheView, ContextCacheManager, PrefixHit},
     types::{CacheNamespace, InterfaceResult, RequestId, TokenContext, TokenId, TokenLogprobs},
     worker::{
         ExecutionBatch, ExecutionReport, InFlight, RequestExecutionResult, WorkerCapabilities,
@@ -25,28 +22,19 @@ pub fn token_for(id: RequestId, output_index: usize) -> TokenId {
 #[derive(Default)]
 pub struct CacheState {
     pub alignment: usize,
-    /// 所有请求自有页表 tokens 之和的上限；共享前缀不计容量。
+    /// 所有请求页表已分配 token 数之和的上限。
     pub capacity: usize,
-    /// request → (页表 tokens, 有效前沿)。
-    pub tables: HashMap<RequestId, (usize, usize)>,
-    /// 已捕获的对齐前缀。
+    /// request → 页表已分配的 token 数。
+    pub tables: HashMap<RequestId, usize>,
+    /// request → Cache 观察到的已计算数（采用的前缀，或最近一次 cache_computed），
+    /// prepare 时用来核对 Core 给出的起点。
+    pub computed: HashMap<RequestId, usize>,
+    /// 已登记的对齐前缀。
     pub prefixes: HashSet<(CacheNamespace, Vec<TokenId>)>,
-    pub fail_lookup: HashSet<RequestId>,
     pub releases: Vec<RequestId>,
-    pub aborts: usize,
-    pub commits: usize,
-}
-
-impl CacheState {
-    fn used(&self) -> usize {
-        self.tables.values().map(|(t, _)| t).sum()
-    }
 }
 
 pub struct FakeCache(pub Arc<Mutex<CacheState>>);
-
-/// reservation payload：本批 (request, start, end)。
-struct Reserved(Vec<(RequestId, usize, usize)>);
 
 impl ContextCacheManager for FakeCache {
     fn constraints(&self) -> CacheConstraints {
@@ -55,21 +43,12 @@ impl ContextCacheManager for FakeCache {
         }
     }
 
-    fn lookup(
-        &mut self,
-        id: RequestId,
-        ctx: TokenContext<'_>,
-        max: usize,
-    ) -> Result<ContextCoverage, LookupError> {
+    fn lookup(&mut self, id: RequestId, ctx: TokenContext<'_>, max: usize) -> PrefixHit {
         let s = self.0.lock().unwrap();
-        if s.fail_lookup.contains(&id) {
-            return Err(LookupError::Request("injected lookup failure".into()));
-        }
-        if let Some(&(_, ready)) = s.tables.get(&id) {
-            return Ok(ContextCoverage {
-                ready_tokens: ready,
-            });
-        }
+        assert!(
+            !s.tables.contains_key(&id),
+            "lookup for {id:?} which has a table"
+        );
         let mut n = max - max % s.alignment;
         while n > 0
             && !s
@@ -78,91 +57,80 @@ impl ContextCacheManager for FakeCache {
         {
             n -= s.alignment;
         }
-        Ok(ContextCoverage { ready_tokens: n })
+        PrefixHit {
+            tokens: n,
+            handle: Box::new(n),
+        }
     }
 
-    fn reserve(&mut self, batch: &ExecutionBatch<'_>) -> InterfaceResult<ReserveOutcome> {
-        let mut s = self.0.lock().unwrap();
-        let before = s.tables.clone();
-        let mut reserved = Vec::new();
-        let mut miss = None;
-        for item in &batch.items {
-            let (id, start, end) = (
-                item.request_id,
-                item.token_range.start,
-                item.token_range.end,
-            );
-            let key = (
-                item.context.namespace.clone(),
-                item.context.token_ids[..start].to_vec(),
-            );
-            let table = match s.tables.get(&id) {
-                Some(&(t, _)) => t,
-                None if start == 0 || s.prefixes.contains(&key) => start,
-                None => usize::MAX,
-            };
-            if table != start {
-                miss = Some((id, ReservationMiss::PrefixChanged));
-                break;
-            }
-            if end > s.capacity {
-                miss = Some((id, ReservationMiss::Unsatisfiable));
-                break;
-            }
-            if s.used() - s.tables.get(&id).map_or(0, |e| e.0) + end > s.capacity {
-                miss = Some((id, ReservationMiss::NoCapacity));
-                break;
-            }
-            s.tables.insert(id, (end, start));
-            reserved.push((id, start, end));
-        }
-        if let Some((request_id, reason)) = miss {
-            // 本假实现恢复 reserve 前的页表（合同也允许清空本批 KV，见 §6.2）。
-            s.tables = before;
-            return Ok(ReserveOutcome::Unavailable { request_id, reason });
-        }
-        let contexts: Vec<_> = batch
-            .items
-            .iter()
-            .map(|i| (i.context.namespace.clone(), i.context.token_ids.to_vec()))
-            .collect();
-        Ok(ReserveOutcome::Ready(Box::new((
-            Reserved(reserved),
-            contexts,
-        ))))
-    }
-
-    fn commit(
+    fn allocate(
         &mut self,
-        reservation: CacheReservation,
-        _report: &ExecutionReport,
-    ) -> Result<(), CommitFailure> {
-        let (Reserved(items), contexts) = *reservation
-            .downcast::<(Reserved, Vec<(CacheNamespace, Vec<TokenId>)>)>()
-            .expect("foreign reservation");
+        id: RequestId,
+        hit: Option<PrefixHit>,
+        end: usize,
+    ) -> InterfaceResult<AllocateOutcome> {
         let mut s = self.0.lock().unwrap();
-        s.commits += 1;
-        let align = s.alignment;
-        for ((id, _, end), (ns, tokens)) in items.into_iter().zip(contexts) {
-            // Normal：有效前沿推进到 end（采样输出留待下轮计算）。
-            s.tables.insert(id, (end, end));
-            let mut n = align;
-            while n <= end {
-                s.prefixes.insert((ns.clone(), tokens[..n].to_vec()));
-                n += align;
-            }
+        let table = s.tables.get(&id).copied();
+        let current = match (table, hit) {
+            (Some(_), Some(_)) => return Err("prefix hit for a request with a table".into()),
+            (Some(t), None) => t,
+            (None, Some(h)) => *h.handle.downcast::<usize>().map_err(|_| "foreign hit")?,
+            (None, None) => 0,
+        };
+        let end = end.max(current);
+        if end > s.capacity {
+            return Ok(AllocateOutcome::Unsatisfiable);
         }
-        Ok(())
+        let others: usize = s
+            .tables
+            .iter()
+            .filter(|(r, _)| **r != id)
+            .map(|e| e.1)
+            .sum();
+        if others + end > s.capacity {
+            // 不留下本次采用的前缀。
+            return Ok(AllocateOutcome::NoCapacity);
+        }
+        if table.is_none() {
+            s.computed.insert(id, current);
+        }
+        s.tables.insert(id, end);
+        Ok(AllocateOutcome::Ready)
     }
 
-    fn abort(&mut self, reservation: CacheReservation) -> InterfaceResult<()> {
-        let (Reserved(items), _) = *reservation
-            .downcast::<(Reserved, Vec<(CacheNamespace, Vec<TokenId>)>)>()
-            .map_err(|_| "foreign reservation")?;
+    fn prepare(&mut self, batch: &ExecutionBatch<'_>) -> InterfaceResult<CacheView> {
+        let s = self.0.lock().unwrap();
+        for item in &batch.items {
+            let (id, range) = (item.request_id, &item.token_range);
+            if s.tables.get(&id).copied().unwrap_or(0) < range.end {
+                return Err(format!("{id:?}: slots not allocated up to {}", range.end).into());
+            }
+            let computed = s.computed.get(&id).copied();
+            if computed != Some(range.start) {
+                return Err(format!(
+                    "{id:?}: starts at {} but computed {computed:?}",
+                    range.start
+                )
+                .into());
+            }
+        }
+        Ok(Box::new(()))
+    }
+
+    fn cache_computed(
+        &mut self,
+        id: RequestId,
+        ctx: TokenContext<'_>,
+        computed: usize,
+    ) -> InterfaceResult<()> {
         let mut s = self.0.lock().unwrap();
-        s.aborts += 1;
-        for (id, _, _) in items {
-            s.tables.remove(&id);
+        s.computed.insert(id, computed);
+        let align = s.alignment;
+        let mut n = align;
+        while n <= computed {
+            s.prefixes
+                .insert((ctx.namespace.clone(), ctx.token_ids[..n].to_vec()));
+            n += align;
         }
         Ok(())
     }
@@ -170,6 +138,7 @@ impl ContextCacheManager for FakeCache {
     fn release(&mut self, id: RequestId) -> InterfaceResult<()> {
         let mut s = self.0.lock().unwrap();
         s.tables.remove(&id);
+        s.computed.remove(&id);
         s.releases.push(id);
         Ok(())
     }
@@ -209,7 +178,7 @@ impl WorkerExecutor for FakeWorker {
     fn launch(
         &mut self,
         batch: &ExecutionBatch<'_>,
-        _reservation: &CacheReservation,
+        _view: &CacheView,
     ) -> InterfaceResult<InFlight> {
         let mut results = Vec::new();
         let mut items = Vec::new();

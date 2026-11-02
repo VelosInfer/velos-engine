@@ -2,10 +2,13 @@
 
 use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError};
 
-use super::{FinishReason, SchedulerCommand, SchedulerCore, SchedulerEvent, step::StepOutcome};
-use crate::scheduler::{
-    request::{QueueState, RequestRuntime},
-    types::{GenerationRequest, InterfaceResult, PromptInput, RequestId, TokenId},
+use super::{
+    FinishReason, SchedulerCommand, SchedulerCore, SchedulerEvent,
+    state::{QueueState, RequestRuntime},
+    step::StepOutcome,
+};
+use crate::scheduler::types::{
+    GenerationRequest, InterfaceResult, PromptInput, RequestId, TokenId,
 };
 
 /// 事件接收端断开时返回 Err：Core 停止新执行并清理（§3.3）。
@@ -98,6 +101,7 @@ impl SchedulerCore<'_> {
             RequestRuntime {
                 namespace: req.namespace,
                 prompt_len: tokens.len(),
+                computed: 0,
                 tokens,
                 max_new_tokens: req.max_new_tokens,
                 sampling: req.sampling,
@@ -141,8 +145,6 @@ impl SchedulerCore<'_> {
         self.worker.release(id);
         self.state.unqueue(id);
         self.state.requests.remove(&id);
-        // 释放的容量可能让之前放不下的请求放得下。
-        self.state.capacity_blocked = None;
         send(
             events,
             SchedulerEvent::Finished {
