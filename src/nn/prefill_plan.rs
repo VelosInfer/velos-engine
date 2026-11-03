@@ -33,15 +33,11 @@ use hal_api::{Executor, PinnedScratch, PreparedAttn};
 
 use crate::tensor_mem::Tensor;
 
-// Only the test-gated stub constructor needs these; the permanent API
-// (`shape`, `prepared`, the fields) does not.
-#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::dtype::DType;
-#[cfg(any(test, feature = "test-stubs"))]
+
 use crate::config::DecoderConfig;
-#[cfg(any(test, feature = "test-stubs"))]
 use crate::tensor_mem::Frame;
-#[cfg(any(test, feature = "test-stubs"))]
+
 use super::ParallelSpec;
 
 /// Owns one forward's paged-prefill plan resources: the batch *shape*, the
@@ -67,26 +63,23 @@ pub struct PrefillPlan<'f> {
 }
 
 impl<'f> PrefillPlan<'f> {
-    /// **Bringup stub** (gated to tests and the `test-stubs` feature). A plan for one single-shape batch:
-    /// the per-rank attention shape from `cfg` + `spec`, over the `ragged` batch of
-    /// `tokens` query rows. Sizes and allocates the workspace; does not yet run the
-    /// scheduler (see [`Self::prepared`]). The real scheduler-driven path replaces
-    /// this stub.
+    /// A plan for one batch: the per-rank attention shape from `cfg` + `spec`,
+    /// over the `ragged` batch of `total_rows` query rows. Sizes and allocates
+    /// the workspace; does not yet run the scheduler (see [`Self::prepared`]).
     ///
     /// Allocating the device workspace from `frame` is what keeps the sizing dry
     /// run honest; the workspace-size query is pure host computation and runs for
     /// real even under the dry-run executor, so the counted bytes are exact.
-    #[cfg(any(test, feature = "test-stubs"))]
-    pub fn stub_single_shape(
+    pub fn new(
         frame: &'f Frame<'_>,
         exec: &Executor,
         cfg: &DecoderConfig,
         spec: ParallelSpec,
         ragged: &PagedRagged<'_>,
-        tokens: usize,
+        total_rows: usize,
     ) -> Result<Self> {
         let shape = PagedPrefillShape {
-            total_qo_rows: tokens as u32,
+            total_qo_rows: total_rows as u32,
             batch_size: (ragged.qo_indptr_host.len() - 1) as u32,
             num_qo_heads: spec.shard(cfg.qo_heads as usize) as u32,
             num_kv_heads: spec.shard(cfg.kv_heads as usize) as u32,
@@ -106,6 +99,20 @@ impl<'f> PrefillPlan<'f> {
             device_float_bytes: sizes.device_float_bytes,
             host,
         })
+    }
+
+    /// **Bringup stub** (`#[cfg(test)]`-gated): [`Self::new`] for the
+    /// single-request batch of [`KvMeta::stub_single_request`](super::KvMeta).
+    #[cfg(any(test, feature = "test-stubs"))]
+    pub fn stub_single_shape(
+        frame: &'f Frame<'_>,
+        exec: &Executor,
+        cfg: &DecoderConfig,
+        spec: ParallelSpec,
+        ragged: &PagedRagged<'_>,
+        tokens: usize,
+    ) -> Result<Self> {
+        Self::new(frame, exec, cfg, spec, ragged, tokens)
     }
 
     /// The shape the plan was prepared for, for [`Inputs`](super::Inputs) and the

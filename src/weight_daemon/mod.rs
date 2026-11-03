@@ -257,4 +257,3 @@ mod tests {
         assert!(DaemonConfig::from_args(["model", "--tp", "x", "--out", "d"].into_iter().map(String::from)).is_err());
     }
 }
-

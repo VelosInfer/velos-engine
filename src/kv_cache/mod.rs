@@ -50,3 +50,6 @@ fn test_ctx() -> Option<std::sync::Arc<dyn hal_api::backend::DeviceContext>> {
     }
     Some(ctx)
 }
+
+// State bindings must use the same byte packing as the pools.
+pub(crate) use kv_cache_pool::unit_bytes as part_bytes;

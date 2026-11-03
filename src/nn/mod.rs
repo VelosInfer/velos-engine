@@ -19,7 +19,7 @@ mod prefill_plan;
 
 pub use batch::ForwardBatch;
 pub use kv_meta::KvMeta;
-pub use model::Model;
-pub use module::{Ctx, Inputs, Module};
+pub use model::{Head, Model};
+pub use module::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, LinearAttnInputs, LinearLayerState, Module};
 pub use parallel::ParallelSpec;
 pub use prefill_plan::PrefillPlan;

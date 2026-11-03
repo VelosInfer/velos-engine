@@ -221,4 +221,3 @@ mod tests {
         assert!(json.contains("\"cuda\""), "{json}");
     }
 }
-

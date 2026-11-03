@@ -4,7 +4,7 @@
 //!
 //! The blocks — gated full attention ([`GatedAttention`]), the pre-norm
 //! decoder layer ([`TransformerLayer`]), the MLP, the SGLang `QkvPrepare` —
-//! the `linear` / `rms_norm` / `residual_add` helpers, and the shared
+//! the `linear` / `gemma_rms_norm` / `residual_add` helpers, and the shared
 //! vocabulary: the `Weight` type, the
 //! [`DecoderConfig`](crate::config::DecoderConfig) knobs and the sub-layer
 //! weight bundles [`AttentionWeights`] / [`MlpWeights`]. Blocks are named for
@@ -13,11 +13,13 @@
 
 mod atten_module;
 mod layer_module;
+mod linear_attention;
 mod mlp_module;
 mod qkv_prepare;
 
 pub use atten_module::GatedAttention;
-pub use layer_module::TransformerLayer;
+pub use layer_module::{TokenMixer, TransformerLayer};
+pub use linear_attention::{GatedDeltaNetConfig, GdnWidths, LinearAttentionWeights, Qwen3GatedDeltaNet};
 
 pub use mlp_module::MlpModule;
 pub use qkv_prepare::{QkvGate, QkvPrepare, QkvWidths};
@@ -65,9 +67,10 @@ pub(crate) fn contiguous<'f, 'a>(
     Ok(t)
 }
 
-/// RMSNorm into a fresh output of the same shape/dtype as `h` — the shared
-/// pre-norm used by the blocks below.
-pub(crate) fn rms_norm<'f, 'a>(
+/// RMSNorm into a fresh output with Qwen3.5's zero-centered `(1 + weight)`
+/// gain. The checkpoint stores raw offsets for input/post-attention norms;
+/// the gated GDN output norm has its own, direct-gain kernel.
+pub(crate) fn gemma_rms_norm<'f, 'a>(
     exec: &Executor,
     frame: &'f Frame<'a>,
     h: &Tensor<'_>,
@@ -76,7 +79,7 @@ pub(crate) fn rms_norm<'f, 'a>(
 ) -> Result<Tensor<'f>> {
     let s = &h.desc().shape;
     let mut out = frame.tensor(h.desc().dtype, &s.dims[..s.rank as usize]);
-    exec.rms_norm(out.as_mut(), h.as_ref(), weight, eps)?;
+    exec.gemma_rms_norm(out.as_mut(), h.as_ref(), weight, eps)?;
     Ok(out)
 }
 
@@ -153,12 +156,13 @@ pub struct AttentionWeights<'w> {
     pub k_norm: TensorRef<'w>,
 }
 
-/// The weights a decoder **MLP** sub-layer loads — here just its pre-norm. A
-/// real MLP adds its gate/up/down projections beside its own bundle.
+/// The weights a decoder sparse-**MoE** sub-layer loads: its pre-norm plus the
+/// router, stacked experts and optional shared expert.
 #[derive(Clone, Copy)]
 pub struct MlpWeights<'w> {
     /// Pre-norm weight `[hidden]`.
     pub norm: TensorRef<'w>,
+    pub moe: crate::weights::components::MoeWeights<'w>,
 }
 
 /// A dense projection `out = x · Wᵀ` into a fresh `[tokens, n]` activation — the
