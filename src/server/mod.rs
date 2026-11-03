@@ -7,9 +7,9 @@
 //! ```
 //!
 //! The scheduler thread only ever sees token ids; text work runs beside it,
-//! overlapping its steps. The scheduler here is [`scheduler_stage`], whose
-//! `run` loop is still a stand-in that plays each prompt back, until the real
-//! scheduling + forward pass lands.
+//! overlapping its steps. The scheduler thread is the [`EngineCore`]: the
+//! real scheduler over the model runner and KV cache. (The prompt-echoing
+//! [`scheduler_stage`] remains for the pipeline's own tests.)
 //!
 //! With `--chat` the console takes the HTTP side's place (see `chat`): same
 //! pipeline, prompts typed in, replies printed as they stream.
@@ -17,7 +17,7 @@
 mod api;
 mod chat;
 mod pipeline;
-mod resident;
+#[cfg(test)]
 mod scheduler_stage;
 
 use std::fmt;
@@ -26,14 +26,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 
-use hal_api::Registry;
-
 use crate::chat_template::ChatTemplate;
-use crate::models::family_from_file;
+use crate::engine::{EngineConfig, EngineCore};
 use crate::nn::ParallelSpec;
 use crate::scheduler::types::{CacheNamespace, TokenId};
+use crate::scheduler::{SchedulerCommand, SchedulerEvent};
 use crate::tokenizer::Tokenizer;
-use crate::weight_daemon::{device_for, placements};
 
 use api::{AppState, ModelInfo};
 use pipeline::{Job, OutputStage, PromptStage, Routes};
@@ -52,7 +50,9 @@ impl std::error::Error for ServerError {}
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
 /// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N]
-/// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]`.
+/// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]
+/// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
+/// [--kv-cache-tokens N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -75,6 +75,11 @@ pub struct ServerConfig {
     /// server instance serves (`rank` indexes [`placements`], ep-major).
     pub spec: ParallelSpec,
     pub rank: usize,
+    /// Engine sizing; see [`EngineConfig`] for the defaults.
+    pub max_model_len: Option<usize>,
+    pub max_num_seqs: usize,
+    pub max_num_batched_tokens: usize,
+    pub kv_cache_tokens: Option<usize>,
 }
 
 impl ServerConfig {
@@ -82,10 +87,14 @@ impl ServerConfig {
         let (mut model_dir, mut host, mut port, mut name, mut api_key) = (None, "127.0.0.1".to_string(), 8000u16, None, None);
         let mut chat = false;
         let (mut weights_dir, mut tp, mut ep, mut rank) = (None, 1u32, 1u32, 0usize);
+        let defaults = EngineConfig::new(PathBuf::new());
+        let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
+        let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
             let num = |v: String, flag: &str| v.parse().map_err(|_| ServerError(format!("{flag} expects a number, got `{v}`")));
+            let size = |v: String, flag: &str| v.parse::<usize>().map_err(|_| ServerError(format!("{flag} expects a number, got `{v}`")));
             match arg.as_str() {
                 "--host" => host = value("--host")?,
                 "--port" => {
@@ -102,6 +111,12 @@ impl ServerConfig {
                     let v = value("--rank")?;
                     rank = v.parse().map_err(|_| ServerError(format!("--rank expects a number, got `{v}`")))?;
                 }
+                "--max-model-len" => max_model_len = Some(size(value("--max-model-len")?, "--max-model-len")?),
+                "--max-num-seqs" => max_num_seqs = size(value("--max-num-seqs")?, "--max-num-seqs")?,
+                "--max-num-batched-tokens" => {
+                    max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
+                }
+                "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
                 _ => return Err(ServerError(format!("unexpected argument `{arg}`"))),
@@ -114,7 +129,35 @@ impl ServerConfig {
         if rank >= (tp * ep) as usize {
             return Err(ServerError(format!("--rank {rank} is out of range for tp*ep = {}", tp * ep)));
         }
-        Ok(Self { model_dir, host, port, served_model_name: name, api_key, chat, weights_dir, spec: ParallelSpec { tp, ep }, rank })
+        Ok(Self {
+            model_dir,
+            host,
+            port,
+            served_model_name: name,
+            api_key,
+            chat,
+            weights_dir,
+            spec: ParallelSpec { tp, ep },
+            rank,
+            max_model_len,
+            max_num_seqs,
+            max_num_batched_tokens,
+            kv_cache_tokens,
+        })
+    }
+
+    /// What the engine behind this server runs.
+    pub fn engine(&self) -> EngineConfig {
+        EngineConfig {
+            config_path: self.model_dir.join("config.json"),
+            weights_dir: self.weights_dir.clone(),
+            spec: self.spec,
+            rank: self.rank,
+            max_model_len: self.max_model_len,
+            max_num_seqs: self.max_num_seqs,
+            max_num_batched_tokens: self.max_num_batched_tokens,
+            kv_cache_tokens: self.kv_cache_tokens,
+        }
     }
 }
 
@@ -125,31 +168,15 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
     let dir = &cfg.model_dir;
     let tokenizer = Arc::new(Tokenizer::from_file(&dir.join("tokenizer.json")).map_err(|e| ServerError(e.to_string()))?);
     let template = ChatTemplate::load(dir).map_err(|e| ServerError(e.to_string()))?;
-    let family = family_from_file(&dir.join("config.json")).map_err(|e| ServerError(e.to_string()))?;
-    let max_model_len = family.config().max_position_embeddings;
     let defaults = GenerationDefaults::load(dir)?;
     let name = match &cfg.served_model_name {
         Some(n) => n.clone(),
         None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into()),
     };
 
-    // Acquire this rank's weights on its device: attach to a running daemon
-    // (`--weights-dir`) or fill a fresh slab with random values (standalone).
-    // Held for the process lifetime; the worker will consume it once the real
-    // forward pass lands (today the scheduler stage only echoes the prompt).
-    crate::register();
-    let backend = Registry::global().select_best().map_err(|e| ServerError(format!("no backend: {e:?}")))?;
-    let at = placements(cfg.spec)[cfg.rank];
-    let device = device_for(&*backend, &at).map_err(|e| ServerError(e.0))?;
-    let ctx = backend.open(device).map_err(|e| ServerError(format!("open device: {e:?}")))?;
-    let _weights = resident::load(ctx, &*family, at, cfg.weights_dir.as_deref()).map_err(|e| ServerError(e.0))?;
-    tracing::info!(
-        ?at,
-        source = if cfg.weights_dir.is_some() { "attached" } else { "random" },
-        "weights ready (no consumer yet: the scheduler stage echoes)",
-    );
-
-    let jobs = start_pipeline(tokenizer, template, max_model_len, CacheNamespace(name.clone()))?;
+    // The engine loads this rank's weights (attached or random), the model,
+    // the KV cache and the runner; the pipeline waits for it to come up.
+    let (jobs, max_model_len) = start_pipeline(tokenizer, template, cfg.engine(), CacheNamespace(name.clone()))?;
     let model = ModelInfo {
         name: name.clone(),
         max_model_len,
@@ -173,7 +200,7 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
             .await
             .map_err(|e| ServerError(format!("bind {}:{}: {e}", cfg.host, cfg.port)))?;
         let addr = listener.local_addr().map_err(|e| ServerError(e.to_string()))?;
-        tracing::info!(%addr, model = %name, max_model_len, auth = cfg.api_key.is_some(), scheduler = "placeholder", "serving");
+        tracing::info!(%addr, model = %name, max_model_len, auth = cfg.api_key.is_some(), "serving");
         if cfg.api_key.is_none() {
             tracing::warn!("no --api-key: the API accepts every request");
         }
@@ -181,21 +208,47 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
     })
 }
 
-/// Starts the prompt, scheduler and output threads; returns where jobs go.
-fn start_pipeline(tokenizer: Arc<Tokenizer>, template: ChatTemplate, max_model_len: usize, namespace: CacheNamespace) -> ServerResult<Sender<Job>> {
-    let (jobs_tx, jobs_rx) = mpsc::channel();
+/// Starts the engine, then the prompt and output threads around it; returns
+/// where jobs go and the context limit the engine settled on.
+fn start_pipeline(
+    tokenizer: Arc<Tokenizer>,
+    template: ChatTemplate,
+    engine: EngineConfig,
+    namespace: CacheNamespace,
+) -> ServerResult<(Sender<Job>, usize)> {
     let (commands_tx, commands_rx) = mpsc::channel();
     let (events_tx, events_rx) = mpsc::channel();
-    let routes = Routes::default();
+    // Detached: the engine runs until the command channel closes, and logs
+    // why if it stops early.
+    let engine = EngineCore::spawn(engine, commands_rx, events_tx).map_err(|e| ServerError(e.to_string()))?;
+    let max_model_len = engine.info().max_model_len;
+    let jobs = start_stages(tokenizer, template, max_model_len, namespace, commands_tx, events_rx)?;
+    Ok((jobs, max_model_len))
+}
 
-    // TODO(scheduler): SchedulerStage::run is a placeholder that echoes the
-    // prompt; swap it for the real scheduling + forward loop (or
-    // `crate::scheduler::SchedulerCore::run`) once that lands. The channel
-    // contract (commands in, events out) is final.
+/// The pipeline around the echoing [`scheduler_stage`], for the stages' own tests.
+#[cfg(test)]
+fn start_echo_pipeline(tokenizer: Arc<Tokenizer>, template: ChatTemplate, max_model_len: usize, namespace: CacheNamespace) -> ServerResult<Sender<Job>> {
+    let (commands_tx, commands_rx) = mpsc::channel();
+    let (events_tx, events_rx) = mpsc::channel();
     spawn("velos-scheduler", move || scheduler_stage::SchedulerStage.run(commands_rx, events_tx))?;
-    let output = OutputStage { tokenizer: tokenizer.clone(), routes: routes.clone(), commands: commands_tx.clone() };
-    spawn("velos-output", move || output.run(events_rx))?;
-    let stage = PromptStage { tokenizer, template, max_model_len, namespace, routes, commands: commands_tx };
+    start_stages(tokenizer, template, max_model_len, namespace, commands_tx, events_rx)
+}
+
+/// Starts the prompt and output threads on the scheduler's channels.
+fn start_stages(
+    tokenizer: Arc<Tokenizer>,
+    template: ChatTemplate,
+    max_model_len: usize,
+    namespace: CacheNamespace,
+    commands: Sender<SchedulerCommand>,
+    events: mpsc::Receiver<SchedulerEvent>,
+) -> ServerResult<Sender<Job>> {
+    let (jobs_tx, jobs_rx) = mpsc::channel();
+    let routes = Routes::default();
+    let output = OutputStage { tokenizer: tokenizer.clone(), routes: routes.clone(), commands: commands.clone() };
+    spawn("velos-output", move || output.run(events))?;
+    let stage = PromptStage { tokenizer, template, max_model_len, namespace, routes, commands };
     spawn("velos-prompt", move || stage.run(jobs_rx))?;
     Ok(jobs_tx)
 }
@@ -240,7 +293,7 @@ impl GenerationDefaults {
 }
 
 /// The pipeline end to end on the downloaded Qwen3.6 tokenizer and template
-/// (skipped when absent), with the placeholder scheduler stage: the streamed text must be
+/// (skipped when absent), with the echoing scheduler stage: the streamed text must be
 /// the prompt's own.
 #[cfg(test)]
 mod tests {
@@ -266,7 +319,7 @@ mod tests {
             return None;
         };
         let tokenizer = Arc::new(Tokenizer::from_file(&dir.join("tokenizer.json")).unwrap());
-        let jobs = start_pipeline(tokenizer.clone(), ChatTemplate::load(&dir).unwrap(), max_model_len, CacheNamespace("test".into())).unwrap();
+        let jobs = start_echo_pipeline(tokenizer.clone(), ChatTemplate::load(&dir).unwrap(), max_model_len, CacheNamespace("test".into())).unwrap();
         Some(Rig { jobs, tokenizer, template: ChatTemplate::load(&dir).unwrap() })
     }
 
