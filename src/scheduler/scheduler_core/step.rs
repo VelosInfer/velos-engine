@@ -41,7 +41,7 @@ impl SchedulerCore<'_> {
             if budget.total_tokens == 0 || budget.max_requests == 0 {
                 return Err(format!("policy error: invalid budget {budget:?}").into());
             }
-            let align = self.cache.constraints().prefill_chunk_alignment;
+            let constraints = self.cache.constraints();
             let max_draft_tokens = if self.config.speculative {
                 self.worker.capabilities().max_draft_tokens
             } else {
@@ -52,7 +52,7 @@ impl SchedulerCore<'_> {
                 self.cache.as_mut(),
                 self.worker.as_mut(),
                 budget,
-                align,
+                constraints,
                 max_draft_tokens,
             );
             self.policy.schedule(&mut builder);
@@ -111,6 +111,9 @@ impl SchedulerCore<'_> {
                 .get_mut(&p.request_id)
                 .ok_or("internal: planned request has no state")?;
             req.computed = p.end;
+            if req.checkpoint_hint.is_some_and(|hint| hint <= p.end) {
+                req.checkpoint_hint = None;
+            }
             self.cache
                 .cache_computed(p.request_id, req.context(), p.end)?;
         }

@@ -167,8 +167,14 @@ impl<'runtime> SchedulerCore<'runtime> {
         worker: Box<dyn WorkerExecutor + 'runtime>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
     ) -> InterfaceResult<Self> {
-        if cache.constraints().prefill_chunk_alignment == 0 {
+        let constraints = cache.constraints();
+        if constraints.prefill_chunk_alignment == 0 {
             return Err("CacheConstraints.prefill_chunk_alignment must be > 0".into());
+        }
+        if let Some(align) = constraints.state_checkpoint_alignment {
+            if align == 0 || align % constraints.prefill_chunk_alignment != 0 {
+                return Err("CacheConstraints.state_checkpoint_alignment must be a positive multiple of prefill_chunk_alignment".into());
+            }
         }
         if config.is_async() && !worker.capabilities().chained_inputs {
             return Err(

@@ -1,7 +1,8 @@
 # 简化版 Scheduler 接口设计（Rust 初版）
 
-本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9）；
-异步流水线、投机路径、缓存后端和模型执行适配器尚未实现。
+本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9），
+以及 Engine 的 `KvContextCache` / `RunnerWorker` 适配器、真实模型执行与混合 KV 前缀复用。
+异步流水线、投机路径仍是后续设计。
 KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCacheManager` / `PrefixCache`：
 已计算 token 数由 Scheduler 持有，ContextCacheManager 只是 token 坐标到页表操作的薄转换层。
 调度模块位于 `src/scheduler/`，只依赖标准库，不依赖 `kv_cache`、`nn` 或 HAL。
@@ -86,7 +87,8 @@ Prefill / Decode 由逻辑 token 位置计算，不再各建一个队列。
 容量不足只表示本批不能执行，不进入 blocked，也不修改请求生命周期。
 blocked 初版只处理 prompt 尚未就绪这一种明确依赖，唤醒方只有 Engine。
 
-除上述记录外，每个请求只需保存：原始请求配置、完整已确认 token 历史、当前队列状态。
+除上述记录外，每个请求保存原始请求配置、完整已确认 token 历史、当前队列状态，
+以及可选的 `checkpoint_hint` 停步提示（§4.3）；提示不代表任何已计算内容或资源持有。
 物理容量由 ContextCacheManager 在 allocate 时检查，Scheduler 不维护另一套物理容量账本。
 
 ## 3. Engine ↔ Scheduler
@@ -98,6 +100,7 @@ blocked 初版只处理 prompt 尚未就绪这一种明确依赖，唤醒方只�
 `SchedulerCore::new(config, cache, worker, policy)` 接收运行配置和三个依赖对象，校验其
 静态约束后返回 `InterfaceResult<SchedulerCore>`：
 - `prefill_chunk_alignment > 0`；
+- `state_checkpoint_alignment` 为 Some 时，其值大于零且是 prefill 对齐的整数倍；
 - `config.max_inflight_batches > 1` 时要求 `WorkerCapabilities::chained_inputs`。
 
 `SchedulerConfig` 有 `max_inflight_batches: NonZeroUsize`（默认 1，同步）与
@@ -207,7 +210,9 @@ ContextCacheManager 不维护另一份前沿，也不会背着 Scheduler 缩短�
 | --- | --- | --- |
 | 已确认输出历史 | Scheduler | 已发送输出的逻辑历史，抢占时保留 |
 | 已计算数 `computed` | Scheduler | `[0, computed)` 的 KV 已写入且可读；见下表 |
-| 已分配槽位 `KvPageTable.tokens()` | `KvCacheManager` | allocate 成功即推进，可超过 computed（投机草稿、在途部分），不能据此认为模型已算完 |
+| 已分配槽位 `KvPageTable.tokens()` | `KvCacheManager` | allocate 成功即推进；同步模式在本批执行前也会超过 computed，不能据此认为模型已算完 |
+| 已缓存内容 / joint 恢复位置 | `PrefixCache` / `KvCacheManager` | 内容匹配可比所有池共同可恢复的位置更深；只按 joint 采用前缀 |
+| `checkpoint_hint` | Cache 提议，Scheduler 保存 | 建议实际停步的 token 位置；不推进 computed，也不证明已经存在该位置的 GDN 状态 |
 
 | 时机 | `computed` |
 | --- | --- |
@@ -217,17 +222,19 @@ ContextCacheManager 不维护另一份前沿，也不会背着 Scheduler 缩短�
 | 抢占 | 清零；release 页表后回到 admission |
 
 running 请求不 lookup，下一批起点就是 `computed`。lookup 只对 admission 中、没有页表的请求
-调用，返回 `PrefixHit { tokens }`：可采用路径的 `reuse_frontier(path).joint()`，不是内容
+调用，返回 `PrefixHit.tokens`：可采用路径的 `find_reuse_depth(path).joint()`，不是内容
 匹配长度；某些类型没有有效快照时可以为 0。本版不向 Scheduler 暴露 per_pool 深度。
 命中在准入时一次性采用，初版不做活跃页表升级（与 vLLM 相同）。
 
-初版仍只实现普通自回归 KV，普通 KV 的前沿代表连续前缀；接口名称不再承诺所有后端都
-逐位置保存完整历史。Rolling / compressed 的实际执行支持留待后续。
+当前 Engine 支持 Full Attention 的 Append K/V 和 GDN 的 Rolling 状态。恢复到 joint 时，
+Append 页面共享，GDN 的 conv / recurrent 状态复制为请求私有状态；两者从同一位置续算。
+GDN 并不逐位置保存完整历史，只有实际捕获的 checkpoint 能成为恢复点。
 
 初版不缓存末位 logits。Core 的 lookup 上限是 `known_tokens - 1`。
 共享前缀必须选择不超过这个上限的合法路径 / 节点边界，不能把一个较大的 joint 简单
 取 min 后假称后端可以采用。整页复用可能少命中一段，尾部重算即可。
-例如长度 8 的 prompt，若共享节点粒度为 4，合法上限为 7，则只复用到 4。
+例如长度 8 的 prompt，若共享节点粒度为 4，合法上限为 7，且 4 处存在共同 checkpoint，
+则复用到 4；GDN 未保存该位置时还需要回退到更早的共同恢复点。
 
 重算从当前 `computed` 开始，读取 Scheduler 保存的历史。
 没有追平已知序列的 chunk 只补上下文；追平时才采样一个新输出，不重新发布历史 token。
@@ -249,11 +256,36 @@ pending 非空时只允许 `[L - 1, L)`（稳态 decode，见 §4.5）。以下�
 其中 k 是 Core 最终允许的草稿上限。end 始终不超过 L，超出序列的草稿由 Worker
 填充到后端私有写区，不向 Core 提供占位 token。所有长度加法必须检查溢出。
 
-ContextCacheManager 的 constraints() 返回 CacheConstraints { prefill_chunk_alignment }，值大于零。
-适配器从各池 token 粒度的 LCM 派生一次；Core / Policy 不接触 page_tokens 或 page ID。
+ContextCacheManager 的 constraints() 返回：
+
+```rust
+struct CacheConstraints {
+    prefill_chunk_alignment: usize,
+    state_checkpoint_alignment: Option<usize>,
+}
+```
+
+prefill 对齐从 Append 池 token 粒度的 LCM 派生，值大于零；Core / Policy 不接触
+page_tokens 或 page ID。状态对齐为 None 时不增加 checkpoint 切分要求；Some(B) 时，
+B 必须为正且是 prefill 对齐的整数倍。当前 GDN 使用同一 block_size 作为 B，状态页仍然
+是一页一份完整状态，`RollingCacheSpec::checkpoint_gap = B`。
 Core 在 Budget 截短后，对 end < prompt_len 的 prefill 中间边界向下对齐。
 若对齐后 end <= start，本批跳过该候选；最终 prompt 尾段和 decode / 历史输出回放
 允许离格，ContextCacheManager 只在合法完整边界登记共享前缀，离格尾部保持私有。
+
+状态缓存采用 **align** 语义：只在本步实际结束且对齐 B 的位置保存 checkpoint；一次执行
+可以跨多个 block，经过的中间边界不会自动产生状态快照。Core 在扣账和 allocate 之前继续
+裁剪候选 end：保留末尾完整 block 边界；从非对齐位置回放时，能到达下一边界则先在那里
+结束；回放预算不足一个 block 时允许私有状态分段推进，不能因对齐而无法前进。
+例如 B=16、prompt 长 70，预算足够时先执行 `[0,64)`、再执行 `[64,70)`，只捕获 state@64。
+prompt 恰好长 64 时，不强制额外停在 48；若此前没有更早 checkpoint，重复请求受
+`known_tokens - 1` 上限限制，可能无法采用 state@64。
+
+`PrefixHit.checkpoint_hint: Option<usize>` 可建议补存比 joint 更深的匹配末端。提示必须
+大于 `hit.tokens`、不超过 lookup 上限，并对齐状态 checkpoint 粒度；非法提示是 Cache
+合同错误。准入成功后 Core 保存提示，跨预算受限的步骤保留，实际执行到达后清除，抢占时
+重置。提示仅缩短候选范围，不突破预算或改变已计算数。例如 joint=2K、提示=3K，实际
+在 3K 停步后才能补存 state@3K；直接执行到 4K 不会生成 state@3K。
 
 end == L 时必须带 SampleRequest，否则不采样、返回空输出序列。
 SampleRequest 包括采样参数、已确认输出数 output_index、remaining_output_tokens 和 DecodeMode。
@@ -464,8 +496,8 @@ Candidate 只包含 ID 和长度等元数据，不复制 token 历史或 KV；�
   初版也不做活跃页表升级，因此不查。
 - admission 请求只在被选入时查询：策略浏览、排序候选不产生 lookup，只有真正尝试选入
   的请求才查。FCFS 在第一个选不上的请求处停止，每步最多浪费一次 lookup。
-- lookup 与 allocate 在同一次 `schedule` 内完成，中间不夹其他分配，命中的前缀节点不会在
-  采用前被驱逐。截不出范围或 `NoCapacity` 时丢弃命中，再次选入时重新 lookup。
+- lookup 与 allocate 在同一次 `schedule` 内完成，中间不夹其他 Cache 调用；allocate 内部
+  若在恢复前驱逐，必须保护匹配源。截不出范围或 `NoCapacity` 时丢弃命中，再次选入时重新 lookup。
   被抢占者下一步重新 lookup，被驱逐的部分重算即可。
 - 代价是策略在选入前看不到 admission 请求的前缀命中长度。需要按命中长度排序的策略
   （如 SGLang 的 LPM）出现时，再给 `BatchBuilder` 加显式的 `lookup(id)`，由策略按需付费。
@@ -500,8 +532,8 @@ Candidate 只包含 ID 和长度等元数据，不复制 token 历史或 KV；�
 
 ### 5.3 lookup 不失败
 
-lookup 只读、只对没有页表的请求调用，不存在"自有状态与前沿不一致"的情况，因此不返回
-错误：前缀索引查询出错时 ContextCacheManager 降级为未命中（`tokens = 0`），只损失复用率。
+lookup 不获取页面引用、只对没有页表的请求调用，不返回错误；允许前缀索引切分和 LRU 更新。
+前缀索引查询出错时 ContextCacheManager 降级为未命中（`tokens = 0`），只损失复用率。
 后端整体故障在随后的 allocate / prepare 中以 Err 暴露，按 §8 Core 级失败处理。
 
 ## 6. Scheduler ↔ ContextCacheManager
@@ -512,11 +544,11 @@ lookup 只读、只对没有页表的请求调用，不存在"自有状态与前
 
 | 方法 | 最小合同 | 后端操作 | vLLM V1 |
 | --- | --- | --- | --- |
-| `constraints()` | 逻辑切片对齐，构造后不变 | `segment_alignment()` | — |
-| `lookup(id, context, max)` | 只对没有页表的请求调用；返回不超过 max 的可采用前缀；只读 | 不 split 的前缀匹配 + `find_reuse_depth().joint()` | `get_computed_blocks` |
-| `allocate(id, hit, end)` | 页表覆盖到 end；首次分配时采用 hit；先查容量，放不下返回 NoCapacity / Unsatisfiable 且不留痕迹 | `restore_from_match` + `allocate_tokens_page` | `allocate_slots` |
+| `constraints()` | prefill / 状态 checkpoint 对齐，构造后不变 | `segment_alignment()` 与状态池能力 | — |
+| `lookup(id, context, max)` | 只对没有页表的请求调用；返回不超过 max 的可采用前缀；不获取页面引用，允许 split / LRU 更新 | 现有 `find_prefix` + `find_reuse_depth().joint()` | `get_computed_blocks` |
+| `allocate(id, hit, end)` | 页表覆盖到 end；首次分配时采用 hit；放不下返回 NoCapacity / Unsatisfiable，回滚本次页表资源 | `restore_from_match` + `allocate_tokens_page` | `allocate_slots` |
 | `prepare(batch)` | 为本批生成执行视图，不分配 | 读页表组装 block table / slot mapping | 调度输出中的 block ids |
-| `cache_computed(id, context, n)` | 登记 `[0, n)` 已计算，供后续 lookup 复用 | `save_tokens` | `cache_blocks` |
+| `cache_computed(id, context, n)` | 整理 `[0, n)` 的完整 Append 页，并按实际前沿捕获状态 checkpoint | `save_tokens_with_snapshots` / `dedup_segment` | `cache_blocks` |
 | `release(id)` | 解除请求页表持有；无页表时为无操作 | `release_tokens_page` | `free` |
 
 `CacheView = Box<dyn Any>` 是本批的执行视图，只保存同进程拥有所有权的数据，由 prepare
@@ -530,31 +562,43 @@ Worker 在 launch 内构造并拷入自有缓冲区。
 
 ### 6.1 lookup 与 allocate
 
-- lookup 只读：不加引用、不刷新 LRU、不 split 节点，避免没被选入的候选改变驱逐顺序或
-  让别的匹配失效。`PrefixCache::find_prefix` 目前会 split 部分匹配的边并刷新 LRU，适配器需要
-  一个只遍历的变体；不 split 时联合前沿只能停在已有节点边界或纯 Append 池的整页处，
-  split、LRU 刷新放到 allocate 采用命中时做。
-- lookup 结果 `PrefixHit { tokens, handle }` 中的 handle 是匹配路径之类的后端句柄，不持有
-  引用。Core 在同一次 `schedule` 内紧接着对同一请求调用 allocate，期间不调用其他方法，
-  因此匹配不会失效。
+- lookup 直接使用已有 `PrefixCache::find_prefix`：允许 split 部分匹配的边并刷新 LRU，
+  不增加只读查询接口。它不获取页面引用或创建请求页表，丢弃查询结果不需要资源释放。
+- lookup 结果 `PrefixHit { tokens, checkpoint_hint, handle }` 中的 handle 是现有
+  `PrefixMatch`，不持有引用。Core 在同一次 `schedule` 内紧接着对同一请求调用 allocate，
+  期间不调用其他 Cache 方法；不采用的查询仍可能留下索引切分和 LRU 更新。
 - allocate 先采用命中前缀（Append 共享页、Rolling 拷贝快照），再分配 `[hit.tokens, end)`；
   采用后的分配可以驱逐前缀节点、reclaim，请求页表已持有自己的引用，不受驱逐影响。
-  放不下时退回本次采用的前缀再返回，不影响已有页表的已计算部分和其他请求。
+  恢复前需要回收时保护命中路径。首次分配在临时页表中完成，成功后才插入请求表；
+  放不下时释放临时表，已有请求增长失败时回滚本次新增页，不影响已计算部分和其他请求。
 - 投机时分配到 end + k；这只是槽位，Core 只把已确认的部分计入已计算数（§4.4）。
 
 ### 6.2 cache_computed：登记可复用前缀
 
 每批执行成功并校验后，Core 对每个工作项调用 `cache_computed(id, context, computed)`。
-适配器把 `[0, computed)` 中落在合法边界上的部分登记进前缀树（back-fill rolling 快照、
-以树中的共享页替换请求的重复页、为新尾段建节点），何时实际写入由后端决定，例如只在跨过
-新的整页边界时。登记失败不影响已计算数；可选的共享捕获失败只有在后端已清理新增引用 /
-页面并结束复制时才可降级为放弃本次共享，否则返回 Err 按 Core 级错误处理。
+同步适配器校验 `computed == table.tokens()`，此时才可用页表的分配范围登记已计算内容。
+先整理完整 Append 页：以树中的共享页替换请求的重复页，并为新尾段建节点；再按实际
+frontier、block 对齐和快照预算尝试捕获 Rolling 状态。状态必须包含同一位置的 conv 与
+recurrent 两部分。已有节点先 dedup 再 fill，快照禁用、额度不足或捕获 OOM 时仍完成
+Append 去重和登记，不能跳过整个 cache_computed。只有新增引用 / 页面已正确清理且复制
+访问结束时，捕获 OOM 才能降级；其他设备或一致性错误按 Core 级错误处理。
 拒绝草稿、末位未计算的输出与离格尾部都不在登记范围内。
+
+例如 Full Attention 命中 3K、GDN joint 只有 2K，请求使用私有新页重算 `[2K,end)`。
+即使一步执行到 4K，仍可在完成后把 `[2K,3K)` 的重复完整页换成缓存页的引用，并释放
+新算出的重复页；不要求恰好在 3K 停步。仅实际在 3K 结束才能另行补存 state@3K（§4.3）。
+去重必须等相关模型执行和复制结束，且以原缓存页仍可从索引找到为前提；下一批 Worker
+重新读取请求页表。它消除可索引重复页的持续占用，不消除重算开销或执行期间的临时峰值。
 
 ### 6.3 容量与失败
 
 release 只归还引用，不能声称显存立即可供其他池分配。ContextCacheManager 在容量压力下释放可驱逐
 的 prefix 节点、调用 pool.reclaim，再尝试分配；Core 只决定请求级抢占。
+容量按各 pool 的真实独立页面占用计算，不能累加共享页引用或提前扣除批后 dedup 收益。
+GDN 池预留活动请求与快照两部分容量，适配器分别限制活动页表数和快照额度；每批请求预算
+不能代替活动请求总量上限。`EngineConfig::prefix_state_slots` 默认为 `None`，实际使用
+`max_num_seqs` 个快照 slot；服务启动参数 `--prefix-state-slots N` 可显式设置。
+`Some(0)` / `--prefix-state-slots 0` 关闭状态快照和额外 checkpoint 切分，仍保留 Append 去重。
 超长上下文、VA 页容量耗尽或多次驱逐 / reclaim 后仍无进展，必须有界失败：
 单请求超限返回 Unsatisfiable，不能报告为 NoCapacity 让 Core 无限抢占重试。
 allocate / prepare / cache_computed / release 返回 Err 时 Core 停止派发，尽力 release 全部
@@ -752,9 +796,11 @@ loop {
 策略自定顺序（先准入再跑 running、为 admission 请求抢占 running）、被抢占请求本步不能
 重新选入、Unsatisfiable、Worker 失败、取消与关闭、Pending prompt、非法命令、logprobs、
 投机开关关闭时的降级，以及未实现模式的构造拒绝。假 Cache 在 prepare 时核对 Core 给出的起点与自己观察到的
-已计算数一致。假 Cache / Worker 只验证调度逻辑，不代表真实 `KvCacheManager` 适配器与模型执行已接入。
-velos-engine 的 `KvCacheManager` / Pool 目前同样是接口骨架；页表只读视图、生产 ForwardBatch
-构造和持久 KV 读写路径仍需后续接入，详见 Engine 对接说明。
+已计算数一致。align 测试还覆盖稀疏 checkpoint、尾部切分、预算受限的历史回放、跨步 hint
+保留和非法提示拒绝；假 Cache / Worker 只验证调度逻辑。
+真实链路为 `EngineCore → SchedulerCore → KvContextCache / RunnerWorker → ModelRunner`，
+模型读写持久 Append K/V 与 GDN 状态；适配器在成功执行后登记前缀和去重。后端与 engine
+测试分别验证页面引用、状态隔离、真实续算及容量处理，不能用 fake 测试替代这部分验证。
 
 实现顺序：
 

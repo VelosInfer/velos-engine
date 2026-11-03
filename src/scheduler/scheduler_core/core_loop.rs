@@ -102,6 +102,7 @@ impl SchedulerCore<'_> {
                 namespace: req.namespace,
                 prompt_len: tokens.len(),
                 computed: 0,
+                checkpoint_hint: None,
                 tokens,
                 max_new_tokens: req.max_new_tokens,
                 sampling: req.sampling,

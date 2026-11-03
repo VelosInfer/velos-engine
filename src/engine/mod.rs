@@ -27,8 +27,8 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::JoinHandle;
 
-use hal_api::dtype::DType;
 use hal_api::Registry;
+use hal_api::dtype::DType;
 
 use crate::models::family_for;
 use crate::nn::ParallelSpec;
@@ -75,13 +75,16 @@ pub struct EngineConfig {
     /// Longest prompt + output; `None` → the model's limit, at most
     /// [`DEFAULT_MAX_MODEL_LEN`].
     pub max_model_len: Option<usize>,
-    /// Requests per batch (and linear-attention state slots).
+    /// Maximum resident requests and requests per batch.
     pub max_num_seqs: usize,
     /// Token positions per batch.
     pub max_num_batched_tokens: usize,
     /// K/V tokens to reserve across all requests; `None` →
     /// `max_num_seqs * max_model_len`.
     pub kv_cache_tokens: Option<usize>,
+    /// GDN prefix checkpoint slots in addition to active states. `None` uses
+    /// `max_num_seqs`; `Some(0)` disables state snapshots but keeps Append dedup.
+    pub prefix_state_slots: Option<usize>,
 }
 
 impl EngineConfig {
@@ -96,6 +99,7 @@ impl EngineConfig {
             max_num_seqs: 8,
             max_num_batched_tokens: 512,
             kv_cache_tokens: None,
+            prefix_state_slots: None,
         }
     }
 }
@@ -116,11 +120,7 @@ impl EngineCore {
     /// Brings the engine up on a new thread and starts its scheduler loop on
     /// `commands` / `events`. Returns once bring-up is done: `Err` if it
     /// failed (the thread has then exited).
-    pub fn spawn(
-        cfg: EngineConfig,
-        commands: Receiver<SchedulerCommand>,
-        events: Sender<SchedulerEvent>,
-    ) -> EngineResult<Self> {
+    pub fn spawn(cfg: EngineConfig, commands: Receiver<SchedulerCommand>, events: Sender<SchedulerEvent>) -> EngineResult<Self> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("velos-engine".into())
@@ -178,9 +178,8 @@ fn serve(
 
     crate::register();
     let backend = Registry::global().select_best().map_err(|e| EngineError(format!("no backend: {e:?}")))?;
-    let at = *placements(cfg.spec)
-        .get(cfg.rank)
-        .ok_or_else(|| EngineError(format!("rank {} is out of range for {:?}", cfg.rank, cfg.spec)))?;
+    let at =
+        *placements(cfg.spec).get(cfg.rank).ok_or_else(|| EngineError(format!("rank {} is out of range for {:?}", cfg.rank, cfg.spec)))?;
     let device = device_for(&*backend, &at).map_err(err)?;
     let ctx = backend.open(device).map_err(|e| EngineError(format!("open device: {e:?}")))?;
 
@@ -188,16 +187,17 @@ fn serve(
     let model = family.build_model(&*weights).map_err(err)?;
     let act = DType::Bf16;
     let sizing = KvSizing {
-        tokens: cfg.kv_cache_tokens.unwrap_or(cfg.max_num_seqs * max_model_len),
+        tokens: match cfg.kv_cache_tokens {
+            Some(tokens) => tokens,
+            None => cfg.max_num_seqs.checked_mul(max_model_len).ok_or_else(|| EngineError("kv cache size overflow".into()))?,
+        },
         seqs: cfg.max_num_seqs,
+        snapshots: cfg.prefix_state_slots.unwrap_or(cfg.max_num_seqs),
     };
     let (manager, page_limits) = kv_specs::build(&ctx, c, linear, cfg.spec, act, sizing)?;
     let align = manager.segment_alignment();
     if cfg.max_num_batched_tokens < align {
-        return Err(EngineError(format!(
-            "max_num_batched_tokens {} is below the prefill alignment {align}",
-            cfg.max_num_batched_tokens
-        )));
+        return Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)));
     }
     let runner = ModelRunner::new(ctx, model, c, &manager, RunnerConfig { spec: cfg.spec, act, comm: None }).map_err(err)?;
 
@@ -210,7 +210,7 @@ fn serve(
     };
     let mut core = SchedulerCore::new(
         SchedulerConfig::default(),
-        Box::new(KvContextCache::new(kv.clone())),
+        Box::new(KvContextCache::new(kv.clone(), sizing.seqs, sizing.snapshots)),
         Box::new(RunnerWorker::new(runner, kv)),
         Box::new(FcfsPolicy::new(budget)),
     )
@@ -221,6 +221,7 @@ fn serve(
         max_model_len,
         kv_tokens = sizing.tokens,
         max_num_seqs = cfg.max_num_seqs,
+        prefix_state_slots = sizing.snapshots,
         source = if cfg.weights_dir.is_some() { "attached" } else { "random" },
         "engine ready",
     );

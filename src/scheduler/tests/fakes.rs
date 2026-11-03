@@ -22,6 +22,8 @@ pub fn token_for(id: RequestId, output_index: usize) -> TokenId {
 #[derive(Default)]
 pub struct CacheState {
     pub alignment: usize,
+    pub state_checkpoint_alignment: Option<usize>,
+    pub checkpoint_hints: HashMap<RequestId, usize>,
     /// 所有请求页表已分配 token 数之和的上限。
     pub capacity: usize,
     /// request → 页表已分配的 token 数。
@@ -38,8 +40,10 @@ pub struct FakeCache(pub Arc<Mutex<CacheState>>);
 
 impl ContextCacheManager for FakeCache {
     fn constraints(&self) -> CacheConstraints {
+        let s = self.0.lock().unwrap();
         CacheConstraints {
-            prefill_chunk_alignment: self.0.lock().unwrap().alignment,
+            prefill_chunk_alignment: s.alignment,
+            state_checkpoint_alignment: s.state_checkpoint_alignment,
         }
     }
 
@@ -59,6 +63,7 @@ impl ContextCacheManager for FakeCache {
         }
         PrefixHit {
             tokens: n,
+            checkpoint_hint: s.checkpoint_hints.get(&id).copied(),
             handle: Box::new(n),
         }
     }
@@ -125,6 +130,19 @@ impl ContextCacheManager for FakeCache {
     ) -> InterfaceResult<()> {
         let mut s = self.0.lock().unwrap();
         s.computed.insert(id, computed);
+        if s.checkpoint_hints
+            .get(&id)
+            .is_some_and(|&hint| hint <= computed)
+        {
+            s.checkpoint_hints.remove(&id);
+        }
+        if let Some(align) = s.state_checkpoint_alignment {
+            if computed % align == 0 {
+                s.prefixes
+                    .insert((ctx.namespace.clone(), ctx.token_ids[..computed].to_vec()));
+            }
+            return Ok(());
+        }
         let align = s.alignment;
         let mut n = align;
         while n <= computed {

@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use hal_api::device::OpGroup;
 use hal_api::Registry;
+use hal_api::device::OpGroup;
 use velos_infer::engine::{EngineConfig, EngineCore};
 use velos_infer::scheduler::types::{CacheNamespace, GenerationRequest, PromptInput, RequestId, SamplingParams};
 use velos_infer::scheduler::{FinishReason, SchedulerCommand, SchedulerEvent};
@@ -57,17 +57,15 @@ fn rig(cfg: EngineConfig) -> Rig {
 }
 
 fn submit(rig: &Rig, id: u64, prompt_len: usize, max_new_tokens: usize, stop: &[u32]) {
-    let sampling = Arc::new(SamplingParams {
-        temperature: 0.0,
-        top_p: 1.0,
-        seed: 0,
-        stop_token_ids: Arc::from(stop),
-        logprobs: Some(1),
-    });
+    submit_in(rig, id, prompt_len, max_new_tokens, stop, "test");
+}
+
+fn submit_in(rig: &Rig, id: u64, prompt_len: usize, max_new_tokens: usize, stop: &[u32], namespace: &str) {
+    let sampling = Arc::new(SamplingParams { temperature: 0.0, top_p: 1.0, seed: 0, stop_token_ids: Arc::from(stop), logprobs: Some(1) });
     let prompt = (1..=prompt_len as u32).collect();
     let req = GenerationRequest {
         request_id: RequestId(id),
-        namespace: CacheNamespace("test".into()),
+        namespace: CacheNamespace(namespace.into()),
         prompt: PromptInput::Ready(prompt),
         max_new_tokens,
         sampling,
@@ -198,4 +196,63 @@ fn bring_up_errors_are_reported() {
     cfg.max_num_batched_tokens = 8; // below the 16-token page
     let e = EngineCore::spawn(cfg, commands_rx, events_tx).err().expect("bring-up must fail");
     assert!(e.0.contains("alignment"), "{e}");
+}
+
+/// Consume through the final StepStats: Finished is published immediately
+/// before it, so no previous request's accounting leaks into the next run.
+fn measured_request(rig: &Rig, id: u64, namespace: &str) -> (Vec<u32>, usize) {
+    submit_in(rig, id, 40, 3, &[], namespace);
+    let (mut tokens, mut verified, mut finished) = (Vec::new(), 0, false);
+    loop {
+        match rig.events.recv_timeout(Duration::from_secs(120)).expect("engine stalled") {
+            SchedulerEvent::Token { request_id, token_id, .. } => {
+                assert_eq!(request_id, RequestId(id));
+                tokens.push(token_id);
+            }
+            SchedulerEvent::Finished { request_id, reason } => {
+                assert_eq!((request_id, reason), (RequestId(id), FinishReason::Length));
+                finished = true;
+            }
+            SchedulerEvent::StepStats(stats) => {
+                verified += stats.verified_tokens;
+                if finished {
+                    return (tokens, verified);
+                }
+            }
+            SchedulerEvent::CommandRejected { message, .. } => panic!("{message}"),
+        }
+    }
+}
+
+#[test]
+fn real_worker_reuses_hybrid_prefix_and_isolates_namespaces() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 1;
+    cfg.prefix_state_slots = Some(2);
+    let rig = rig(cfg);
+    let (cold, cold_work) = measured_request(&rig, 1, "a");
+    let (warm, warm_work) = measured_request(&rig, 2, "a");
+    let (isolated, isolated_work) = measured_request(&rig, 3, "b");
+    assert_eq!(cold, warm);
+    assert_eq!(cold, isolated);
+    assert_eq!((cold_work, warm_work, isolated_work), (42, 10, 42));
+    shutdown(rig);
+}
+
+#[test]
+fn zero_snapshot_budget_keeps_real_worker_running_without_false_hits() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.prefix_state_slots = Some(0);
+    let rig = rig(cfg);
+    let (first, first_work) = measured_request(&rig, 1, "a");
+    let (second, second_work) = measured_request(&rig, 2, "a");
+    assert_eq!(first, second);
+    assert_eq!((first_work, second_work), (42, 42));
+    shutdown(rig);
 }

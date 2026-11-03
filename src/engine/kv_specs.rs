@@ -9,12 +9,10 @@ use hal_api::backend::DeviceContext;
 use hal_api::dtype::DType;
 
 use crate::config::{Json, LayerKind, ModelConfig};
-use crate::kv_cache::{
-    build_layout, AppendCacheSpec, CacheSpec, KvCacheManager, KvCachePool, PartSpec, RollingCacheSpec, VmmManager,
-};
+use crate::kv_cache::{AppendCacheSpec, CacheSpec, KvCacheManager, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout};
 use crate::models::qwen3_5::Qwen35;
-use crate::nn::blocks::GatedDeltaNetConfig;
 use crate::nn::ParallelSpec;
+use crate::nn::blocks::GatedDeltaNetConfig;
 
 use super::{EngineError, EngineResult};
 
@@ -25,6 +23,8 @@ pub(crate) struct KvSizing {
     pub tokens: usize,
     /// Sequences that can hold linear-attention state at once.
     pub seqs: usize,
+    /// Additional whole-sequence states retained as prefix checkpoints.
+    pub snapshots: usize,
 }
 
 /// The linear-attention shape for families that have it. `ModelConfig` stays
@@ -83,14 +83,19 @@ pub(crate) fn build(
             PartSpec { shape: vec![w.value_heads, lin.value_head_dim, lin.key_head_dim], dtype: DType::F32 },
         ];
         // State form: ratio 1, one whole-sequence cell per page.
-        specs.push((Arc::new(RollingCacheSpec::new(1, 1, lin_layers, parts, 0)), sizing.seqs));
+        let slots = sizing.seqs.checked_add(sizing.snapshots).ok_or_else(|| EngineError("state cache size overflow".into()))?;
+        specs.push((Arc::new(RollingCacheSpec::new(1, 1, lin_layers, parts, page_size)), slots));
     }
     let limits = specs.iter().map(|&(_, pages)| pages.max(1)).collect();
     let pools = specs
         .into_iter()
         .map(|(s, pages)| {
             let page_bytes = build_layout(s.layout(), s.layers(), s.parts(), s.units_per_page(), 1).page_bytes();
-            let vmm = VmmManager::new(ctx.clone(), pages.max(1) * page_bytes, 1)?;
+            let bytes = pages.max(1).checked_mul(page_bytes).ok_or_else(|| hal_api::error::KernelError::InvalidArgument {
+                op: "kv_cache_sizing",
+                detail: "cache reservation size overflow".into(),
+            })?;
+            let vmm = VmmManager::new(ctx.clone(), bytes, 1)?;
             KvCachePool::new(s, vmm, ctx.default_stream().clone())
         })
         .collect::<hal_api::error::Result<Vec<_>>>()

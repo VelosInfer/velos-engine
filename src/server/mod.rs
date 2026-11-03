@@ -52,7 +52,7 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N]
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
-/// [--kv-cache-tokens N]`.
+/// [--kv-cache-tokens N] [--prefix-state-slots N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -80,6 +80,7 @@ pub struct ServerConfig {
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
     pub kv_cache_tokens: Option<usize>,
+    pub prefix_state_slots: Option<usize>,
 }
 
 impl ServerConfig {
@@ -90,6 +91,7 @@ impl ServerConfig {
         let defaults = EngineConfig::new(PathBuf::new());
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
+        let mut prefix_state_slots = defaults.prefix_state_slots;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
@@ -117,6 +119,7 @@ impl ServerConfig {
                     max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
                 }
                 "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
+                "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
                 _ => return Err(ServerError(format!("unexpected argument `{arg}`"))),
@@ -143,6 +146,7 @@ impl ServerConfig {
             max_num_seqs,
             max_num_batched_tokens,
             kv_cache_tokens,
+            prefix_state_slots,
         })
     }
 
@@ -157,6 +161,7 @@ impl ServerConfig {
             max_num_seqs: self.max_num_seqs,
             max_num_batched_tokens: self.max_num_batched_tokens,
             kv_cache_tokens: self.kv_cache_tokens,
+            prefix_state_slots: self.prefix_state_slots,
         }
     }
 }
@@ -425,11 +430,12 @@ mod tests {
     #[test]
     fn from_args_parses_weight_source() {
         let cfg = ServerConfig::from_args(
-            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1"].into_iter().map(String::from),
+            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1", "--prefix-state-slots", "0"].into_iter().map(String::from),
         )
         .unwrap();
         assert_eq!(cfg.weights_dir.as_deref(), Some(Path::new("/dev/shm/w")));
         assert_eq!((cfg.spec.tp, cfg.spec.ep, cfg.rank), (2, 1, 1));
+        assert_eq!(cfg.engine().prefix_state_slots, Some(0));
         // rank must be in range for tp*ep.
         assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "2"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--tp", "0"].into_iter().map(String::from)).is_err());

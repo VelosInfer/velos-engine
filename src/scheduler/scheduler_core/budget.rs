@@ -76,6 +76,36 @@ impl BudgetLeft {
     }
 }
 
+/// 在已满足 token 预算的范围内保留 align checkpoint。跨过多个 block 的一次执行
+/// 只在最终位置产生状态；历史回放预算不足一个 block 时允许私有状态继续推进。
+pub(super) fn checkpoint_end(
+    start: usize,
+    mut end: usize,
+    known: usize,
+    prompt: usize,
+    align: usize,
+    hint: Option<usize>,
+) -> usize {
+    let replay_end = prompt.max(known.saturating_sub(1));
+    if start >= replay_end {
+        return end;
+    }
+    if end < replay_end {
+        let aligned = end / align * align;
+        if aligned > start {
+            end = aligned;
+        }
+    }
+    let next_boundary = (start % align != 0).then(|| start.saturating_add(align - start % align));
+    let last_boundary = known / align * align;
+    [next_boundary, Some(last_boundary), hint]
+        .into_iter()
+        .flatten()
+        .filter(|&stop| start < stop && stop < end)
+        .min()
+        .unwrap_or(end)
+}
+
 /// `[start, end)` 中属于 prompt 的位置数与其后的位置数。
 pub(super) fn split_charge(start: usize, end: usize, prompt: usize) -> (usize, usize) {
     let prefill = end.min(prompt).saturating_sub(start);
@@ -152,5 +182,34 @@ mod tests {
         assert_eq!(l.charge(2, 7, 4), (2, 3));
         assert_eq!((l.total, l.prefill, l.decode, l.requests), (5, 8, 7, 1));
         assert!(l.has_room());
+    }
+
+    #[test]
+    fn checkpoint_tail_is_saved_without_stopping_at_every_block() {
+        assert_eq!(checkpoint_end(0, 70, 70, 70, 16, None), 64);
+        assert_eq!(checkpoint_end(64, 70, 70, 70, 16, None), 70);
+        // 整块 prompt 不强制在 N - block_size 增加一次执行。
+        assert_eq!(checkpoint_end(0, 64, 64, 64, 16, None), 64);
+    }
+
+    #[test]
+    fn checkpoint_replay_can_advance_under_a_sub_block_decode_budget() {
+        // prompt 已完成，抢占后仅有三个 decode token 的回放预算。
+        let end = left(64, 64, 3, 1)
+            .clamp_end(18, 40, 16, usize::MAX, 16)
+            .unwrap();
+        assert_eq!(checkpoint_end(18, end, 40, 16, 16, None), 21);
+        // 能跨过边界时先停在 32；接下来仍可推进到尾部。
+        assert_eq!(checkpoint_end(21, 38, 40, 16, 16, None), 32);
+        assert_eq!(checkpoint_end(32, 40, 40, 16, 16, None), 40);
+        // 单 token 稳态 decode 不额外切分。
+        assert_eq!(checkpoint_end(39, 40, 40, 16, 16, None), 40);
+    }
+
+    #[test]
+    fn checkpoint_hint_only_shortens_the_budgeted_range() {
+        assert_eq!(checkpoint_end(16, 32, 70, 70, 16, Some(48)), 32);
+        assert_eq!(checkpoint_end(32, 64, 70, 70, 16, Some(48)), 48);
+        assert_eq!(checkpoint_end(48, 64, 70, 70, 16, None), 64);
     }
 }

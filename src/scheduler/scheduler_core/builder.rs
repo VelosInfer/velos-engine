@@ -4,11 +4,11 @@
 use std::collections::HashSet;
 
 use super::{
-    budget::BudgetLeft,
+    budget::{BudgetLeft, checkpoint_end},
     state::{CoreState, QueueState, RequestRuntime},
 };
 use crate::scheduler::{
-    cache::{AllocateOutcome, ContextCacheManager, PrefixHit},
+    cache::{AllocateOutcome, CacheConstraints, ContextCacheManager, PrefixHit},
     policy::{BatchBuilder, Budget, Candidate, ScheduleOutcome, WorkSelection},
     types::{InterfaceError, PendingTokens, RequestId},
     worker::WorkerExecutor,
@@ -48,6 +48,7 @@ pub(super) struct StepBuilder<'a> {
     worker: &'a mut dyn WorkerExecutor,
     left: BudgetLeft,
     align: usize,
+    checkpoint_align: Option<usize>,
     max_draft_tokens: usize,
     /// 两个队列各自的遍历位置；规划中请求移入、移出队列时同步修正。
     running_pos: usize,
@@ -64,7 +65,7 @@ impl<'a> StepBuilder<'a> {
         cache: &'a mut dyn ContextCacheManager,
         worker: &'a mut dyn WorkerExecutor,
         budget: Budget,
-        align: usize,
+        constraints: CacheConstraints,
         max_draft_tokens: usize,
     ) -> Self {
         Self {
@@ -72,7 +73,8 @@ impl<'a> StepBuilder<'a> {
             cache,
             worker,
             left: BudgetLeft::new(budget),
-            align,
+            align: constraints.prefill_chunk_alignment,
+            checkpoint_align: constraints.state_checkpoint_alignment,
             max_draft_tokens,
             running_pos: 0,
             admission_pos: 0,
@@ -119,6 +121,26 @@ impl<'a> StepBuilder<'a> {
                 "lookup for {id:?} returned {tokens} tokens beyond the limit {limit}"
             ));
             return None;
+        }
+        if self
+            .checkpoint_align
+            .is_some_and(|align| hit.tokens % align != 0)
+        {
+            self.fail(format!(
+                "lookup for {id:?} returned an unaligned state prefix"
+            ));
+            return None;
+        }
+        if let Some(hint) = hit.checkpoint_hint {
+            if hint <= hit.tokens
+                || hint > limit
+                || !self.checkpoint_align.is_some_and(|align| hint % align == 0)
+            {
+                self.fail(format!(
+                    "lookup for {id:?} returned invalid checkpoint hint {hint}"
+                ));
+                return None;
+            }
         }
         Some(hit)
     }
@@ -216,23 +238,29 @@ impl BatchBuilder for StepBuilder<'_> {
             return ScheduleOutcome::Failed;
         };
         let (known, prompt, computed) = (req.tokens.len(), req.prompt_len, req.computed);
+        let pending_checkpoint = req.checkpoint_hint;
         let admission = req.queue == QueueState::Admission;
         // 投机关闭：decode_mode 被忽略，一律按 Normal 规划（SchedulerConfig::speculative）。
         // admission 请求没有页表：在这里 lookup，紧接着 allocate，中间不夹其他分配，
         // 命中的前缀不会在采用前被驱逐；截不出范围时丢弃命中。
-        let (start, hit) = if admission {
+        let (start, hit, checkpoint_hint) = if admission {
             let Some(hit) = self.lookup(id) else {
                 return ScheduleOutcome::Failed;
             };
-            (hit.tokens, Some(hit))
+            let checkpoint_hint = hit.checkpoint_hint;
+            (hit.tokens, Some(hit), checkpoint_hint)
         } else {
-            (computed, None)
+            (computed, None, pending_checkpoint)
         };
         let Some(end) = self
             .left
             .clamp_end(start, known, prompt, s.max_tokens, self.align)
         else {
             return ScheduleOutcome::NoBudget;
+        };
+        let end = match self.checkpoint_align {
+            Some(align) => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
+            None => end,
         };
         match self.cache.allocate(id, hit, end) {
             Err(e) => {
@@ -257,6 +285,7 @@ impl BatchBuilder for StepBuilder<'_> {
                     if let Some(req) = self.state.requests.get_mut(&id) {
                         req.queue = QueueState::Running;
                         req.computed = start;
+                        req.checkpoint_hint = checkpoint_hint;
                     }
                 }
                 ScheduleOutcome::Scheduled {
@@ -310,6 +339,7 @@ impl BatchBuilder for StepBuilder<'_> {
         if let Some(req) = self.state.requests.get_mut(&id) {
             req.queue = QueueState::Admission;
             req.computed = 0;
+            req.checkpoint_hint = None;
         }
         self.preempted.insert(id);
         self.out.preemptions += 1;

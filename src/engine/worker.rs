@@ -3,8 +3,9 @@
 //! [`KvContextCache`](super::context_cache::KvContextCache) allocated for it.
 //!
 //! The runner returns once its step has drained, so `launch` runs the step
-//! and `wait` only hands the report over. Sampling is still the runner's
-//! bringup stub (token 0), and logprobs are placeholders of the right shape.
+//! and `wait` only hands the report over. Each launch reads the latest page
+//! tables, including Append pages deduplicated after the previous step.
+//! Logprobs are still placeholders of the right shape.
 
 use crate::runner::{self, ModelRunner, SeqStep, StepBatch};
 use crate::scheduler::cache::CacheView;
