@@ -12,7 +12,7 @@
 >
 > Velos 的 `ModelRunner` 应该是一个“单步执行器”：接收 scheduler 已经 reserve 好的 `PreparedStep`，把它编译成设备 metadata，提交一次 forward，并用 `StepHandle` 表达异步完成和资源回收。它不负责调度策略，也不拥有 page accounting。
 >
-> 当前实现已经形成可 bring-up 的同步执行链，但还缺少真实的 embedding/lm head、明确的 cache ownership、多 pool 绑定、事务式 reserve 和异步完成语义。vLLM 值得借鉴的是持久化输入与 cache group 组织，SGLang 值得借鉴的是显式 forward mode、`ScheduleBatch -> ForwardBatch` 分层和 hybrid state pool；两者的巨型 runner 都不应原样搬入 Rust。
+> 当前实现已经形成可 bring-up 的同步执行链，但还缺少明确的 cache ownership、多 pool 绑定、事务式 reserve 和异步完成语义。vLLM 值得借鉴的是持久化输入与 cache group 组织，SGLang 值得借鉴的是显式 forward mode、`ScheduleBatch -> ForwardBatch` 分层和 hybrid state pool；两者的巨型 runner 都不应原样搬入 Rust。
 
 ## 四层运行状态 · 2026-10-21
 
@@ -22,9 +22,11 @@ conv/SSM state，full attention 使用独立的 append KV pool。状态形状来
 Qwen 的私有配置无需重新放回公共 `ModelConfig`。
 
 `execute_with_hidden` 支持显式传入 `[new_tokens, hidden]` activation bytes，用于前四层的实际
-权重验证；token-only 的 `execute` 仍使用零 hidden。Qwen3.5 的 input、post-attention、Q/K
-norm 使用 `1 + weight` 的 Gemma RMSNorm 约定。当前 MLP 是 norm 占位，embedding、MoE、
-final norm、lm head、sampler 还没有完整执行，所以四层验证不等于端到端文本生成。
+权重验证；模型带 `Head` 时，`execute` 从 token id 做 embedding。Qwen3.5 的 input、post-attention、Q/K
+norm 使用 `1 + weight` 的 Gemma RMSNorm 约定。MLP 子层现在是稀疏 MoE（host 端路由 + 逐专家 GEMM），
+runner 对需要采样的序列在最后一行执行 final norm、lm head 与采样（本段 MLP、embedding 与采样的描述已按
+2026-11-03 的代码更新）。下面的四层验证使用显式 hidden，不等于端到端文本生成；全量检查点的端到端生成由
+`tests/model_runner.rs` 覆盖。
 
 集成检查涵盖三层 GDN 的 prefill/decode、单层 paged attention、跨页混合 batch，
 并比较“一次 prefill 五个 token”和“prefill 四个 token 后 decode 一个 token”的 recurrent state。
@@ -129,7 +131,7 @@ sequenceDiagram
     R->>M: real forward
     M->>M: append K/V or update recurrent state
     R->>E: synchronize stream
-    E-->>R: sampled token (current stub: 0)
+    E-->>R: sampled token
     R-->>S: StepOutput
     S->>K: release; reclaim after runner sync
 ```
@@ -143,15 +145,16 @@ sequenceDiagram
 | `KvBinding` | 初始化每个 full/linear layer 的设备 operand | 目前按 family 的第一个 pool 绑定，且依赖 `'static` view |
 | `KvMeta` / `PrefillPlan` | 为一次 forward 构造 attention metadata | 当前默认一个 forward 一个 plan，隐含 homogeneous shape 假设 |
 | `Executor` / `DeviceArena` | sizing、arena 分配、kernel 发射 | 同一 forward 做 sizing 与 real pass 是正确方向，应保留并加入 shape cache |
-| `StepOutput` | 返回 sampled token | 目前没有 lm head；应明确 logits 与 sampled 两种输出模式 |
+| `StepOutput` | 返回 sampled token | 目前只返回 sampled token（未请求采样的序列为 `None`），不返回 logits；应明确 logits 与 sampled 两种输出模式 |
 | `KvCacheManager` | page 分配、sequence table、release/reclaim | 应继续由 scheduler/cache 层拥有 accounting，runner 只读稳定 storage view |
 
 ### Bring-up 限制
 
 下面几项是当前代码的已知占位，不应被误读为最终协议：
 
-- token ids 没有进入 embedding；`execute` 输入零 hidden，`execute_with_hidden` 输入调用方准备的 activations；
-- 没有 final norm、lm head 和真实 sampler，所有请求 sample 都返回 token `0`；
+- embedding、final norm、lm head 与采样已在 runner 内实现，但要求模型带 `Head`；不带 `Head` 的裸层栈输入零 hidden 且不能采样，`execute_with_hidden` 输入调用方准备的 activations；
+- 采样在 host 与设备间往返：temperature 为 0 时在 host 上取 argmax，其余请求把 logits 在 host 上转成 F32 再上传，由设备 softmax 与后端 sampling kernel 抽样；
+- MoE 路由在 host 上完成，需要读回 router logits 并同步，尚不支持 EP；
 - `KvBinding::new`、部分 `KvMeta`/layout 校验仍以 panic 表达 wiring 错误；
 - runner 通过 cache pool 的第一个 family 实例推断绑定关系；
 - `execute` 已经等待 stream 完成，尚未真正返回异步完成句柄。
@@ -169,7 +172,7 @@ sequenceDiagram
 | metadata | 每步构造 `KvMeta`/`PrefillPlan` | runner 持有 input、position、query starts、seq lens、request indices 等持久 buffer | `ForwardBatch` 直接持有 positions、seq lens、KV locations、sampling 和 speculative metadata |
 | KV ownership | manager 与 binding 混合 → `CacheStorage` + `CacheAccounting` 分离 | `KVCacheBlocks` 等 opaque allocation result，按 cache group/spec 协调 | `ReqToTokenPool`、`TokenToKVPoolAllocator`、`KVCache` 三层分工 |
 | 多 pool / hybrid | 当前取第一个 family pool → `CachePlan` 按 layer 显式绑定 | cache groups、KV specs、sliding window、external connector | full KV、SWA、index cache、Mamba/linear state 等独立 pool |
-| 输入输出 | 当前无 embedding/lm head，sample 固定 0 → `ModelIo + Sampler` | runner 内含 logits/sampler、async output copy | `forward()` 与 `sample()` 分开，便于异步和路径扩展 |
+| 输入输出 | 当前 runner 内含 embedding / lm head / 采样（host argmax 或设备抽样），无 logits 输出模式 → `ModelIo + Sampler` | runner 内含 logits/sampler、async output copy | `forward()` 与 `sample()` 分开，便于异步和路径扩展 |
 | 异步完成 | 当前同步 stream → `StepHandle + Event` | 独立 copy stream/event 将 sampled token 和 logprobs 搬回 host | forward stream、CUDA graph 和 overlap 路径由 runner 协调 |
 | 图与性能 | 当前 sizing pass，无 graph cache → `BatchSignature` 与 graph shape cache | warmup、CUDA graph dispatcher、persistent buffers | eager runner、prefill graph runner、decode graph runner |
 | speculative decode | 尚未实现 | proposer、rejection sampler、draft/target 路径集成在 worker runner | draft runner、target verify 和专门 forward modes |
@@ -463,7 +466,7 @@ pub struct StepTrace {
 | 阶段 | 目标 | 主要工作 | 退出条件 |
 | --- | --- | --- | --- |
 | Phase 0 | 固定 bring-up 契约 | `KvBinding`/`KvMeta` 增加 `Result` 路径；reserve rollback；layer/config 一致性检查；混合层集成测试 | 错误输入不 panic，reserve 失败无残留 allocation |
-| Phase 1 | 补齐真实数据路径 | embedding、final norm、lm head、logits 选择、真实 sampler、packed input upload | token id 影响 logits，sample 不再固定为 `0` |
+| Phase 1 | 补齐真实数据路径（embedding、final norm、lm head 与采样已落地） | logits 选择、packed input upload | token id 影响 logits，sample 不再固定为 `0`（已达成） |
 | Phase 2 | 收紧 cache ownership | 拆 `CacheStorage`/`CacheAccounting`；引入 `CachePlan`、`PoolId`、generation；移除 cache 的 `'static` lifetime 假设 | runner 可独立于 manager accounting 生命周期存在 |
 | Phase 3 | 支持异构模型 | 多 pool、full-only、linear-only、mixed、多个 attention plan、显式 `ForwardMode` | 同一 runner 接口覆盖三类模型和多种 shape |
 | Phase 4 | 异步与性能 | `execute -> StepHandle`；event reclaim；persistent buffers；sizing cache；copy stream；评估 CUDA Graph | staging/arena/page 只能在 completion 后复用，性能路径可观测 |
@@ -474,7 +477,7 @@ pub struct StepTrace {
 - [ ] 任意一个 pool reserve 失败都不会留下本次调用的部分 allocation。
 - [ ] runner 不依赖 pool `Vec` 中“第一个 append/rolling pool”的位置。
 - [ ] malformed step、page id、shape overflow 和 layout mismatch 都返回错误。
-- [ ] 输入 token id 实际参与 embedding，输出 token 来自真实 logits。
+- [x] 输入 token id 实际参与 embedding，输出 token 来自真实 logits。
 - [ ] `execute` 的异步/同步语义清晰，reclaim 只能在 completion 之后发生。
 - [ ] full-only、linear-only、mixed full/linear 三种模型都通过同一个 runner facade。
 - [ ] 不同 attention shape 可以使用不同 plan，不依赖 `debug_assert!` 暴露错误。

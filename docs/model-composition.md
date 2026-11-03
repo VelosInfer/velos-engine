@@ -45,7 +45,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
 
 可复用子块的集合,每个是一个 `Module`,body 发真核:
 
-- **通用块**(直接在 `blocks/`):`MlpModule`(当前仅 post-attention Gemma RMSNorm,代替未接入的 MoE)、`QkvPrepare`(融合 QKV 投影 → split(含可选 output gate)→ per-head QK-norm → RoPE)。
+- **通用块**(直接在 `blocks/`):`MlpModule`(post-attention 稀疏 MoE 子层:Gemma RMSNorm → host 端路由 → 逐专家 GEMM + `silu_and_mul` → 按槽位 scatter 求和,带可选的 sigmoid 门控 shared expert;暂不支持 EP)、`QkvPrepare`(融合 QKV 投影 → split(含可选 output gate)→ per-head QK-norm → RoPE)。
 - **共享助手/词汇**:`linear`(`Weight::Float` → `gemm`;`Weight::Fp8` → 动态量化 + `quant_gemm`,activation scale 布局读 `capabilities`)、`gemma_rms_norm`、`residual_add`、`all_reduce`(行并行 epilogue)、`contiguous`(strided view 打包);`Weight`、`AttentionWeights` / `MlpWeights` / `LinearAttentionWeights`(权重 bundle)。公共形状 knob 取 `crate::config::DecoderConfig`,GDN 自己持有专属配置。
 - **Mixer 与层块**:`GatedAttention`(门控全注意力,`atten_module.rs`)、`Qwen3GatedDeltaNet`(线性 attention,`linear_attention.rs`)、`TokenMixer::{Full, Linear}`、`TransformerLayer`(残差在层内,`layer_module.rs`)。家族在 `models/<family>/` 组装。
 
@@ -63,9 +63,9 @@ hal_api(外部)Executor → Kernels → 后端 kernel
   ```
   四者走同一棵权重组件树(如 `Qwen35Weights = DecoderModel<Mixer, SparseMoe>`),名字由同一组件定义:`lookup_weights` 得到按层具名的 refs,`build_model` 把它们转成块的 bundle;驻留 tensor 的 shape/dtype 由启动校验检查。
 - **`family_for(config_json)`**:模型选择缝,唯一点名具体家族的地方;`model_type` → 家族对象(当前 `qwen3_5_moe`)。
-- **Qwen3.5 组装(`models/qwen3_5/model.rs`)**:按 `layer_types` 依次构建 GDN / full-attention mixer,前四层是 GDN → GDN → GDN → gated full attention。两个类别分别编号 `state_index` / `attn_index`。FFN 一律用 norm-only 的 `MlpModule` 顶替 MoE;embedding / final norm / lm_head 已加载、查找,但尚不参与计算。
+- **Qwen3.5 组装(`models/qwen3_5/model.rs`)**:按 `layer_types` 依次构建 GDN / full-attention mixer,前四层是 GDN → GDN → GDN → gated full attention。两个类别分别编号 `state_index` / `attn_index`。FFN 为稀疏 MoE 的 `MlpModule`;embedding / final norm / lm_head 由 `ModelRunner`(模型带 `Head` 时)使用:对 token id 做 embedding gather,并对需要采样的序列在最后一行上做 final norm + lm_head 与采样。
 - `tests/forward.rs`(公开 API):config → metadata → slab → 加载 → 校验 → build_model → sizing + 直接 forward。读取 `VELOS_TEST_WEIGHTS` 或 `.weight/qwen3.6-4layers`;缺权重时用四层 tiny fixture 的随机驻留权重。后端具备 Collective 时覆盖 TP=1/2,有真实权重且两种 TP 都执行时比较输出。H20 当前实测为真实 BF16、TP=1,TP=2 因缺 Collective 跳过。
-- `tests/model_runner.rs`:在同一加载/装配链路上构建 `ModelRunner`,用显式 BF16 hidden 验证 prefill、decode、跨页 mixed batch、三个 GDN 层的 state 更新及 arena 复用。测试手工 reserve 页表并构造 StepBatch,未接 scheduler 的服务循环。
+- `tests/model_runner.rs`:在同一加载/装配链路上构建 `ModelRunner`,手工 reserve 页表并构造 StepBatch,未接 scheduler 的服务循环。`all_layers_prefill_decode_and_mixed_batch` 覆盖 prefill、decode、跨页 mixed batch 与 arena 复用;有权重时再做 greedy 与采样生成,checkpoint 带 `tokenizer.json` 时用 chat template 渲染 prompt 并解码文本。`tensor_parallel_greedy_matches_across_ranks` 检查 TP 各 rank 的 greedy 输出一致,后端缺 Collective 时跳过。
 
 ## 5. 生命周期
 
@@ -87,7 +87,7 @@ engine 代码与单测**都不区分 backend**,以便有 GPU 后同一套测试�
 ## 7. 当前限制 / 待落地
 
 - **已落地**:残差、GDN prefill/decode、paged KV append/read、cache/state pools、ModelRunner 与 weight daemon/IPC。sizing 使用 `Executor::set_sizing` + counting arena,测量 metadata/device workspace/activations,不含常驻权重、cache 或 host pinned staging。
-- **MLP 仍是 norm-only 占位**:不执行 routing 或专家 GEMM。GDN 与 full-attention 链路调用真实算子,但完整模型语义仍缺 MoE、embedding、final norm、lm head 和 sampler。`execute` 输入零 hidden,`execute_with_hidden` 接受准备好的 activations,请求采样时返回 token 0。
+- **MoE 与采样的边界**:`MlpModule` 在 host 端做 routing(读回 router logits、按专家分组),因此每个 MoE 层有一次同步点;专家 GEMM 逐专家发射,未融合;暂不支持 EP。模型带 `Head` 时,`execute` 走 embedding → 层栈 → final norm → lm_head → 采样(temperature 为 0 取 host argmax,其余走设备 softmax + 后端 sampling kernel)。`execute_with_hidden` 以调用方准备好的 activations 替换 embedding;不带 `Head` 的裸层栈输入零 hidden,不能采样。
 - **单 frame 简化**:一个 frame 装整次 forward 的激活,run 内不 per-layer rewind。生产要按 `tensor-memory.md` 拆 `io`(ping-pong)/ 每层 `scratch`(+ ScratchRing),那是改 `run`、不动 `Module` 契约。
 - **Cache binding 限制**:当前按 family 取第一个 append / rolling pool,KV 为 layer-major,状态要求 dense slab stride;多 pool 的逐 layer 映射和存储寿命约束仍需完善。
 - **权重格式边界**:loader 接受 BF16 与 FP8 block-scale 组件,按 TP/EP 切分。H20 的源 BF16 checkpoint 使用 packed experts,本次经独立脚本转换为逐专家命名后加载,未改动源权重。跨进程 daemon 有独立测试,本次 H20 runner 直接在进程内使用 slab。
