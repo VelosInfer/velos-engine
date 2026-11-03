@@ -15,7 +15,7 @@ use super::cache_spec::{CacheSpec, Family, LayoutKind, PartSpec, Page};
 use super::vmm::VmmManager;
 
 /// Bytes of one semantic unit of one part: the shape's product × dtype size.
-fn unit_bytes(part: &PartSpec) -> usize {
+pub(crate) fn unit_bytes(part: &PartSpec) -> usize {
     let mut elems = 1;
     for &d in &part.shape {
         elems *= d;
@@ -528,8 +528,8 @@ impl KvCachePool {
     }
 
     /// Absolute device pointer of reservation offset `off`.
-    fn ptr(&self, off: usize) -> DevicePtr {
-        DevicePtr { base: (self.vmm.base() + off) as u64, byte_offset: 0 }
+    pub(crate) fn ptr(&self, off: usize) -> DevicePtr {
+        self.vmm.ptr(off)
     }
 
     /// Page `q`'s holder count; panics unless it is `Allocated`.

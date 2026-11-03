@@ -142,14 +142,14 @@ impl QkvPrepare<'_> {
                 .as_strided(&[tokens, local_kv, hd], &[fused as isize, hd as isize, 1]),
         )?;
 
-        // _apply_qk_norm: RMSNorm over head_dim, per (token, head), in place.
+        // Qwen3.5 _apply_qk_norm: zero-centered RMSNorm over head_dim, per (token, head), in place.
         {
             let (out, inp) = q.as_inout();
-            ctx.exec.rms_norm(out, inp, self.q_norm_w, cfg.eps)?;
+            ctx.exec.gemma_rms_norm(out, inp, self.q_norm_w, cfg.eps)?;
         }
         {
             let (out, inp) = k.as_inout();
-            ctx.exec.rms_norm(out, inp, self.k_norm_w, cfg.eps)?;
+            ctx.exec.gemma_rms_norm(out, inp, self.k_norm_w, cfg.eps)?;
         }
 
         // rotary_emb: RoPE on q and k in one launch (they share the schedule).

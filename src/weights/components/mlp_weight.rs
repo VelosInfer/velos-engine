@@ -117,6 +117,60 @@ impl Experts {
         let per = self.count / (at.spec.ep.max(1) as usize);
         at.ep_rank * per..(at.ep_rank + 1) * per
     }
+
+    /// Loads the packed layout newer Hugging Face exports write: one
+    /// `{name}.gate_up_proj` `[E, 2I, H]` (each expert `[gate | up]`) and one
+    /// `{name}.down_proj` `[E, H, I]`, no `.weight` suffix. Plain float only;
+    /// the per-expert path handles the block-scale checkpoints.
+    fn load_packed(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()> {
+        if block(self.quant).is_some() {
+            return Err(WeightError(format!("`{src}.{}`: packed experts are only supported unquantized", self.name)));
+        }
+        let (e, h, i) = (self.count, self.hidden, self.intermediate);
+        let view = |p: &str, shape: [usize; 3]| {
+            let v = ckpt.view(&join(src, &format!("{}.{p}", self.name)))?;
+            if v.meta.dtype != weight_dtype(self.quant) || v.meta.shape != shape {
+                return Err(WeightError(format!(
+                    "`{}`: {:?} {:?}, expected {:?} {shape:?}",
+                    v.meta.name,
+                    v.meta.dtype,
+                    v.meta.shape,
+                    weight_dtype(self.quant)
+                )));
+            }
+            Ok(v)
+        };
+        let gate_up = view("gate_up_proj", [e, 2 * i, h])?;
+        let down = view("down_proj", [e, h, i])?;
+        let es = crate::tensor_mem::dtype_bytes(weight_dtype(self.quant));
+        let (r, n) = (at.tp_rank, i / tp(at));
+        let mut metas = self.list_weights_meta(at, dst).into_iter();
+        let local = self.local(at);
+        // Per expert: this rank's gate rows, then its up rows.
+        out.store_tensor(metas.next().expect("gate_up_proj"), &mut |d| {
+            let (row, expert) = (h * es, 2 * i * h * es);
+            let mut at = 0;
+            for x in local.clone() {
+                for half in [0, i] {
+                    let from = x * expert + (half + r * n) * row;
+                    d[at..at + n * row].copy_from_slice(&gate_up.data[from..from + n * row]);
+                    at += n * row;
+                }
+            }
+        })?;
+        // Per expert: every hidden row, this rank's intermediate columns.
+        out.store_tensor(metas.next().expect("down_proj"), &mut |d| {
+            let (row, expert) = (i * es, h * i * es);
+            let mut at = 0;
+            for x in local.clone() {
+                for y in 0..h {
+                    let from = x * expert + y * row + r * n * es;
+                    d[at..at + n * es].copy_from_slice(&down.data[from..from + n * es]);
+                    at += n * es;
+                }
+            }
+        })
+    }
 }
 
 impl Component for Experts {
@@ -147,6 +201,9 @@ impl Component for Experts {
 
     fn load_weights(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()> {
         self.check_weights(at)?;
+        if ckpt.contains(&join(src, &format!("{}.gate_up_proj", self.name))) {
+            return self.load_packed(ckpt, at, src, dst, out);
+        }
         // Every local expert's tensors checked and mapped before anything is stored.
         let experts: Vec<GatedMlp> = self.local(at).map(|e| self.expert(e)).collect();
         let mut sources = Vec::with_capacity(experts.len());
@@ -370,6 +427,46 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A packed `[E, 2I, H]` / `[E, H, I]` checkpoint loads to the same bytes
+    /// as the per-expert checkpoint it was packed from, on every split.
+    #[test]
+    fn packed_experts_load_like_per_expert_ones() {
+        let moe = SparseMoe::new(64, 4, 2, 32, Some(32), None);
+        let (dir, ckpt) = checkpoint("moe-bf16", moe.ckpt_sources(SRC));
+        let read = |e: usize, p: &str| ckpt.read(&name(SRC, &format!("mlp.experts.{e}.{p}.weight"))).unwrap().data;
+        let (e, h, i) = (4, 64, 32);
+        let mut ts: Vec<HostTensor> = moe
+            .ckpt_sources(SRC)
+            .into_iter()
+            .filter(|(n, _, _)| !n.contains("mlp.experts."))
+            .map(|(n, _, _)| ckpt.read(&n).unwrap())
+            .collect();
+        let gate_up = (0..e).flat_map(|x| [read(x, "gate_proj"), read(x, "up_proj")].concat()).collect();
+        let down = (0..e).flat_map(|x| read(x, "down_proj")).collect();
+        ts.push(tensor(name(SRC, "mlp.experts.gate_up_proj"), DType::Bf16, vec![e, 2 * i, h], gate_up));
+        ts.push(tensor(name(SRC, "mlp.experts.down_proj"), DType::Bf16, vec![e, h, i], down));
+        let packed_dir = dir.with_extension("packed");
+        std::fs::create_dir_all(&packed_dir).unwrap();
+        crate::weights::write_safetensors(&packed_dir.join("model.safetensors"), &ts);
+        let packed = Checkpoint::open(&packed_dir).unwrap();
+        for (tp, ep) in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+            for tr in 0..tp {
+                for er in 0..ep {
+                    let at = at_ep(tp, tr, ep, er);
+                    let mut want: Vec<HostTensor> = Vec::new();
+                    moe.load_weights(&ckpt, &at, SRC, DST, &mut want).unwrap();
+                    check_load(&moe, &packed, &at, SRC, DST, &want);
+                }
+            }
+        }
+        // A packed tensor of the wrong shape is refused, not misread.
+        let small = SparseMoe::new(64, 4, 2, 16, Some(32), None);
+        let err = small.load_weights(&packed, &at(1, 0), SRC, DST, &mut Vec::new()).unwrap_err().0;
+        assert!(err.contains("expected Bf16 [4, 32, 64]"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&packed_dir).unwrap();
     }
 
     #[test]

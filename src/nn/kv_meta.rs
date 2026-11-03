@@ -14,18 +14,12 @@
 
 use hal_api::ops::attention::{KvLayout, PagedRagged};
 
-use crate::tensor_mem::Tensor;
-
-// Only the test-gated stub constructor needs these; the permanent API
-// (`ragged`, the fields) does not.
-#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::dtype::DType;
-#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::error::Result;
-#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::{Executor, PinnedScratch};
-#[cfg(any(test, feature = "test-stubs"))]
-use crate::tensor_mem::Frame;
+
+use crate::kv_cache::KvPageTable;
+use crate::tensor_mem::{Frame, Tensor};
 
 /// Owns one forward's paged-prefill ragged backing. Build it from the frame in
 /// the forward, then put [`KvMeta::ragged`] into [`Inputs`](super::Inputs).
@@ -51,9 +45,7 @@ pub struct KvMeta<'f> {
     /// outlive them — this keeps it alive for the whole forward; its drop frees
     /// the page-locked memory, which synchronizes the stream on a real
     /// accelerator, after every launch that read the device copies has been
-    /// issued. A bringup-stub concern (the pinned staging is hardcoded here, not
-    /// in the executor); the real scheduler-driven path stages its own way.
-    #[cfg(any(test, feature = "test-stubs"))]
+    /// issued.
     _staging: Vec<PinnedScratch>,
 }
 
@@ -105,6 +97,80 @@ impl<'f> KvMeta<'f> {
         })
     }
 
+    /// The real batch constructor: metadata for a batch of sequences, each
+    /// given as its page table plus how many of its **trailing** tokens are new
+    /// query rows this forward. `pool` names the append pool whose pages the
+    /// attention layers read; `page_size` is that pool's tokens per page.
+    ///
+    /// The tables must already be reserved for this step (the scheduler's
+    /// `reserve` runs before the forward), so `table.tokens()` counts the new
+    /// tokens too and the owned pages cover all of them. Per sequence `s`:
+    ///
+    /// - `qo_indptr[s+1] - qo_indptr[s]` = its new tokens;
+    /// - its pages are the first `ceil(tokens / page_size)` of the pool's
+    ///   account (the table may hold no more — append pages are allocated
+    ///   exactly by `pages_for`), concatenated into `page_indices`;
+    /// - `last_page_len` = valid slots of its final page, in `1..=page_size`.
+    ///
+    /// The query rows are the *last* `new` positions of each sequence, which is
+    /// the causal-offset convention every paged-prefill kernel follows: query
+    /// `i` of a sequence with `kv_len` tokens and `qo_len` rows sits at position
+    /// `kv_len - qo_len + i`.
+    ///
+    /// Staging and the sizing-veto contract are the stub's (see
+    /// [`Self::stub_single_request`]).
+    pub fn from_tables(
+        frame: &'f Frame<'_>,
+        exec: &Executor,
+        tables: &[(&KvPageTable, usize)],
+        pool: usize,
+        page_size: u32,
+    ) -> Result<Self> {
+        let ps = page_size as usize;
+        let mut qo_host = Vec::with_capacity(tables.len() + 1);
+        let mut kvp_host = Vec::with_capacity(tables.len() + 1);
+        let mut indices = Vec::new();
+        let mut last = Vec::with_capacity(tables.len());
+        qo_host.push(0i32);
+        kvp_host.push(0i32);
+        for &(table, new) in tables {
+            let tokens = table.tokens();
+            assert!(
+                new >= 1 && new <= tokens,
+                "a sequence contributes 1..=tokens new rows (got {new} of {tokens})",
+            );
+            let n_pages = tokens.div_ceil(ps);
+            let pages = table.pages(pool);
+            assert!(pages.len() >= n_pages, "table not reserved for {tokens} tokens");
+            indices.extend(pages[..n_pages].iter().map(|&p| p as i32));
+            qo_host.push(qo_host.last().unwrap() + new as i32);
+            kvp_host.push(kvp_host.last().unwrap() + n_pages as i32);
+            last.push(((tokens - 1) % ps + 1) as i32);
+        }
+
+        let (qo_indptr, qo_pin) = stage_i32(frame, exec, &qo_host)?;
+        let (page_indptr, kvp_pin) = stage_i32(frame, exec, &kvp_host)?;
+        let (page_indices, pi_pin) = stage_i32(frame, exec, &indices)?;
+        let (last_page_len, lpl_pin) = stage_i32(frame, exec, &last)?;
+
+        Ok(Self {
+            qo_host,
+            kvp_host,
+            qo_indptr,
+            page_indptr,
+            page_indices,
+            last_page_len,
+            page_size,
+            layout: KvLayout::Nhd,
+            _staging: vec![qo_pin, kvp_pin, pi_pin, lpl_pin],
+        })
+    }
+
+    /// Total query rows (new tokens) across the batch.
+    pub fn total_rows(&self) -> usize {
+        *self.qo_host.last().unwrap_or(&0) as usize
+    }
+
     /// A [`PagedRagged`] view over this metadata, for [`Inputs`](super::Inputs).
     /// Borrows `self`, so the `KvMeta` must outlive the forward that reads it.
     pub fn ragged(&self) -> PagedRagged<'_> {
@@ -131,7 +197,6 @@ impl<'f> KvMeta<'f> {
 /// Under a sizing dry run the `copy_h2d` is vetoed, so the device placeholder is
 /// never dereferenced; the pinned buffer is plain host memory, so writing it is
 /// harmless and it is absent from the device high-water mark.
-#[cfg(any(test, feature = "test-stubs"))]
 fn stage_i32<'f>(frame: &'f Frame<'_>, exec: &Executor, data: &[i32]) -> Result<(Tensor<'f>, PinnedScratch)> {
     let mut dev = frame.tensor(DType::I32, &[data.len()]);
     let pin = exec.pinned_scratch(core::mem::size_of_val(data))?;

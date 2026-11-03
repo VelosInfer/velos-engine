@@ -379,4 +379,3 @@ mod tests {
         assert!(err < 0.01, "summed o_proj relative error {err}");
     }
 }
-

@@ -10,9 +10,9 @@
 //! 4. **execute** — a sizing dry run, then the real forward in exactly the
 //!    measured memory.
 //!
-//! Weights come from the downloaded first four layers of Qwen3.6-35B-A3B-FP8
-//! (`.weight/qwen3.6-4layers`) when present. Otherwise — on CI — a shrunk
-//! config (`tests/fixtures/qwen3.5-tiny`) with random weights stored straight
+//! Weights come from VELOS_TEST_WEIGHTS (a BF16 checkpoint, every layer) or
+//! the downloaded `.weight/qwen3.6-4layers`. Otherwise, a shrunk BF16 config
+//! (`tests/fixtures/qwen3.5-tiny-bf16`) with random weights stored straight
 //! from its layout, so the run needs no download. Runs at tp=1 and tp=2 (one
 //! thread per rank, joined into a real collective group); the ranks of a run
 //! must agree, and on real weights so must the two runs.
@@ -32,21 +32,22 @@ use hal_api::tensor::TensorRef;
 use hal_api::trace::{OpCall, OpTrace};
 use hal_api::{Executor, Registry};
 
-use common::{bf16, download, real_checkpoint_dir, upload, Rng};
-use velos_infer::config::DecoderConfig;
-use velos_infer::models::{family_from_file, ModelFamily};
-use velos_infer::nn::{Ctx, ForwardBatch, Model, ParallelSpec};
+use common::{Rng, bf16, download, linear_config, real_checkpoint_dir, upload};
+use velos_infer::config::{DecoderConfig, LayerKind};
+use velos_infer::models::{ModelFamily, family_from_file};
+use velos_infer::nn::blocks::GatedDeltaNetConfig;
+use velos_infer::nn::{Ctx, ForwardBatch, LinearAttnInputs, LinearLayerState, Model, ParallelSpec};
 use velos_infer::tensor_mem::{DeviceArena, Frame};
 use velos_infer::weight_daemon::WeightSlab;
+use velos_infer::weights::Checkpoint;
 use velos_infer::weights::components::Placement;
 use velos_infer::weights::store_random;
-use velos_infer::weights::Checkpoint;
 
 /// Tokens in the batch.
 const T: usize = 4;
 
 /// Op groups the forward needs.
-const REQUIRED: [OpGroup; 7] = [
+const REQUIRED: [OpGroup; 8] = [
     OpGroup::Norm,
     OpGroup::Matmul,
     OpGroup::Attention,
@@ -54,6 +55,7 @@ const REQUIRED: [OpGroup; 7] = [
     OpGroup::Transform,
     OpGroup::Quant,
     OpGroup::Elementwise,
+    OpGroup::LinearAttention,
 ];
 
 #[test]
@@ -125,20 +127,21 @@ fn init() -> Option<Env> {
 struct Setup {
     family: Box<dyn ModelFamily>,
     ckpt: Option<Checkpoint>,
+    linear: GatedDeltaNetConfig,
+    /// Linear-attention (GDN) layers, each with its own recurrent state.
+    n_linear: usize,
 }
 
 fn configure() -> Setup {
-    match real_checkpoint_dir() {
-        Some(dir) => Setup {
-            family: family_from_file(&dir.join("config.json")).unwrap(),
-            ckpt: Some(Checkpoint::open(&dir).unwrap()),
-        },
-        None => {
-            eprintln!(".weight/qwen3.6-4layers not generated; using random weights");
-            let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny/config.json");
-            Setup { family: family_from_file(&config).unwrap(), ckpt: None }
-        }
-    }
+    let dir = real_checkpoint_dir();
+    let path = dir.as_ref().map(|d| d.join("config.json")).unwrap_or_else(|| {
+        eprintln!("no checkpoint; using random weights on the tiny BF16 config");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny-bf16/config.json")
+    });
+    let family = family_from_file(&path).unwrap();
+    let n_linear = family.config().layers.iter().filter(|&&k| k == LayerKind::LinearAttention).count();
+    let linear = linear_config(&path, &family.config().decoder);
+    Setup { family, linear, n_linear, ckpt: dir.map(|d| Checkpoint::open(&d).unwrap()) }
 }
 
 // ---- one tensor-parallel run --------------------------------------------------
@@ -191,10 +194,10 @@ fn run_rank(
 
     let decoder = family.config().decoder;
     let ops = Arc::new(OpNames::default());
-    let out = execute(&r, &model, &decoder, ops.clone());
+    let out = execute(&r, &model, &decoder, setup, ops.clone());
 
     check_output(&r, &out);
-    check_ops(&r, &decoder, &ops);
+    check_ops(&r, family.config(), setup.n_linear, &ops);
     out
 }
 
@@ -209,7 +212,13 @@ struct Rank {
 
 /// Opens the rank's device and joins the TP group — first, so the ranks
 /// rendezvous before any other work.
-fn init_rank(backend: Arc<dyn KernelBackend>, device: DeviceId, spec: ParallelSpec, rank: usize, comm_id: Option<CommId>) -> Rank {
+fn init_rank(
+    backend: Arc<dyn KernelBackend>,
+    device: DeviceId,
+    spec: ParallelSpec,
+    rank: usize,
+    comm_id: Option<CommId>,
+) -> Rank {
     let ctx = backend.open(device).unwrap();
     let comm = match comm_id {
         Some(id) => {
@@ -250,7 +259,8 @@ fn build_model<'w>(r: &Rank, family: &dyn ModelFamily, slab: &'w WeightSlab) -> 
 
 /// Sizes the activations with a dry run, then runs the forward for real in
 /// exactly that much memory. Returns the output hidden state.
-fn execute(r: &Rank, model: &Model<'_>, d: &DecoderConfig, ops: Arc<OpNames>) -> Vec<f32> {
+fn execute(r: &Rank, model: &Model<'_>, d: &DecoderConfig, setup: &Setup, ops: Arc<OpNames>) -> Vec<f32> {
+    let (linear, n_linear) = (setup.linear, setup.n_linear);
     // Batch data that outlives both passes: the positions, and the input
     // hidden state (the same on every rank).
     let mut persistent = DeviceArena::with_capacity(r.ctx.clone(), 4096).unwrap();
@@ -267,14 +277,16 @@ fn execute(r: &Rank, model: &Model<'_>, d: &DecoderConfig, ops: Arc<OpNames>) ->
     // Pass 1 — size: every op is a no-op against a counting arena.
     exec.set_sizing(true);
     let mut counting = DeviceArena::counting(r.ctx.device(), r.ctx.allocator().preferred_alignment());
-    forward(r, &exec, model, d, &counting.frame(), positions.as_ref(), None).expect("sizing dry run");
+    forward(r, &exec, model, d, linear, n_linear, &counting.frame(), positions.as_ref(), None)
+        .expect("sizing dry run");
     let bytes = counting.high_water();
     assert!(bytes > 0);
 
     // Pass 2 — run, in an arena of exactly the measured size.
     exec.set_sizing(false);
     let mut arena = DeviceArena::with_capacity(r.ctx.clone(), bytes).unwrap();
-    let out = forward(r, &exec, model, d, &arena.frame(), positions.as_ref(), Some(&input)).expect("forward runs");
+    let out = forward(r, &exec, model, d, linear, n_linear, &arena.frame(), positions.as_ref(), Some(&input))
+        .expect("forward runs");
     assert_eq!(arena.high_water(), bytes, "[rank {}] the real run's peak is the measurement", r.at.tp_rank);
     out
 }
@@ -286,6 +298,8 @@ fn forward(
     exec: &Executor,
     model: &Model<'_>,
     d: &DecoderConfig,
+    linear: GatedDeltaNetConfig,
+    n_linear: usize,
     frame: &Frame<'_>,
     positions: TensorRef<'_>,
     input: Option<&[u8]>,
@@ -297,7 +311,35 @@ fn forward(
         upload(&r.ctx, &*r.stream, hidden.ptr(), bytes);
     }
 
-    let batch = ForwardBatch::stub_single_request(frame, &cx, d, positions, T)?;
+    let w = linear.widths(r.at.spec);
+    let slots = frame.tensor(DType::I32, &[1]);
+    let states: Vec<_> = (0..n_linear)
+        .map(|_| {
+            let conv = frame.tensor(DType::Bf16, &[1, w.conv_dim, linear.conv_kernel - 1]);
+            let ssm = frame.tensor(DType::F32, &[1, w.value_heads, linear.value_head_dim, linear.key_head_dim]);
+            (conv, ssm)
+        })
+        .collect();
+    if input.is_some() {
+        upload(&r.ctx, &*r.stream, slots.ptr(), &0i32.to_le_bytes());
+        for (conv, ssm) in &states {
+            upload(&r.ctx, &*r.stream, conv.ptr(), &vec![0; w.conv_dim * (linear.conv_kernel - 1) * 2]);
+            upload(
+                &r.ctx,
+                &*r.stream,
+                ssm.ptr(),
+                &vec![0; w.value_heads * linear.value_head_dim * linear.key_head_dim * 4],
+            );
+        }
+    }
+    let states: Vec<_> =
+        states.iter().map(|(conv, ssm)| LinearLayerState { conv: conv.as_ref(), ssm: ssm.as_ref() }).collect();
+    let batch = ForwardBatch::stub_single_request(frame, &cx, d, positions, T)?.with_linear(LinearAttnInputs {
+        slots_host: &[0],
+        slots: slots.ptr(),
+        pool_size: 1,
+        layers: &states,
+    });
     batch.with_inputs(&cx, |inputs| {
         let out = model.forward(hidden, frame, &cx, inputs)?;
         assert_eq!(&out.desc().shape.dims[..2], &[T, d.hidden], "hidden shape preserved");
@@ -318,13 +360,18 @@ fn check_output(r: &Rank, out: &[f32]) {
 }
 
 /// The real pass issued the ops the model is made of.
-fn check_ops(r: &Rank, d: &DecoderConfig, ops: &OpNames) {
+fn check_ops(r: &Rank, c: &velos_infer::config::ModelConfig, n_linear: usize, ops: &OpNames) {
     let rank = r.at.tp_rank;
     let ops = ops.0.lock().unwrap();
-    for op in ["quant_gemm", "rope", "paged_prefill", "add"] {
-        assert!(ops.contains(&op), "[rank {rank}] the forward issued `{op}`: {ops:?}");
+    let count = |op| ops.iter().filter(|&&name| name == op).count();
+    for op in [if c.quant.is_some() { "quant_gemm" } else { "gemm" }, "rope", "paged_prefill", "add"] {
+        assert!(ops.contains(&op), "[rank {rank}] the forward issued `{op}`");
     }
-    if d.attn_output_gate {
+    for op in ["causal_conv1d", "gated_delta_prefill", "rms_norm_gated"] {
+        assert_eq!(count(op), n_linear, "[rank {rank}] each GDN layer issues {op}");
+    }
+    assert!(count("silu_and_mul") >= c.n_layers(), "[rank {rank}] every layer runs its MoE experts");
+    if c.decoder.attn_output_gate {
         assert!(ops.contains(&"sigmoid_and_mul"), "[rank {rank}] gated attention: {ops:?}");
     }
     if r.at.spec.tp > 1 {

@@ -141,6 +141,11 @@ impl VmmManager {
         self.range.ptr.base as usize + self.range.ptr.byte_offset
     }
 
+    /// Pointer at a reservation-relative offset, preserving backend handle identity.
+    pub(crate) fn ptr(&self, offset: usize) -> hal_api::tensor::DevicePtr {
+        hal_api::tensor::DevicePtr { byte_offset: self.range.ptr.byte_offset + offset, ..self.range.ptr }
+    }
+
     /// Reserved bytes (the VA cap; the pool's page capacity derives from it).
     pub fn va_bytes(&self) -> usize {
         self.range.size
