@@ -156,12 +156,13 @@ pub struct AttentionWeights<'w> {
     pub k_norm: TensorRef<'w>,
 }
 
-/// The weights a decoder **MLP** sub-layer loads — here just its pre-norm. A
-/// real MLP adds its gate/up/down projections beside its own bundle.
+/// The weights a decoder sparse-**MoE** sub-layer loads: its pre-norm plus the
+/// router, stacked experts and optional shared expert.
 #[derive(Clone, Copy)]
 pub struct MlpWeights<'w> {
     /// Pre-norm weight `[hidden]`.
     pub norm: TensorRef<'w>,
+    pub moe: crate::weights::components::MoeWeights<'w>,
 }
 
 /// A dense projection `out = x · Wᵀ` into a fresh `[tokens, n]` activation — the

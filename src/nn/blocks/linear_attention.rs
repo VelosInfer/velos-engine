@@ -356,7 +356,7 @@ mod tests {
     use crate::nn::blocks::{MlpModule, MlpWeights};
     use crate::nn::{ForwardBatch, LinearAttnInputs, LinearLayerState};
     use crate::tensor_mem::DeviceArena;
-    use crate::testutil::{download, download_bf16, placeholder_fp8_weight, upload, upload_bf16, upload_i32, view};
+    use crate::testutil::{download, download_bf16, placeholder_fp8_weight, tiny_moe, upload, upload_bf16, upload_i32, view};
 
     /// Tokens the test runs (one request).
     const T: usize = 4;
@@ -524,6 +524,7 @@ mod tests {
         upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
 
         let mlp_norm = staged_bf16(&[h], &|_| 0.0);
+        let moe = tiny_moe(&|d| staged_bf16(d, &|i| ((i as f32) * 0.013).sin() * 0.02), h);
         let layer = Qwen3GatedDeltaNet {
             weights: LinearAttentionWeights {
                 input_norm: view(&input_norm),
@@ -544,7 +545,7 @@ mod tests {
         let module: &dyn Module = if with_mlp {
             decoder_layer = TransformerLayer {
                 mixer: Some(TokenMixer::Linear(layer)),
-                mlp: MlpModule { weights: MlpWeights { norm: view(&mlp_norm) }, cfg: decoder() },
+                mlp: MlpModule { weights: MlpWeights { norm: view(&mlp_norm), moe }, cfg: decoder(), top_k: 1 },
             };
             &decoder_layer
         } else {
@@ -606,13 +607,16 @@ mod tests {
             "gated_delta_prefill",
             "rms_norm_gated",
         ];
+        if with_mlp {
+            expected.extend(["copy_d2d", "silu_and_mul", "sigmoid_and_mul"]);
+        }
         if spec.tp > 1 {
             expected.push("all_reduce");
         }
         for op in expected {
             assert!(ops.contains(&op), "[rank {rank}] layer issued `{op}`: {ops:?}");
         }
-        // Fused qkvz and out_proj; the MLP remains a norm-only stand-in.
+        // Fused qkvz and out_proj; the MoE's bf16 router and experts use float `gemm`.
         let fp8_gemms = ops.iter().filter(|&&o| o == "quant_gemm").count();
         assert_eq!(fp8_gemms, 2, "[rank {rank}] FP8 GEMMs: {ops:?}");
         // The pipeline order: conv before the scan, the scan before its norm.
@@ -638,7 +642,9 @@ mod tests {
             + fp8(wd.value_size, h)
             + fp8(h, wd.value_size);
         let pools = 2 * wd.conv_dim * (c.conv_kernel - 1) + 4 * wd.value_heads * c.value_head_dim * c.key_head_dim;
-        weights + 2 * h + pools + 4 * (1 + T) + 64 * 32
+        // The MLP's pre-norm plus `tiny_moe`'s bf16 router and experts.
+        let moe = 2 * h + 100 * h;
+        weights + moe + pools + 4 * (1 + T) + 64 * 40
     }
 
     // ── numerics: the layer against a host oracle ────────────────────────────

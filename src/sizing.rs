@@ -85,7 +85,10 @@ mod tests {
                 q_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
                 k_norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[hd])),
             });
-            let mlp = MlpWeights { norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])) };
+            let mlp = MlpWeights {
+                norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
+                moe: crate::testutil::tiny_moe(&|d| frame.tensor(DType::Bf16, d), H),
+            };
             layers.push(layer(&c.decoder, attention, mlp));
         }
         Model::new(layers)

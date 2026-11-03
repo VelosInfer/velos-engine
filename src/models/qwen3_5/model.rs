@@ -1,18 +1,23 @@
 //! Qwen3.5 model assembly from resident weights. Linear and full attention
-//! run their mixers. The MLP is still a norm-only stand-in; embedding,
-//! final norm and head are loaded but not executed by this decoder stack.
+//! run their mixers; the MLP is the host-routed sparse MoE ([`MlpModule`]).
 
 use crate::config::{DecoderConfig, qwen3_5::LinearAttentionConfig};
 use crate::nn::blocks::{
     AttentionWeights, GatedAttention, GatedDeltaNetConfig, LinearAttentionWeights, MlpModule, MlpWeights,
     Qwen3GatedDeltaNet, TokenMixer, TransformerLayer,
 };
-use crate::nn::{Model, Module};
+use crate::nn::{Head, Model, Module};
 
 use super::weights::{MixerRefs, Qwen35WeightRefs};
 
 /// Assemble every configured layer in checkpoint order.
-pub fn build_model<'w>(d: &DecoderConfig, linear: &LinearAttentionConfig, w: &Qwen35WeightRefs<'w>) -> Model<'w> {
+/// `top_k` is the number of routed experts per token (`num_experts_per_tok`).
+pub fn build_model<'w>(
+    d: &DecoderConfig,
+    linear: &LinearAttentionConfig,
+    top_k: usize,
+    w: &Qwen35WeightRefs<'w>,
+) -> Model<'w> {
     let gdn = GatedDeltaNetConfig {
         hidden: d.hidden,
         key_heads: linear.key_heads,
@@ -64,11 +69,11 @@ pub fn build_model<'w>(d: &DecoderConfig, linear: &LinearAttentionConfig, w: &Qw
             };
             Box::new(TransformerLayer {
                 mixer: Some(mixer),
-                mlp: MlpModule { weights: MlpWeights { norm: l.post_norm }, cfg: *d },
+                mlp: MlpModule { weights: MlpWeights { norm: l.post_norm, moe: l.ffn }, cfg: *d, top_k },
             }) as Box<dyn Module + 'w>
         })
         .collect();
-    Model::new(layers)
+    Model::new(layers).with_head(Head { embed: w.embed, norm: w.norm, lm_head: w.lm_head, eps: d.eps })
 }
 
 /// Single full-attention fixture for activation-sizing tests.
@@ -80,6 +85,6 @@ pub(crate) fn layer<'w>(
 ) -> Box<dyn Module + 'w> {
     Box::new(TransformerLayer {
         mixer: attention.map(|weights| TokenMixer::Full(GatedAttention { weights, cfg: *d, attn_index: 0 })),
-        mlp: MlpModule { weights: mlp, cfg: *d },
+        mlp: MlpModule { weights: mlp, cfg: *d, top_k: 1 },
     })
 }

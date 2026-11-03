@@ -19,6 +19,7 @@ use hal_api::tensor::{DevicePtr, TensorRef};
 
 use crate::nn::blocks::Weight;
 use crate::tensor_mem::{Frame, Tensor};
+use crate::weights::components::{ExpertsWeights, MoeWeights};
 
 fn bytes(n: usize) -> usize {
     n * std::mem::size_of::<f32>()
@@ -141,6 +142,24 @@ pub(crate) fn placeholder_fp8_weight<'f>(frame: &'f Frame<'_>, n: usize, k: usiz
         scale_layout: ScaleLayout::RowMajor,
         logical_shape: shape(&[n, k]),
     })
+}
+
+/// A two-expert, `I = 8` bf16 sparse-MoE bundle over `hidden` — the smallest
+/// real MoE a block test can hand an `MlpModule`. `alloc` makes each tensor
+/// (uninitialised, or staged with whatever values the caller wants); no shared
+/// expert, so only the router + routed experts run.
+pub(crate) fn tiny_moe<'f>(alloc: &dyn Fn(&[usize]) -> Tensor<'f>, hidden: usize) -> MoeWeights<'f> {
+    const E: usize = 2;
+    const I: usize = 8;
+    MoeWeights {
+        router: Weight::Float(view(&alloc(&[E, hidden]))),
+        experts: ExpertsWeights {
+            gate_up_proj: Weight::Float(view(&alloc(&[E, 2 * I, hidden]))),
+            down_proj: Weight::Float(view(&alloc(&[E, hidden, I]))),
+        },
+        shared_expert: None,
+        shared_expert_gate: None,
+    }
 }
 
 /// A `TensorRef` over a frame tensor's bytes, tied to the frame's lifetime — the

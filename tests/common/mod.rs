@@ -99,7 +99,7 @@ pub fn linear_config(
     }
 }
 
-/// An append pool plus a state pool for this rank's four-layer decoder.
+/// An append pool plus a state pool for this rank's decoder layers.
 pub fn cache_manager(
     ctx: &Arc<dyn DeviceContext>,
     c: &velos_infer::config::ModelConfig,
@@ -107,6 +107,7 @@ pub fn cache_manager(
     spec: velos_infer::nn::ParallelSpec,
     pages: usize,
 ) -> velos_infer::kv_cache::KvCacheManager {
+    use hal_api::dtype::DType;
     use velos_infer::config::LayerKind;
     use velos_infer::kv_cache::{
         AppendCacheSpec, CacheSpec, KvCacheManager, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout,

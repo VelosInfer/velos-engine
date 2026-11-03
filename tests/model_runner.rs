@@ -1,5 +1,7 @@
-//! Scheduler-step integration with the first three GDN layers and one full
-//! attention layer, using the loader's resident weight layout.
+//! Scheduler-step integration over every configured layer — GDN and full
+//! attention mixers, the sparse MoE MLP, embedding and greedy sampling — using
+//! the loader's resident weight layout. Runs the checkpoint named by
+//! `VELOS_TEST_WEIGHTS` when present, else random weights on the BF16 fixture.
 mod common;
 
 use std::path::Path;
@@ -11,10 +13,12 @@ use hal_api::dtype::DType;
 use hal_api::trace::{OpCall, OpTrace};
 
 use common::{Rng, bf16, cache_manager, download, linear_config, real_checkpoint_dir};
-use velos_infer::config::LayerKind::{FullAttention as F, LinearAttention as L};
+use velos_infer::chat_template::ChatTemplate;
+use velos_infer::config::LayerKind;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
 use velos_infer::runner::{KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch};
+use velos_infer::tokenizer::Tokenizer;
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::Checkpoint;
 use velos_infer::weights::components::Placement;
@@ -33,8 +37,12 @@ fn hidden(rows: usize, width: usize, seed: u64) -> Vec<u8> {
     (0..rows * width).flat_map(|_| bf16(rng.uniform(-1.0, 1.0))).collect()
 }
 
+fn count(ops: &Ops, name: &str) -> usize {
+    ops.0.lock().unwrap().iter().filter(|&&op| op == name).count()
+}
+
 #[test]
-fn four_layers_prefill_decode_and_mixed_batch() {
+fn all_layers_prefill_decode_and_mixed_batch() {
     velos_infer::register();
     let Ok(backend) = Registry::global().select_best() else { return };
     let Some(device) = backend.devices().unwrap().first().copied() else { return };
@@ -62,15 +70,18 @@ fn four_layers_prefill_decode_and_mixed_batch() {
     let path = checkpoint
         .as_ref()
         .map(|d| d.join("config.json"))
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny/config.json"));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny-bf16/config.json"));
     let family = family_from_file(&path).unwrap();
     let c = family.config();
-    assert_eq!(c.layers, [L, L, L, F]);
+    let n_lin = c.layers.iter().filter(|&&k| k == LayerKind::LinearAttention).count();
+    let n_full = c.layers.iter().filter(|&&k| k == LayerKind::FullAttention).count();
+    let in_vocab = |s: &Option<u32>| matches!(s, Some(id) if (*id as usize) < c.vocab_size);
     let spec = ParallelSpec::single();
     let lin = linear_config(&path, &c.decoder);
     let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
     let layout = family.get_weights_meta(&at).unwrap();
     let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
+    let text_dir = checkpoint.clone().filter(|d| d.join("tokenizer.json").is_file());
     match checkpoint {
         Some(dir) => family.load_weights(&Checkpoint::open(&dir).unwrap(), &at, &mut weights).unwrap(),
         None => store_random(&layout, &mut weights, 0x5eed).unwrap(),
@@ -80,8 +91,8 @@ fn four_layers_prefill_decode_and_mixed_batch() {
     let model = family.build_model(&weights).unwrap();
     let mut kv = cache_manager(&ctx, c, lin, spec, 8);
     let binding = KvBinding::new(c, &kv, spec, DType::Bf16, device);
-    assert_eq!(binding.linear_layers().len(), 3);
-    assert_eq!(binding.attn_layers().len(), 1);
+    assert_eq!(binding.linear_layers().len(), n_lin);
+    assert_eq!(binding.attn_layers().len(), n_full);
     let mut runner =
         ModelRunner::new(ctx.clone(), model, c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None }).unwrap();
     let ops = Arc::new(Ops::default());
@@ -101,13 +112,15 @@ fn four_layers_prefill_decode_and_mixed_batch() {
 
     let prompt_hidden = hidden(4, c.decoder.hidden, 7);
     let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &prompt_hidden).unwrap();
-    assert_eq!(out.sampled, [Some(0)]); // sampling remains a bringup stub
+    assert!(out.sampled.iter().all(in_vocab), "sampled {:?}", out.sampled);
     let first_arena = runner.arena_bytes();
     assert!(first_arena > 0);
     for name in ["causal_conv1d", "gated_delta_prefill", "rms_norm_gated"] {
-        assert_eq!(ops.0.lock().unwrap().iter().filter(|&&op| op == name).count(), 3, "three GDN layers: {name}");
+        assert_eq!(count(&ops, name), n_lin, "one per GDN layer: {name}");
     }
-    assert_eq!(ops.0.lock().unwrap().iter().filter(|&&op| op == "paged_prefill").count(), 1);
+    assert_eq!(count(&ops, "paged_prefill"), n_full);
+    // Every layer's MoE runs SiLU·up over its routed experts.
+    assert!(count(&ops, "silu_and_mul") >= c.n_layers());
     let slot = a.pages(binding.state_pool().unwrap())[0];
     let read_state = || {
         binding
@@ -126,7 +139,7 @@ fn four_layers_prefill_decode_and_mixed_batch() {
     runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &decode_hidden).unwrap();
     assert_eq!(a.pages(binding.state_pool().unwrap()), [slot]);
     assert_eq!(runner.arena_bytes(), first_arena, "decode reuses the activation arena");
-    assert_eq!(ops.0.lock().unwrap().iter().filter(|&&op| op == "gated_delta_decode").count(), 3);
+    assert_eq!(count(&ops, "gated_delta_decode"), n_lin);
     let after = read_state();
     assert!(before.iter().zip(&after).all(|(a, b)| a != b), "decode updates all conv and recurrent states");
 
@@ -163,9 +176,223 @@ fn four_layers_prefill_decode_and_mixed_batch() {
     let prompt: Vec<_> = (0..20).collect();
     let seqs = [SeqStep { table: &a, tokens: &[6], sample }, SeqStep { table: &b, tokens: &prompt, sample: None }];
     let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &hidden(21, c.decoder.hidden, 13)).unwrap();
-    assert_eq!(out.sampled, [Some(0), None]);
-    assert_eq!(ops.0.lock().unwrap().iter().filter(|&&op| op == "gated_delta_prefill").count(), 3);
+    assert!(in_vocab(&out.sampled[0]) && out.sampled[1].is_none(), "sampled {:?}", out.sampled);
+    assert_eq!(count(&ops, "gated_delta_prefill"), n_lin);
     runner.sync().unwrap();
     kv.release_tokens_page(&mut a);
     kv.release_tokens_page(&mut b);
+
+    // Token ids through the embedding: greedy-decode a few tokens, twice on
+    // fresh tables. The same prompt must produce the same continuation.
+    let prompt: Vec<u32> = std::env::var("VELOS_TEST_PROMPT_IDS")
+        .ok()
+        .map(|s| s.split(',').map(|t| t.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|| (1..=6).map(|t| t % c.vocab_size as u32).collect());
+    let steps = 8;
+    let mut generate = || {
+        let mut t = kv.new_page_table();
+        kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
+        let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &prompt, sample }] }).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..steps {
+            assert!(in_vocab(&next.sampled[0]), "sampled {:?}", next.sampled);
+            let id = next.sampled[0].unwrap();
+            ids.push(id);
+            kv.allocate_tokens_page(&mut t, 1).unwrap();
+            next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
+        }
+        runner.sync().unwrap();
+        kv.release_tokens_page(&mut t);
+        ids
+    };
+    let first = generate();
+    let second = generate();
+    eprintln!("greedy continuation of {prompt:?}: {first:?}");
+    assert_eq!(first, second, "greedy decoding is deterministic");
+
+    // Out-of-range parameters are rejected before anything launches.
+    let mut t = kv.new_page_table();
+    kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
+    for bad in [SamplingParams { temperature: -1.0, top_k: 0, top_p: 1.0 }, SamplingParams { top_p: 0.0, ..SamplingParams::greedy() }] {
+        ops.0.lock().unwrap().clear();
+        let seqs = [SeqStep { table: &t, tokens: &prompt, sample: Some(bad) }];
+        assert!(runner.execute(&StepBatch { seqs: &seqs }).is_err(), "{bad:?} accepted");
+        assert!(ops.0.lock().unwrap().is_empty(), "{bad:?} launched before failing");
+    }
+    kv.release_tokens_page(&mut t);
+
+    // Tempered top-k/top-p draws through the backend's sampling kernels: the
+    // same seed must replay the same tokens.
+    if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9 };
+        runner.set_seed(42);
+        let first = decode(&mut runner, &mut kv, &prompt, steps, c.vocab_size, p);
+        runner.set_seed(42);
+        let second = decode(&mut runner, &mut kv, &prompt, steps, c.vocab_size, p);
+        eprintln!("sampled continuation of {prompt:?} at {p:?}: {first:?}");
+        assert_eq!(first, second, "seeded sampling replays");
+    } else {
+        eprintln!("backend has no Sampling op group; skipping tempered draws");
+    }
+
+    // A real chat prompt through the checkpoint's template and tokenizer, with
+    // the greedy and sampled continuations decoded back to text. Printed for a
+    // human to read; only the round trip is asserted.
+    let Some(dir) = text_dir else {
+        eprintln!("checkpoint has no tokenizer.json; skipping text generation");
+        return;
+    };
+    let tok = Tokenizer::from_file(&dir.join("tokenizer.json")).unwrap();
+    let template = ChatTemplate::load(&dir).unwrap();
+    let context = serde_json::json!({
+        "messages": [{"role": "user", "content": "用一句话介绍一下北京。"}],
+        "add_generation_prompt": true,
+        "enable_thinking": false,
+    });
+    let rendered = template.render(context.as_object().unwrap()).unwrap();
+    let ids = tok.encode(&rendered).unwrap();
+    assert_eq!(tok.decode(&ids, false).unwrap(), rendered, "prompt round-trips through the tokenizer");
+    // The cache holds 8 pages; leave room for the continuation.
+    let steps = 48;
+    assert!(ids.len() + steps <= 8 * c.decoder.page_size as usize, "{}-token prompt too long", ids.len());
+    eprintln!("rendered prompt ({} tokens): {rendered:?}", ids.len());
+    let text = |out: &[u32]| tok.decode(out, false).unwrap();
+    let out = greedy(&mut runner, &mut kv, &ids, steps, c.vocab_size);
+    eprintln!("greedy text: {:?}", text(&out));
+    if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9 };
+        runner.set_seed(42);
+        let out = decode(&mut runner, &mut kv, &ids, steps, c.vocab_size, p);
+        eprintln!("sampled text at {p:?}: {:?}", text(&out));
+    }
+}
+
+/// Tensor parallelism through the runner: the vocab-parallel embedding and the
+/// gathered `lm_head` logits. Every rank of tp=2 must draw the same greedy
+/// tokens; on real weights they must also match tp=1's (random resident
+/// tensors are not shards of one model, so the mock run checks only the ranks).
+#[test]
+fn tensor_parallel_greedy_matches_across_ranks() {
+    velos_infer::register();
+    let Ok(backend) = Registry::global().select_best() else { return };
+    let devices = backend.devices().unwrap_or_default();
+    let Some(&first) = devices.first() else { return };
+    let probe = backend.open(first).unwrap();
+    if probe.virtual_memory().is_none() || !probe.capabilities().op_groups.contains(&OpGroup::Collective) {
+        eprintln!("backend lacks virtual memory or collectives; skipping tp runner test");
+        return;
+    }
+    let checkpoint = real_checkpoint_dir();
+    let path = checkpoint
+        .as_ref()
+        .map(|d| d.join("config.json"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny-bf16/config.json"));
+    let ckpt = checkpoint.as_ref().map(|d| Checkpoint::open(d).unwrap());
+    let family = family_from_file(&path).unwrap();
+    let c = family.config();
+    let prompt: Vec<u32> = std::env::var("VELOS_TEST_PROMPT_IDS")
+        .ok()
+        .map(|s| s.split(',').map(|t| t.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|| (1..=6).map(|t| t % c.vocab_size as u32).collect());
+    let tps: Vec<usize> = match std::env::var("VELOS_TEST_TP") {
+        Ok(s) => s.split(',').map(|t| t.trim().parse().unwrap()).collect(),
+        Err(_) => vec![1, 2],
+    };
+
+    let mut runs = Vec::new();
+    for &tp in &tps {
+        // One device per rank: NCCL rejects two ranks on the same GPU.
+        if tp > devices.len() {
+            eprintln!("tp={tp} needs {tp} devices, {} visible; skipping", devices.len());
+            continue;
+        }
+        let spec = ParallelSpec::tp(tp as u32);
+        let id = (tp > 1).then(|| probe.comm_provider().unwrap().new_comm_id().unwrap());
+        let ranks: Vec<Vec<u32>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..tp)
+                .map(|rank| {
+                    let (backend, device) = (backend.clone(), devices[rank]);
+                    let (family, ckpt, path, prompt) = (&*family, ckpt.as_ref(), &path, &prompt);
+                    scope.spawn(move || {
+                        let ctx = backend.open(device).unwrap();
+                        let comm = id.map(|id| {
+                            ctx.comm_provider().unwrap().create_communicator(tp as i32, rank as i32, &id).unwrap()
+                        });
+                        let at = Placement { spec, tp_rank: rank, ep_rank: 0 };
+                        let layout = family.get_weights_meta(&at).unwrap();
+                        let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
+                        match ckpt {
+                            Some(ckpt) => family.load_weights(ckpt, &at, &mut weights).unwrap(),
+                            None => store_random(&layout, &mut weights, 0x5eed).unwrap(),
+                        }
+                        weights.finish_loading();
+                        family.check_weight_meta(&at, &weights).unwrap();
+                        let c = family.config();
+                        let mut kv = cache_manager(&ctx, c, linear_config(path, &c.decoder), spec, 8);
+                        let cfg = RunnerConfig { spec, act: DType::Bf16, comm };
+                        let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, cfg).unwrap();
+                        let ops = Arc::new(Ops::default());
+                        let _hook = runner.add_post_hook(ops.clone());
+                        let ids = greedy(&mut runner, &mut kv, prompt, 8, c.vocab_size);
+                        if tp > 1 {
+                            // Embedding, every layer's two row-parallel outputs, and the logits.
+                            assert!(count(&ops, "all_reduce") >= 2 * c.n_layers() + 2, "[rank {rank}] all_reduce count");
+                        }
+                        ids
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("rank thread panicked")).collect()
+        });
+        for (rank, ids) in ranks.iter().enumerate() {
+            assert_eq!(ids, &ranks[0], "tp={tp}: rank {rank} drew different tokens than rank 0");
+        }
+        eprintln!("tp={tp}: greedy continuation of {prompt:?}: {:?}", ranks[0]);
+        runs.push(ranks.into_iter().next().unwrap());
+    }
+    if ckpt.is_some() && runs.len() == 2 {
+        // Sharding reorders the reductions, so a long greedy run may drift; the
+        // first token has the largest margin and must agree.
+        assert_eq!(runs[1][0], runs[0][0], "tp={} vs tp={}: first greedy token", tps[1], tps[0]);
+        let same = runs[0].iter().zip(&runs[1]).take_while(|(a, b)| a == b).count();
+        eprintln!("tp={} matches tp={} for the first {same} of {} tokens", tps[1], tps[0], runs[0].len());
+    }
+}
+
+/// Prefill `prompt`, then decode `steps` tokens greedily on a fresh table.
+fn greedy(
+    runner: &mut ModelRunner<'_>,
+    kv: &mut velos_infer::kv_cache::KvCacheManager,
+    prompt: &[u32],
+    steps: usize,
+    vocab: usize,
+) -> Vec<u32> {
+    decode(runner, kv, prompt, steps, vocab, SamplingParams::greedy())
+}
+
+/// Prefill `prompt`, then decode `steps` tokens drawn as `params` says on a
+/// fresh table.
+fn decode(
+    runner: &mut ModelRunner<'_>,
+    kv: &mut velos_infer::kv_cache::KvCacheManager,
+    prompt: &[u32],
+    steps: usize,
+    vocab: usize,
+    params: SamplingParams,
+) -> Vec<u32> {
+    let sample = Some(params);
+    let mut t = kv.new_page_table();
+    kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
+    let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: prompt, sample }] }).unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..steps {
+        let id = next.sampled[0].expect("a sampling sequence draws a token");
+        assert!((id as usize) < vocab, "sampled {id} outside the {vocab}-entry vocabulary");
+        ids.push(id);
+        kv.allocate_tokens_page(&mut t, 1).unwrap();
+        next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
+    }
+    runner.sync().unwrap();
+    kv.release_tokens_page(&mut t);
+    ids
 }
