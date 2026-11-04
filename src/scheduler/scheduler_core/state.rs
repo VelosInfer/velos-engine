@@ -60,6 +60,8 @@ pub(super) struct RequestRuntime {
     /// 由 Core 维护，不向 Cache 查询：admission 中恒为 0（没有页表），准入时设为采用的
     /// 前缀长度，每批执行成功后推进到该项 end，抢占时清零（§4.2）。
     pub(super) computed: usize,
+    /// Cache 建议实际停步保存状态的位置；不参与有效前沿计算。
+    pub(super) checkpoint_hint: Option<usize>,
     pub(super) max_new_tokens: usize,
     pub(super) sampling: Arc<SamplingParams>,
     pub(super) queue: QueueState,

@@ -92,6 +92,9 @@ impl PromptStage {
                 }
             }
         }
+        // The output stage keeps its own command sender for cancellations;
+        // explicitly close the scheduler loop when the front end is gone.
+        let _ = self.commands.send(SchedulerCommand::Shutdown);
     }
 
     /// The prompt's ids and the output budget.

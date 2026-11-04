@@ -1,18 +1,19 @@
 //! The engine core end to end on the tiny BF16 fixture (the MoE MLP has no
 //! FP8 experts yet) with random weights: real
 //! scheduler, KV cache and model runner, driven over the command / event
-//! channels with token ids. Greedy draws on random weights, so this checks
-//! the plumbing (lengths, finish reasons, determinism), not the numbers.
+//! channels with token ids. Checks request-local sampling, real logprobs,
+//! lengths, finish reasons, prefix reuse and execution cleanup.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use hal_api::device::OpGroup;
 use hal_api::Registry;
+use hal_api::device::OpGroup;
 use velos_infer::engine::{EngineConfig, EngineCore};
+use velos_infer::nn::ParallelSpec;
 use velos_infer::scheduler::types::{CacheNamespace, GenerationRequest, PromptInput, RequestId, SamplingParams};
 use velos_infer::scheduler::{FinishReason, SchedulerCommand, SchedulerEvent};
 
@@ -57,17 +58,15 @@ fn rig(cfg: EngineConfig) -> Rig {
 }
 
 fn submit(rig: &Rig, id: u64, prompt_len: usize, max_new_tokens: usize, stop: &[u32]) {
-    let sampling = Arc::new(SamplingParams {
-        temperature: 0.0,
-        top_p: 1.0,
-        seed: 0,
-        stop_token_ids: Arc::from(stop),
-        logprobs: Some(1),
-    });
+    submit_in(rig, id, prompt_len, max_new_tokens, stop, "test");
+}
+
+fn submit_in(rig: &Rig, id: u64, prompt_len: usize, max_new_tokens: usize, stop: &[u32], namespace: &str) {
+    let sampling = Arc::new(SamplingParams { temperature: 0.0, top_p: 1.0, seed: 0, stop_token_ids: Arc::from(stop), logprobs: Some(1) });
     let prompt = (1..=prompt_len as u32).collect();
     let req = GenerationRequest {
         request_id: RequestId(id),
-        namespace: CacheNamespace("test".into()),
+        namespace: CacheNamespace(namespace.into()),
         prompt: PromptInput::Ready(prompt),
         max_new_tokens,
         sampling,
@@ -83,16 +82,32 @@ fn collect(rig: &Rig, n: usize) -> (Finished, usize) {
     let mut tokens: HashMap<u64, Vec<u32>> = HashMap::new();
     let (mut done, mut preemptions) = (HashMap::new(), 0);
     while done.len() < n {
-        match rig.events.recv_timeout(Duration::from_secs(120)).expect("engine stalled") {
+        match rig
+            .events
+            .recv_timeout(Duration::from_secs(120))
+            .expect("engine stalled")
+        {
             SchedulerEvent::Token { request_id, token_id, logprobs } => {
-                assert!(logprobs.is_some(), "logprobs were requested");
+                let lp = logprobs.expect("logprobs were requested");
+                assert!(
+                    lp.logprob.is_finite() && lp.logprob < 0.0,
+                    "real model logprob: {lp:?}"
+                );
+                assert_eq!(lp.top.len(), 1);
+                assert!(lp.top[0].1 >= lp.logprob);
                 tokens.entry(request_id.0).or_default().push(token_id);
             }
             SchedulerEvent::Finished { request_id, reason } => {
                 done.insert(request_id.0, (tokens.remove(&request_id.0).unwrap_or_default(), reason));
             }
             SchedulerEvent::CommandRejected { request_id, message } => panic!("{request_id:?} rejected: {message}"),
-            SchedulerEvent::StepStats(s) => preemptions += s.preemptions,
+            SchedulerEvent::StepStats(s) => {
+                assert!(
+                    s.execute_time > s.wait_time,
+                    "synchronous model execution must be timed inside launch + wait"
+                );
+                preemptions += s.preemptions;
+            }
         }
     }
     (done, preemptions)
@@ -198,4 +213,204 @@ fn bring_up_errors_are_reported() {
     cfg.max_num_batched_tokens = 8; // below the 16-token page
     let e = EngineCore::spawn(cfg, commands_rx, events_tx).err().expect("bring-up must fail");
     assert!(e.0.contains("alignment"), "{e}");
+}
+
+#[test]
+fn unsupported_parallel_layouts_fail_before_model_loading() {
+    for (spec, rank) in [
+        (ParallelSpec { tp: 2, ep: 1 }, 0),
+        (ParallelSpec { tp: 1, ep: 2 }, 0),
+        (ParallelSpec::single(), 1),
+    ] {
+        let (_commands, commands_rx) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        let mut cfg = EngineConfig::new(PathBuf::from("missing-config.json"));
+        cfg.spec = spec;
+        cfg.rank = rank;
+        let e = EngineCore::spawn(cfg, commands_rx, events_tx)
+            .err()
+            .expect("layout must fail");
+        assert!(e.0.contains("tp=1, ep=1, rank=0"), "{e}");
+    }
+}
+
+fn sampled_request(id: u64, seed: u64, prompt_len: usize, outputs: usize) -> SchedulerCommand {
+    SchedulerCommand::Submit(GenerationRequest {
+        request_id: RequestId(id),
+        namespace: CacheNamespace("sampled".into()),
+        prompt: PromptInput::Ready((1..=prompt_len as u32).collect()),
+        max_new_tokens: outputs,
+        // A broad distribution makes the seed observable on random weights.
+        sampling: Arc::new(SamplingParams {
+            temperature: 10.0,
+            top_p: 1.0,
+            seed,
+            stop_token_ids: Arc::from([]),
+            logprobs: Some(1),
+        }),
+    })
+}
+
+fn sampling_supported() -> bool {
+    let backend = Registry::global().select_best().unwrap();
+    let device = backend.devices().unwrap()[0];
+    backend
+        .open(device)
+        .unwrap()
+        .capabilities()
+        .op_groups
+        .contains(&OpGroup::Sampling)
+}
+
+#[test]
+fn request_seed_replays_after_prefix_reuse_and_other_draws() {
+    if !runnable() || !sampling_supported() {
+        return;
+    }
+    let rig = rig(EngineConfig::new(fixture()));
+    rig.commands.send(sampled_request(1, 42, 40, 6)).unwrap();
+    let first = collect(&rig, 1).0.remove(&1).unwrap().0;
+    rig.commands.send(sampled_request(2, 99, 40, 6)).unwrap();
+    let other = collect(&rig, 1).0.remove(&2).unwrap().0;
+    rig.commands.send(sampled_request(3, 42, 40, 6)).unwrap();
+    let replay = collect(&rig, 1).0.remove(&3).unwrap().0;
+    assert_eq!(
+        first, replay,
+        "warm prefix and intervening requests must not advance this request's RNG"
+    );
+    assert_ne!(first, other, "request seed must reach the sampler");
+    shutdown(rig);
+}
+
+#[test]
+fn request_seed_survives_preemption_and_history_replay() {
+    if !runnable() || !sampling_supported() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.kv_cache_tokens = Some(32);
+    // Queue both before starting the engine, so they compete for two pages.
+    let (commands, commands_rx) = mpsc::channel();
+    let (events_tx, events) = mpsc::channel();
+    commands.send(sampled_request(1, 42, 10, 10)).unwrap();
+    commands.send(sampled_request(2, 42, 10, 10)).unwrap();
+    let engine = EngineCore::spawn(cfg, commands_rx, events_tx).unwrap();
+    let rig = Rig {
+        commands,
+        events,
+        engine,
+    };
+    let (done, preemptions) = collect(&rig, 2);
+    assert!(preemptions > 0);
+    assert_length(&done, 1, 10);
+    assert_length(&done, 2, 10);
+    assert_eq!(
+        done[&1].0, done[&2].0,
+        "recomputing accepted history must not consume new draws"
+    );
+    shutdown(rig);
+}
+
+#[test]
+fn cancel_releases_a_running_request_and_the_engine_continues() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 1;
+    let rig = rig(cfg);
+    submit(&rig, 1, 8, 1_000, &[]);
+    loop {
+        if let SchedulerEvent::Token { .. } = rig.events.recv_timeout(Duration::from_secs(120)).unwrap() {
+            break;
+        }
+    }
+    rig.commands
+        .send(SchedulerCommand::Cancel(RequestId(1)))
+        .unwrap();
+    assert_eq!(collect(&rig, 1).0[&1].1, FinishReason::Cancelled);
+    submit(&rig, 2, 8, 2, &[]);
+    assert_length(&collect(&rig, 1).0, 2, 2);
+    shutdown(rig);
+}
+
+#[test]
+fn disconnected_event_receiver_stops_and_joins_the_engine() {
+    if !runnable() {
+        return;
+    }
+    let Rig {
+        commands,
+        events,
+        engine,
+    } = rig(EngineConfig::new(fixture()));
+    drop(events);
+    let SchedulerCommand::Submit(mut request) = sampled_request(1, 42, 8, 2) else {
+        unreachable!()
+    };
+    Arc::make_mut(&mut request.sampling).temperature = 0.0;
+    commands.send(SchedulerCommand::Submit(request)).unwrap();
+    let error = engine
+        .join()
+        .expect_err("closed event receiver must stop the engine");
+    assert!(error.0.contains("event"), "{error}");
+}
+
+/// Consume through the final StepStats: Finished is published immediately
+/// before it, so no previous request's accounting leaks into the next run.
+fn measured_request(rig: &Rig, id: u64, namespace: &str) -> (Vec<u32>, usize) {
+    submit_in(rig, id, 40, 3, &[], namespace);
+    let (mut tokens, mut verified, mut finished) = (Vec::new(), 0, false);
+    loop {
+        match rig.events.recv_timeout(Duration::from_secs(120)).expect("engine stalled") {
+            SchedulerEvent::Token { request_id, token_id, .. } => {
+                assert_eq!(request_id, RequestId(id));
+                tokens.push(token_id);
+            }
+            SchedulerEvent::Finished { request_id, reason } => {
+                assert_eq!((request_id, reason), (RequestId(id), FinishReason::Length));
+                finished = true;
+            }
+            SchedulerEvent::StepStats(stats) => {
+                verified += stats.verified_tokens;
+                if finished {
+                    return (tokens, verified);
+                }
+            }
+            SchedulerEvent::CommandRejected { message, .. } => panic!("{message}"),
+        }
+    }
+}
+
+#[test]
+fn real_worker_reuses_hybrid_prefix_and_isolates_namespaces() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 1;
+    cfg.prefix_state_slots = Some(2);
+    let rig = rig(cfg);
+    let (cold, cold_work) = measured_request(&rig, 1, "a");
+    let (warm, warm_work) = measured_request(&rig, 2, "a");
+    let (isolated, isolated_work) = measured_request(&rig, 3, "b");
+    assert_eq!(cold, warm);
+    assert_eq!(cold, isolated);
+    assert_eq!((cold_work, warm_work, isolated_work), (42, 10, 42));
+    shutdown(rig);
+}
+
+#[test]
+fn zero_snapshot_budget_keeps_real_worker_running_without_false_hits() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.prefix_state_slots = Some(0);
+    let rig = rig(cfg);
+    let (first, first_work) = measured_request(&rig, 1, "a");
+    let (second, second_work) = measured_request(&rig, 2, "a");
+    assert_eq!(first, second);
+    assert_eq!((first_work, second_work), (42, 42));
+    shutdown(rig);
 }
