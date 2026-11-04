@@ -6,7 +6,7 @@
 //! | `linear_attn.in_proj_ba`       | `in_proj_b`, `in_proj_a` (BF16)            | rows of each, `[b \| a]`        |
 //! | `linear_attn.conv1d.weight`    | `conv1d.weight` `[C, 1, K]` → `[C, K]`     | channels of each q, k, v section |
 //! | `linear_attn.A_log`, `dt_bias` | same, → F32                                | per value head                 |
-//! | `linear_attn.norm.weight`      | same                                       | whole                          |
+//! | `linear_attn.norm.weight`      | same, BF16/F32 → BF16                       | whole                          |
 //! | `linear_attn.out_proj`         | same                                       | columns                        |
 //!
 //! Hugging Face splits `in_proj_qkv`'s output as `[key_dim, key_dim,
@@ -14,9 +14,11 @@
 //! (`repeat_interleave`), so splitting q, k and v by whole heads each keeps
 //! every group on one rank.
 
+use hal_api::dtype::DType;
+use hal_api::element::bf16;
 use hal_api::tensor::TensorRef;
 
-use super::{Component, Conv1d, Linear, LinearPart, MergedLinear, Norm, PerHead, Placement, Split};
+use super::{Component, Conv1d, Linear, LinearPart, MergedLinear, Norm, PerHead, Placement, Split, join};
 use crate::config::QuantConfig;
 use crate::nn::blocks::Weight;
 use crate::weights::{Checkpoint, TensorMeta, WeightError, WeightLookup, WeightResult, WeightStore};
@@ -91,6 +93,27 @@ impl GatedDeltaNet {
             out_proj: Linear { name: "linear_attn.out_proj".into(), out_features: hidden, in_features: vd, split: Split::Row, quant },
         }
     }
+
+    /// Qwen checkpoints can keep this gated norm in F32. The runtime kernel
+    /// uses BF16 weights with BF16 activations, so round only this component's
+    /// F32 source to BF16; ordinary decoder norms keep their strict loader.
+    fn load_norm_weights(&self, ckpt: &Checkpoint, at: &Placement, src: &str, dst: &str, out: &mut dyn WeightStore) -> WeightResult<()> {
+        let name = join(src, &format!("{}.weight", self.norm.name));
+        let v = ckpt.view(&name)?;
+        if v.meta.dtype != DType::F32 {
+            return self.norm.load_weights(ckpt, at, src, dst, out);
+        }
+        if v.meta.shape != [self.norm.dim] {
+            return Err(WeightError(format!("`{name}` is {:?} {:?}, expected F32 [{}]", v.meta.dtype, v.meta.shape, self.norm.dim)));
+        }
+        let meta = self.norm.list_weights_meta(at, dst).remove(0);
+        out.store_tensor(meta, &mut |d| {
+            for (source, target) in v.data.chunks_exact(4).zip(d.chunks_exact_mut(2)) {
+                let value = f32::from_le_bytes(source.try_into().unwrap());
+                target.copy_from_slice(&bf16::from_f32(value).to_bits().to_le_bytes());
+            }
+        })
+    }
 }
 
 impl Component for GatedDeltaNet {
@@ -130,7 +153,7 @@ impl Component for GatedDeltaNet {
         self.conv1d.load_weights(ckpt, at, src, dst, out)?;
         self.a_log.load_weights(ckpt, at, src, dst, out)?;
         self.dt_bias.load_weights(ckpt, at, src, dst, out)?;
-        self.norm.load_weights(ckpt, at, src, dst, out)?;
+        self.load_norm_weights(ckpt, at, src, dst, out)?;
         self.out_proj.load_weights(ckpt, at, src, dst, out)
     }
 
@@ -149,8 +172,6 @@ impl Component for GatedDeltaNet {
 
 #[cfg(test)]
 mod tests {
-    use hal_api::dtype::DType;
-
     use super::*;
     use crate::weights::components::testkit::{at, check_load, checkpoint, name, real, ref_cols, ref_rows, tensor, widen, Source, Sources};
     use crate::weights::HostTensor;
@@ -192,6 +213,12 @@ mod tests {
         let c = vd / tp;
         let o = read("out_proj.weight");
         let os = widen(ref_cols(&read("out_proj.weight_scale_inv"), r * c / 128, (r + 1) * c / 128));
+        let norm = read("norm.weight");
+        let norm = match norm.meta.dtype {
+            DType::Bf16 => norm.data,
+            DType::F32 => norm.data.chunks_exact(4).flat_map(|b| bf16::from_f32(f32::from_le_bytes(b.try_into().unwrap())).to_bits().to_le_bytes()).collect(),
+            dtype => panic!("unexpected GDN norm dtype: {dtype:?}"),
+        };
         vec![
             tensor(out("in_proj_qkvz.weight"), DType::F8E4M3, vec![(2 * kd + 2 * vd) / tp, h], w),
             tensor(out("in_proj_qkvz.weight_scale"), DType::F32, vec![s.len() / 4], s),
@@ -199,7 +226,7 @@ mod tests {
             tensor(out("conv1d.weight"), DType::Bf16, vec![(2 * kd + vd) / tp, g.conv1d.kernel], conv),
             tensor(out("A_log"), DType::F32, vec![hv / tp], widen(share(&read("A_log"), 0, hv))),
             tensor(out("dt_bias"), DType::F32, vec![hv / tp], widen(share(&read("dt_bias"), 0, hv))),
-            tensor(out("norm.weight"), DType::Bf16, vec![g.norm.dim], read("norm.weight").data),
+            tensor(out("norm.weight"), DType::Bf16, vec![g.norm.dim], norm),
             tensor(out("out_proj.weight"), DType::F8E4M3, vec![h, c], ref_cols(&o, r * c, (r + 1) * c)),
             tensor(out("out_proj.weight_scale"), DType::F32, vec![os.len() / 4], os),
         ]
@@ -215,6 +242,59 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn loads_bf16_and_fp32_gdn_norm_into_bf16_runtime_weights() {
+        let g = GatedDeltaNet::new(8, 2, 2, 4, 8, 4, None);
+        let src = "model.language_model.layers.0";
+        let norm_name = format!("{src}.linear_attn.norm.weight");
+        // Exact values, positive/negative halfway cases with even/odd BF16
+        // mantissas, and just above a halfway point. Expected bits are literal
+        // so this checks round-to-nearest-even rather than repeating the cast.
+        let fp32 = [0x3f800000u32, 0x3f808000, 0x3f818000, 0x3f808001, 0xbf808000, 0xbf818000, 0, 0x80000000];
+        let rounded = [0x3f80u16, 0x3f80, 0x3f82, 0x3f81, 0xbf80, 0xbf82, 0, 0x8000];
+        // BF16 stays byte-for-byte intact, including a NaN payload.
+        let bf16 = [0x3f80u16, 0xbf81, 0x7fc1, 0x0080, 0x0001, 0x8000, 0x7f80, 0xff80];
+        for (dtype, data, expected) in [
+            (DType::F32, fp32.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>(), rounded),
+            (DType::Bf16, bf16.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>(), bf16),
+        ] {
+            let sources = g.ckpt_sources(src);
+            let (dir, ckpt) = checkpoint(&format!("gdn-norm-{dtype:?}"), sources.clone());
+            let mut tensors: Vec<_> = sources.iter().map(|(name, _, _)| ckpt.read(name).unwrap()).collect();
+            drop(ckpt);
+            let norm = tensors.iter_mut().find(|t| t.meta.name == norm_name).unwrap();
+            norm.meta.dtype = dtype;
+            norm.data = data;
+            crate::weights::write_safetensors(&dir.join("model.safetensors"), &tensors);
+            let ckpt = Checkpoint::open(&dir).unwrap();
+            let expected: Vec<_> = expected.into_iter().flat_map(u16::to_le_bytes).collect();
+            for (tp, rank) in [(1, 0), (2, 0), (2, 1)] {
+                let at = at(tp, rank);
+                let mut loaded = Vec::<HostTensor>::new();
+                g.load_weights(&ckpt, &at, src, "layers.0", &mut loaded).unwrap();
+                assert_eq!(g.list_weights_meta(&at, "layers.0"), loaded.iter().map(|t| t.meta.clone()).collect::<Vec<_>>());
+                let norm = loaded.iter().find(|t| t.meta.name == "layers.0.linear_attn.norm.weight").unwrap();
+                assert_eq!(norm.meta.dtype, DType::Bf16);
+                assert_eq!(norm.data, expected);
+            }
+            if dtype == DType::F32 {
+                assert!(g.norm.load_weights(&ckpt, &at(1, 0), src, "layers.0", &mut Vec::<HostTensor>::new()).is_err());
+            }
+            drop(ckpt);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_fp32_gdn_norm_with_wrong_shape() {
+        let g = GatedDeltaNet::new(8, 2, 2, 4, 8, 4, None);
+        let (dir, ckpt) = checkpoint("gdn-norm-shape", vec![("linear_attn.norm.weight".into(), DType::F32, vec![4, 2])]);
+        let err = g.load_norm_weights(&ckpt, &at(1, 0), "", "", &mut Vec::<HostTensor>::new()).unwrap_err();
+        assert!(err.0.contains("expected F32 [8]"), "{err}");
+        drop(ckpt);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
