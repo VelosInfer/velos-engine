@@ -63,6 +63,16 @@ impl DeviceArena {
 - **偏移**：`off = align_up(cursor, alloc.preferred_alignment())`；`assert!(off+bytes <= slab.size)`；`cursor=off+bytes`；`high_water=max(..)`；`ptr = slab.base + slab.byte_offset + off`。
 - **释放两级**：`Frame` drop → rewind（批量）；`DeviceArena` drop → `deallocate`（整块）。**不做单 tensor free**（arena 的取舍）。
 
+当前 runner 使用 `frame_on(stream)` 绑定实际执行 stream，通过 `Frame::pinned_scratch`
+统一持有 metadata、采样和 MoE 的 host staging。helper 返回的 `Staging` 只是借用视图，
+提前报错不会释放已入队复制使用的内存。`Frame::finish(self)` 消费 frame 并等待完成，
+未显式 finish 的退出路径由 Drop 完成等待；同步失败会隔离 staging 和 arena backing，
+禁止复用。Engine 同时保留对应 KV 和权重，停止该执行实例。
+
+`ScratchRing` 的 frame 绑定 `begin` 传入的 stream；纯 device scratch 仍沿用事件复用，
+不增加逐帧 host 同步。只有该 frame 持有 host staging 时，Drop 才等待实际 stream，
+保证释放 staging 前复制已结束。
+
 ## 5. init 期定上界（不跑真推理）
 
 - **依据**：激活/workspace 只是 shape 的纯函数（draft 的 `Meta`，只形状无数据）。

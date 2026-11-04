@@ -29,6 +29,8 @@ type CmdHook = Box<dyn FnMut(usize, &Sender<SchedulerCommand>) + Send>;
 
 struct Setup {
     alignment: usize,
+    state_checkpoint_alignment: Option<usize>,
+    checkpoint_hints: Vec<(RequestId, usize)>,
     capacity: usize,
     budget: Budget,
     config: SchedulerConfig,
@@ -43,6 +45,8 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             alignment: 4,
+            state_checkpoint_alignment: None,
+            checkpoint_hints: Vec::new(),
             capacity: 1 << 20,
             budget: Budget {
                 total_tokens: 64,
@@ -142,6 +146,8 @@ fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Ou
     }
     let cache = Arc::new(Mutex::new(CacheState {
         alignment: setup.alignment,
+        state_checkpoint_alignment: setup.state_checkpoint_alignment,
+        checkpoint_hints: setup.checkpoint_hints.into_iter().collect(),
         capacity: setup.capacity,
         ..CacheState::default()
     }));
@@ -440,6 +446,149 @@ fn preemption_recomputes_and_keeps_output_sequence() {
         .filter(|(id, r, _)| *id == 2 && r.start == 4)
         .count();
     assert_eq!(resumed, 1);
+}
+
+#[test]
+fn align_tail_checkpoint_is_reused_without_inventing_intermediate_states() {
+    let prompt: Vec<TokenId> = (0..22).collect();
+    let next_prompt = prompt.clone();
+    let o = run(
+        Setup {
+            state_checkpoint_alignment: Some(4),
+            hook: Some(Box::new(move |seq, tx| {
+                if seq == 1 {
+                    tx.send(submit_with(
+                        2,
+                        next_prompt.clone(),
+                        1,
+                        "m",
+                        params(&[], None),
+                    ))
+                    .unwrap();
+                }
+            })),
+            ..Setup::default()
+        },
+        vec![submit_with(1, prompt.clone(), 1, "m", params(&[], None))],
+        2,
+    );
+    o.result.unwrap();
+    assert_eq!(
+        o.batches(),
+        vec![
+            vec![(1, 0..20, false)],
+            vec![(1, 20..22, true)],
+            vec![(2, 20..22, true)],
+        ]
+    );
+    let cache = o.cache.lock().unwrap();
+    assert!(
+        cache
+            .prefixes
+            .contains(&(CacheNamespace("m".into()), prompt[..20].to_vec()))
+    );
+    assert!(
+        !cache
+            .prefixes
+            .contains(&(CacheNamespace("m".into()), prompt[..16].to_vec()))
+    );
+    assert!(cache.tables.is_empty());
+}
+
+#[test]
+fn checkpoint_hint_survives_budget_limited_steps_and_becomes_reusable() {
+    let prompt: Vec<TokenId> = (0..20).collect();
+    let next_prompt = prompt.clone();
+    let o = run(
+        Setup {
+            state_checkpoint_alignment: Some(4),
+            checkpoint_hints: vec![(RequestId(1), 12)],
+            budget: Budget {
+                total_tokens: 8,
+                prefill_tokens: 8,
+                ..Setup::default().budget
+            },
+            hook: Some(Box::new(move |seq, tx| {
+                if seq == 2 {
+                    tx.send(submit_with(
+                        2,
+                        next_prompt.clone(),
+                        1,
+                        "m",
+                        params(&[], None),
+                    ))
+                    .unwrap();
+                }
+            })),
+            ..Setup::default()
+        },
+        vec![submit_with(1, prompt, 1, "m", params(&[], None))],
+        2,
+    );
+    o.result.unwrap();
+    assert_eq!(
+        o.batches(),
+        vec![
+            vec![(1, 0..8, false)],
+            vec![(1, 8..12, false)],
+            vec![(1, 12..20, true)],
+            vec![(2, 12..20, true)],
+        ]
+    );
+    assert_eq!(o.stats()[1].prefill_tokens, 4);
+    assert!(o.cache.lock().unwrap().tables.is_empty());
+}
+
+#[test]
+fn align_preemption_replays_history_and_preserves_output() {
+    let o = run(
+        Setup {
+            capacity: 13,
+            state_checkpoint_alignment: Some(4),
+            ..Setup::default()
+        },
+        vec![submit(1, 6, 4), submit(2, 6, 4)],
+        2,
+    );
+    o.result.unwrap();
+    assert_eq!(o.tokens(1), outputs(1, 4));
+    assert_eq!(o.tokens(2), outputs(2, 4));
+    assert!(o.stats().iter().any(|s| s.preemptions > 0));
+    assert!(o.cache.lock().unwrap().tables.is_empty());
+}
+
+#[test]
+fn invalid_checkpoint_hints_fail_before_execution() {
+    for hint in [0, 3, 20] {
+        let o = run(
+            Setup {
+                state_checkpoint_alignment: Some(4),
+                checkpoint_hints: vec![(RequestId(1), hint)],
+                ..Setup::default()
+            },
+            vec![submit(1, 20, 1)],
+            usize::MAX,
+        );
+        assert!(o.result.is_err());
+        assert!(o.batches().is_empty());
+        assert!(o.cache.lock().unwrap().tables.is_empty());
+    }
+}
+
+#[test]
+fn invalid_checkpoint_alignment_is_rejected() {
+    for align in [0, 3] {
+        let o = run(
+            Setup {
+                state_checkpoint_alignment: Some(align),
+                ..Setup::default()
+            },
+            vec![submit(1, 20, 1)],
+            usize::MAX,
+        );
+        assert!(o.result.is_err());
+        assert!(o.batches().is_empty());
+    }
 }
 
 #[test]

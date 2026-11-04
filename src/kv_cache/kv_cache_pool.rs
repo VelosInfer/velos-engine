@@ -11,7 +11,7 @@ use hal_api::error::{KernelError, Result};
 use hal_api::stream::Stream;
 use hal_api::tensor::DevicePtr;
 
-use super::cache_spec::{CacheSpec, Family, LayoutKind, PartSpec, Page};
+use super::cache_spec::{CacheSpec, Family, LayoutKind, Page, PartSpec};
 use super::vmm::VmmManager;
 
 /// Bytes of one semantic unit of one part: the shape's product × dtype size.
@@ -78,12 +78,18 @@ pub fn build_layout(
     capacity_pages: usize,
 ) -> Arc<dyn Layout> {
     match kind {
-        LayoutKind::LayerMajor => {
-            Arc::new(LayerMajorLayout::new(layers, parts, units_per_page, capacity_pages))
-        }
-        LayoutKind::TokenMajor => {
-            Arc::new(TokenMajorLayout::new(layers, parts, units_per_page, capacity_pages))
-        }
+        LayoutKind::LayerMajor => Arc::new(LayerMajorLayout::new(
+            layers,
+            parts,
+            units_per_page,
+            capacity_pages,
+        )),
+        LayoutKind::TokenMajor => Arc::new(TokenMajorLayout::new(
+            layers,
+            parts,
+            units_per_page,
+            capacity_pages,
+        )),
     }
 }
 
@@ -465,14 +471,17 @@ impl KvCachePool {
     ///   management). A holder that advances
     ///   WRITES its ring, so a copy is the only way to keep the source
     ///   pristine (the tree's snapshot) AND the holder private (its own
-    ///   ring). The copy is stream-ordered behind prior work and the
-    ///   caller's step-boundary/drained contract covers its completion.
+    ///   ring). Copies complete before this method returns, so the caller may
+    ///   safely change the source or publish the snapshot immediately.
     ///
     /// Returns the pages the caller now holds (the SAME ids when shared,
     /// fresh copies otherwise). Callers: `manager.save_segment` (snapshot a
     /// node's segment), `manager.restore_from_segments` (a prefix hit — the rolling
     /// copy here is what keeps the node's snapshot pristine).
     pub fn preserve(&mut self, pages: &[Page]) -> Result<Vec<Page>> {
+        if pages.is_empty() {
+            return Ok(Vec::new());
+        }
         match self.spec.family() {
             Family::Append => {
                 self.retain(pages)?;
@@ -481,16 +490,44 @@ impl KvCachePool {
             Family::Rolling => {
                 let fresh = self.alloc(pages.len())?;
                 for (&src, &dst) in pages.iter().zip(&fresh) {
-                    for (s, d) in self.layout.slices(src).into_iter().zip(self.layout.slices(dst)) {
-                        if let Err(e) = self.stream.copy_d2d(self.ptr(d.start), self.ptr(s.start), s.len()) {
+                    for (s, d) in self
+                        .layout
+                        .slices(src)
+                        .into_iter()
+                        .zip(self.layout.slices(dst))
+                    {
+                        if let Err(e) =
+                            self.stream
+                                .copy_d2d(self.ptr(d.start), self.ptr(s.start), s.len())
+                        {
+                            // Earlier slices may already be queued. Do not make
+                            // their destination pages reusable before they drain.
+                            self.finish_copies()?;
                             self.free(&fresh);
-                            return Err(e);
+                            return Err(match e {
+                                KernelError::OutOfMemory { .. } => KernelError::Driver {
+                                    op: "kv_snapshot_copy",
+                                    code: -1,
+                                    message: e.to_string(),
+                                },
+                                e => e,
+                            });
                         }
                     }
                 }
+                self.finish_copies()?;
                 Ok(fresh)
             }
         }
+    }
+
+    fn finish_copies(&self) -> Result<()> {
+        self.stream
+            .synchronize()
+            .map_err(|e| KernelError::DeviceLost {
+                device: self.vmm.device(),
+                detail: format!("KV snapshot copies did not drain: {e}"),
+            })
     }
 
     /// Returns up to `target_bytes` of this pool's physical to the device —
@@ -595,8 +632,17 @@ impl KvCachePool {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
     use hal_api::backend::DeviceContext;
+    use hal_api::device::DeviceId;
     use hal_api::dtype::DType;
+    use hal_api::stream::{Event, StreamPriority};
 
     use super::*;
     use crate::kv_cache::test_ctx;
@@ -612,6 +658,91 @@ mod tests {
     fn pool(ctx: &Arc<dyn DeviceContext>, spec: Arc<dyn CacheSpec>, va_bytes: usize) -> KvCachePool {
         let vmm = VmmManager::new(ctx.clone(), va_bytes, 1).unwrap();
         KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
+    }
+
+    /// D2D copies remain queued until a drain, even with a synchronous CPU backend.
+    struct DeferredCopies {
+        inner: Arc<dyn Stream>,
+        queued: Mutex<Vec<(DevicePtr, DevicePtr, usize)>>,
+        copies: AtomicUsize,
+        drains: AtomicUsize,
+        fail_copy: Option<usize>,
+        fail_drain: bool,
+    }
+
+    impl DeferredCopies {
+        fn new(inner: Arc<dyn Stream>, fail_copy: Option<usize>, fail_drain: bool) -> Self {
+            Self {
+                inner,
+                queued: Mutex::new(Vec::new()),
+                copies: AtomicUsize::new(0),
+                drains: AtomicUsize::new(0),
+                fail_copy,
+                fail_drain,
+            }
+        }
+    }
+
+    impl Stream for DeferredCopies {
+        fn device(&self) -> DeviceId {
+            self.inner.device()
+        }
+        fn priority(&self) -> StreamPriority {
+            self.inner.priority()
+        }
+        fn synchronize(&self) -> Result<()> {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+            if self.fail_drain {
+                return Err(KernelError::Timeout {
+                    op: "test_snapshot_copy",
+                    millis: 1,
+                });
+            }
+            for (dst, src, len) in std::mem::take(&mut *self.queued.lock().unwrap()) {
+                self.inner.copy_d2d(dst, src, len)?;
+            }
+            self.inner.synchronize()
+        }
+        fn synchronize_timeout(&self, _timeout: Duration) -> Result<()> {
+            self.synchronize()
+        }
+        fn is_complete(&self) -> Result<bool> {
+            Ok(self.queued.lock().unwrap().is_empty() && self.inner.is_complete()?)
+        }
+        fn record_event(&self) -> Result<Box<dyn Event>> {
+            self.synchronize()?;
+            self.inner.record_event()
+        }
+        fn wait_event(&self, event: &dyn Event) -> Result<()> {
+            self.inner.wait_event(event)
+        }
+        fn enqueue_host_callback(
+            &self,
+            callback: Box<dyn FnOnce() + Send + 'static>,
+        ) -> Result<()> {
+            self.synchronize()?;
+            self.inner.enqueue_host_callback(callback)
+        }
+        fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+            self.inner.copy_h2d(dst, src, len)
+        }
+        fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+            self.inner.copy_d2h(dst, src, len)
+        }
+        fn copy_d2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
+            if Some(self.copies.fetch_add(1, Ordering::SeqCst)) == self.fail_copy {
+                return Err(KernelError::OutOfMemory {
+                    device: self.device(),
+                    requested: len,
+                    available: 0,
+                });
+            }
+            self.queued.lock().unwrap().push((dst, src, len));
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
     }
 
     /// Both arrangements: 16 tokens × 32 B = 512 B per (layer, part) slice,
@@ -683,6 +814,8 @@ mod tests {
             let mut spec = RollingCacheSpec::new(32, 16, 2, kv(), 0);
             spec.core.layout = kind;
             let mut p = pool(&ctx, Arc::new(spec), 8 * 2048);
+            let copies = Arc::new(DeferredCopies::new(stream.clone(), None, false));
+            p.stream = copies.clone();
             let src = p.alloc(2).unwrap();
             let mut fill = 0.0f32;
             let mut expect = Vec::new();
@@ -696,7 +829,8 @@ mod tests {
             }
             let dst = p.preserve(&src).unwrap();
             assert!(dst.iter().all(|q| !src.contains(q)));
-            stream.synchronize().unwrap();
+            assert_eq!(copies.drains.load(Ordering::SeqCst), 1);
+            assert!(copies.queued.lock().unwrap().is_empty());
             let got: Vec<Vec<f32>> = dst
                 .iter()
                 .flat_map(|&q| p.layout.slices(q))
@@ -704,6 +838,57 @@ mod tests {
                 .collect();
             assert_eq!(got, expect, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn failed_snapshot_copy_drains_before_returning_pages() {
+        let Some(ctx) = test_ctx() else { return };
+        let spec = Arc::new(RollingCacheSpec::new(32, 16, 2, kv(), 0));
+        let mut p = pool(&ctx, spec, 8 * 2048);
+        let src = p.alloc(1).unwrap();
+        let copies = Arc::new(DeferredCopies::new(
+            ctx.default_stream().clone(),
+            Some(1),
+            false,
+        ));
+        p.stream = copies.clone();
+
+        assert!(matches!(
+            p.preserve(&src),
+            Err(KernelError::Driver {
+                op: "kv_snapshot_copy",
+                ..
+            })
+        ));
+        assert_eq!(copies.drains.load(Ordering::SeqCst), 1);
+        assert!(copies.queued.lock().unwrap().is_empty());
+        assert_eq!(p.allocated(), 1);
+        p.free(&src);
+        assert_eq!(p.allocated(), 0);
+    }
+
+    #[test]
+    fn undrained_snapshot_pages_are_not_reused() {
+        let Some(ctx) = test_ctx() else { return };
+        let spec = Arc::new(RollingCacheSpec::new(32, 16, 2, kv(), 0));
+        let mut p = pool(&ctx, spec, 8 * 2048);
+        let src = p.alloc(1).unwrap();
+        let copies = Arc::new(DeferredCopies::new(
+            ctx.default_stream().clone(),
+            None,
+            true,
+        ));
+        p.stream = copies.clone();
+
+        assert!(matches!(
+            p.preserve(&src),
+            Err(KernelError::DeviceLost { .. })
+        ));
+        assert_eq!(copies.drains.load(Ordering::SeqCst), 1);
+        assert!(!copies.queued.lock().unwrap().is_empty());
+        assert_eq!(p.allocated(), 2);
+        assert_eq!(p.reclaim(usize::MAX).unwrap(), 0);
+        // The poisoned context is torn down; neither source nor target is reused.
     }
 
     /// Prewarm maps physical without handing out pages.

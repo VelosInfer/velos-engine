@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use hal_api::error::Result;
+use hal_api::error::{KernelError, Result};
 
 use super::cache_spec::{Family, Page};
 use super::kv_cache_pool::KvCachePool;
@@ -13,10 +13,9 @@ use super::kv_cache_pool::KvCachePool;
 /// One sequence's cache state — its (sequence × type) progress, in two
 /// truths:
 ///
-/// - **logical** — [`tokens`](Self::tokens): how far the sequence's KV is
-///   cached, in tokens. Not derivable from the pages (a rolling account
-///   saturates at the window while the token count grows unbounded), so it
-///   is owned here;
+/// - **logical** — [`tokens`](Self::tokens): allocated token coverage. The
+///   scheduler separately tracks how much has actually been computed. It is
+///   not derivable from the pages because a rolling account saturates;
 /// - **materialised** — the owned pages per type, in FILL order.
 ///
 /// **Family-blind by construction** — one shape serves both families; only
@@ -28,7 +27,7 @@ use super::kv_cache_pool::KvCachePool;
 ///   token `t` lives at slot `t % C` — the write cursor is DERIVED at
 ///   index-build time (`tokens % C`), never stored.
 pub struct KvPageTable {
-    /// The sequence's cached token count (logical progress). Advances only
+    /// The sequence's allocated token end. Advances only
     /// on a fully successful `allocate_tokens_page` — all-or-nothing, so a failed one
     /// can be retried as-is.
     tokens: usize,
@@ -37,9 +36,8 @@ pub struct KvPageTable {
 }
 
 impl KvPageTable {
-    /// The sequence's cached token count — the logical progress: the number
-    /// everyone outside (scheduler watermarks, eviction cost, index
-    /// building's `t % len` cursor) reads.
+    /// Allocated token coverage; callers may publish it as a cached prefix only
+    /// after execution completes. Also determines the rolling write cursor.
     pub fn tokens(&self) -> usize {
         self.tokens
     }
@@ -92,10 +90,8 @@ impl KvCacheManager {
     /// which new tokens overwrite existing pages via modulo addressing (no
     /// allocation at all).
     ///
-    /// **All-or-nothing**: `tokens` advances only when every pool's
-    /// allocation succeeded. A failed `allocate_tokens_page` leaves `tokens` unchanged —
-    /// retrying the same call re-covers the same range (pools that already
-    /// allocated see `delta == 0`).
+    /// On failure, every page added by this call is returned and the old
+    /// table, including its token count, remains unchanged.
     ///
     /// Extension points reserved here: prefix-cache hits (ref++ into the
     /// owned list instead of allocating — same site); rolling-family
@@ -104,16 +100,29 @@ impl KvCacheManager {
     /// sanctioned explicit trait extension, not a reason to keep a dead
     /// read now.
     pub fn allocate_tokens_page(&mut self, state: &mut KvPageTable, n: usize) -> Result<()> {
-        let end = state.tokens + n;
+        let end = state
+            .tokens
+            .checked_add(n)
+            .ok_or_else(|| KernelError::InvalidArgument {
+                op: "allocate_tokens_page",
+                detail: "token count overflow".into(),
+            })?;
+        let before: Vec<_> = state.owned.iter().map(Vec::len).collect();
         for i in 0..self.pools.len() {
             let pool = &mut self.pools[i];
             let owned = &mut state.owned[i];
             let need = pool.pages_for(end);
             if need > owned.len() {
-                // Pages already taken by earlier pools stay owned: a retry
-                // sees `delta == 0` there.
-                let fresh = pool.alloc(need - owned.len())?;
-                owned.extend(fresh);
+                match pool.alloc(need - owned.len()) {
+                    Ok(fresh) => owned.extend(fresh),
+                    Err(e) => {
+                        for (j, &len) in before.iter().enumerate().take(i) {
+                            self.pools[j].free(&state.owned[j][len..]);
+                            state.owned[j].truncate(len);
+                        }
+                        return Err(e);
+                    }
+                }
             }
         }
         state.tokens = end;
@@ -141,6 +150,20 @@ impl KvCacheManager {
         state.tokens = 0;
     }
 
+    /// Reclaims unused physical mappings across pools at a drained step boundary.
+    /// Mapping granularity can make the returned byte count exceed the target.
+    pub fn reclaim(&mut self, target_bytes: usize) -> Result<usize> {
+        let mut reclaimed = 0usize;
+        for pool in &mut self.pools {
+            let remaining = target_bytes.saturating_sub(reclaimed);
+            if remaining == 0 {
+                break;
+            }
+            reclaimed = reclaimed.saturating_add(pool.reclaim(remaining)?);
+        }
+        Ok(reclaimed)
+    }
+
     // ===== The prefix-cache seam =====
     //
     // The manager serves THREE verbs over an opaque [`PrefixSegment`]
@@ -162,12 +185,38 @@ impl KvCacheManager {
     /// [`find_reuse_depth`](Self::find_reuse_depth) sees it.
     ///
     /// The live sequence keeps its own holds — saving never disturbs it.
-    pub fn save_segment(&mut self, state: &KvPageTable, span: Range<usize>) -> Result<PrefixSegment> {
-        assert!(span.start <= span.end && span.end <= state.tokens, "span {span:?} outside the cached {} tokens", state.tokens);
+    pub fn save_segment(
+        &mut self,
+        state: &KvPageTable,
+        span: Range<usize>,
+    ) -> Result<PrefixSegment> {
+        self.save_segment_with_snapshots(state, span, true)
+    }
+
+    /// Saves append history even when the caller cannot afford rolling snapshots.
+    /// Skipped rolling payloads remain invalid and can be filled at a later frontier.
+    pub fn save_segment_with_snapshots(
+        &mut self,
+        state: &KvPageTable,
+        span: Range<usize>,
+        capture_rolling: bool,
+    ) -> Result<PrefixSegment> {
+        assert!(
+            span.start <= span.end && span.end <= state.tokens,
+            "span {span:?} outside the cached {} tokens",
+            state.tokens
+        );
         let mut pages = Vec::with_capacity(self.pools.len());
         let mut valid = Vec::with_capacity(self.pools.len());
         for i in 0..self.pools.len() {
-            let (range, ok) = self.pools[i].spec().get_segment_payload(span.clone(), state.tokens);
+            if !capture_rolling && self.pools[i].spec().family() == Family::Rolling {
+                pages.push(Vec::new());
+                valid.push(false);
+                continue;
+            }
+            let (range, ok) = self.pools[i]
+                .spec()
+                .get_segment_payload(span.clone(), state.tokens);
             match self.pools[i].preserve(&state.owned[i][range]) {
                 Ok(held) => {
                     pages.push(held);
@@ -559,6 +608,52 @@ mod tests {
 
         m.release_tokens_page(&mut t);
         assert_eq!(t.tokens(), 0);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+    }
+
+    #[test]
+    fn growth_failure_returns_earlier_pools_new_pages() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut table = m.new_page_table();
+        m.allocate_tokens_page(&mut table, 16).unwrap();
+        let old_pages = table.owned.clone();
+        let available = m.pools[1].capacity() - m.pools[1].allocated();
+        let blocker = m.pools[1].alloc(available).unwrap();
+        let before = allocated(&m);
+
+        assert!(matches!(
+            m.allocate_tokens_page(&mut table, 32),
+            Err(KernelError::OutOfMemory { .. })
+        ));
+        assert_eq!(table.tokens(), 16);
+        assert_eq!(table.owned, old_pages);
+        assert_eq!(allocated(&m), before);
+
+        m.pools[1].free(&blocker);
+        m.allocate_tokens_page(&mut table, 32).unwrap();
+        assert_eq!(table.tokens(), 48);
+        m.release_tokens_page(&mut table);
+        assert_eq!(allocated(&m), [0, 0, 0]);
+        assert!(m.reclaim(usize::MAX).unwrap() > 0);
+        assert!(m.pools.iter().all(|pool| pool.vmm.committed_bytes() == 0));
+    }
+
+    #[test]
+    fn saving_without_snapshots_keeps_append_history_and_can_fill_later() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, 0, 0);
+        let mut table = m.new_page_table();
+        m.allocate_tokens_page(&mut table, 32).unwrap();
+        let before = allocated(&m);
+        let mut segment = m.save_segment_with_snapshots(&table, 0..32, false).unwrap();
+        assert_eq!(allocated(&m), before);
+        assert_eq!(m.find_reuse_depth(&[&segment]).per_pool(), [32, 0, 0]);
+
+        m.fill_segment(&mut segment, &table).unwrap();
+        assert_eq!(m.find_reuse_depth(&[&segment]).joint(), 32);
+        m.release_tokens_page(&mut table);
+        m.release_segment(segment);
         assert_eq!(allocated(&m), [0, 0, 0]);
     }
 

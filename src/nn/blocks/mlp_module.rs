@@ -123,14 +123,14 @@ fn gate_rows<'f, 'a>(ctx: &Ctx<'_>, frame: &'f Frame<'a>, y: &mut Tensor<'_>, ga
 
 /// Reads a contiguous device tensor back as f32 (all zeros in a sizing dry
 /// run, where the device holds nothing).
-fn read_f32(ctx: &Ctx<'_>, t: &Tensor<'_>) -> Result<Vec<f32>> {
+fn read_f32(ctx: &Ctx<'_>, frame: &Frame<'_>, t: &Tensor<'_>) -> Result<Vec<f32>> {
     let d = t.desc();
     let n: usize = d.shape.dims[..d.shape.rank as usize].iter().product();
     if ctx.exec.is_sizing() {
         return Ok(vec![0.0; n]);
     }
     let bytes = n * d.dtype.size_bytes();
-    let pin = ctx.exec.pinned_scratch(bytes)?;
+    let pin = frame.pinned_scratch(ctx.exec, bytes)?;
     ctx.exec.copy_d2h(pin.workspace(), t.ptr(), bytes)?;
     ctx.exec.synchronize()?;
     let host = pin.workspace().ptr.base as *const u8;
@@ -156,7 +156,7 @@ unsafe fn decode(dtype: DType, p: *const u8, n: usize) -> Result<Vec<f32>> {
 /// staging buffer drops.
 fn upload_col<'f>(ctx: &Ctx<'_>, frame: &'f Frame<'_>, dtype: DType, vals: &[f32]) -> Result<Tensor<'f>> {
     let mut dev = frame.tensor(dtype, &[vals.len(), 1]);
-    let pin = ctx.exec.pinned_scratch(vals.len() * dtype.size_bytes())?;
+    let pin = frame.pinned_scratch(ctx.exec, vals.len() * dtype.size_bytes())?;
     let host = pin.workspace().ptr.base as *mut u8;
     unsafe fn store<E: Element>(p: *mut u8, vals: &[f32]) {
         for (i, &v) in vals.iter().enumerate() {
@@ -208,7 +208,7 @@ impl Module for MlpModule<'_> {
         if k == 0 || k > experts {
             return Err(KernelError::UnsupportedConfig { op: OP, detail: format!("top_k {k} with {experts} experts") });
         }
-        let routing = route(&read_f32(ctx, &logits)?, tokens, experts, k);
+        let routing = route(&read_f32(ctx, frame, &logits)?, tokens, experts, k);
         let slots = tokens * k;
         // `sigmoid_and_mul` applies the weight: upload `logit(w)` so that
         // `sigmoid(logit(w)) = w`.

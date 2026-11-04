@@ -119,14 +119,16 @@ pub trait WorkerExecutor {
     /// Worker 的静态能力，构造后不变。
     fn capabilities(&self) -> WorkerCapabilities;
 
-    /// 派发一个批次，入队设备工作后即返回，不等待完成。
+    /// 派发一个批次。异步实现入队后返回；同步实现可以在这里执行完成，
+    /// 再由 `wait` 交付结果。调用方不能用 launch 返回时刻作为执行起点。
     ///
     /// - `batch` / `view` 只在本调用期间借用：Worker 须在返回前把所需的
     ///   token、位置与 slot mapping 拷入自有（pinned / 设备）缓冲区。
     /// - `pending_inputs` 非空的项，从前一在途批次留在设备上的输出接入输入，并按
     ///   实际在途个数在设备上修正位置（§4.5）；Worker 按 request_id 维护这份跨批状态。
     /// - 前一在途批次中已结束的请求，本项结果标 `discarded`，不得写入可见 KV。
-    /// - Err 表示没有派发任何工作；Core 按 Core 级错误处理。
+    /// - Err 表示没有派发任何工作；Core 按 Core 级错误处理。开始执行后的错误
+    ///   必须放入句柄并由 `wait` 返回，同步实现也遵守这一约定。
     ///
     /// 采样验证必须保持目标模型分布（greedy 时保持其选择），不能直接确认草稿。
     /// 物理 block table / slot mapping 只在 Worker 与缓存后端内部解释。
@@ -136,7 +138,8 @@ pub trait WorkerExecutor {
     /// 等待 `inflight` 完成并返回其报告。Core 按 launch 顺序（FIFO）调用；
     /// 传入非本 Worker 创建的句柄属于 Core 错误，Worker 返回 Err。
     ///
-    /// 返回时（无论成败）该批 kernel、相关 pool.preserve D2D 拷贝以及对 KV 的访问都已结束；
+    /// 返回时该批 kernel、相关 pool.preserve D2D 拷贝以及对 KV 的访问都已结束；
+    /// 若设备故障导致无法确认完成，后端必须隔离仍可能被访问的资源，禁止继续复用。
     /// 跨批的设备侧状态（接入下一批的输出、草稿）可以继续保留，CPU 侧跨批状态在此更新。
     /// 成功报告必须与 batch 逐请求一一对应；失败时整个批次不发布输出。
     fn wait(&mut self, inflight: InFlight) -> InterfaceResult<ExecutionReport>;

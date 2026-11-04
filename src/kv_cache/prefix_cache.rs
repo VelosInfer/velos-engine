@@ -11,8 +11,8 @@
 //! 2. [`restore_from_match`](PrefixCache::restore_from_match) → a fresh `KvPageTable` at `r'`; the
 //!    engine prefills `tokens[r'..]`;
 //! 3. [`save_tokens`](PrefixCache::save_tokens) at every chunk boundary (and at the
-//!    end): back-fills rolling snapshots into existing nodes, swaps the
-//!    request's duplicate append pages for the tree's, saves the new tail;
+//!    end): swaps the request's duplicate append pages for the tree's,
+//!    back-fills rolling snapshots into existing nodes, saves the new tail;
 //! 4. [`evict_lru_leaves`](PrefixCache::evict_lru_leaves) under memory pressure (LRU leaves).
 //!
 //! No node locks: a request that restored from a node holds its own refs on
@@ -21,14 +21,14 @@
 //!
 //! A [`PrefixMatch`] names nodes by [`NodeId`] — arena slot + generation.
 //! Any change to what a node covers (a split or an eviction) retires its id,
-//! so `restore_from_match` checks exactly the matched path: a match is stale only if
-//! one of ITS nodes changed (the gateway's `PrefixChanged`: re-match and
-//! retry); unrelated churn elsewhere in the tree leaves it valid.
+//! so `restore_from_match` checks only the adopted path: a match is stale only if
+//! one of its required nodes changed (re-match and retry); unrelated churn
+//! elsewhere in the tree leaves it valid.
 
 #![allow(dead_code)]
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use hal_api::error::Result;
 
@@ -97,8 +97,8 @@ struct Node {
 /// `lookup` reports and its `reserve` later restores from.
 pub struct PrefixMatch {
     namespace: String,
-    /// Root-to-leaf node path (`ROOT` excluded); every node ends at or
-    /// before `matched`. `restore_from_match` re-checks each id is still live.
+    /// Required restore path (`ROOT` excluded), ending at `reuse`.
+    /// Changes to a matched suffix beyond `reuse` do not invalidate this path.
     path: Vec<NodeId>,
     /// Matched content length, aligned down to `align`.
     matched: usize,
@@ -334,6 +334,7 @@ impl PrefixCache {
             segs.push(tree.node(id).seg.as_ref().expect("live node"));
         }
         let reuse = mgr.find_reuse_depth(&segs).joint();
+        walk.path.retain(|&id| tree.node(id).depth <= reuse);
         PrefixMatch { namespace: namespace.to_string(), path: walk.path, matched: walk.depth, reuse }
     }
 
@@ -355,9 +356,6 @@ impl PrefixCache {
             let Some(node) = tree.get(id) else {
                 return Ok(None);
             };
-            if node.depth > m.reuse {
-                break;
-            }
             segs.push(node.seg.as_ref().expect("live node"));
         }
         let table = mgr.restore_from_segments(&segs)?;
@@ -371,12 +369,11 @@ impl PrefixCache {
     /// at the live frontier, so a skipped boundary loses it for good.
     ///
     /// Walking `tokens` down the tree:
-    /// - an EXISTING node on the path: back-fill pools still invalid there
-    ///   ([`KvCacheManager::fill_segment`] — in practice a rolling snapshot
-    ///   when the node ends at the frontier), then swap the request's
-    ///   duplicate append pages for the node's
-    ///   ([`KvCacheManager::dedup_segment`]) so the copy is freed now, not at
-    ///   request end;
+    /// - an EXISTING node on the path: swap the request's duplicate append
+    ///   pages for the node's ([`KvCacheManager::dedup_segment`]), then
+    ///   back-fill pools still invalid there ([`KvCacheManager::fill_segment`]
+    ///   — in practice a rolling snapshot at the live frontier). Dedup runs
+    ///   first so snapshot allocation failure cannot retain these duplicates;
     /// - a fork inside an edge: split it at the aligned fork point (retires
     ///   the split node's id);
     /// - the uncovered tail: one new node via [`KvCacheManager::save_segment`].
@@ -390,6 +387,22 @@ impl PrefixCache {
         tokens: &[TokenId],
         state: &mut KvPageTable,
     ) -> Result<()> {
+        self.save_tokens_with_snapshots(mgr, namespace, tokens, state, true)
+    }
+
+    /// Like [`Self::save_tokens`], with optional rolling snapshot capture.
+    /// When the snapshot budget is exhausted, `false` still deduplicates and
+    /// indexes full append pages. Existing rolling snapshots remain intact.
+    /// A failed snapshot allocation can be retried with capture disabled;
+    /// completed dedup and fills remain valid.
+    pub fn save_tokens_with_snapshots(
+        &mut self,
+        mgr: &mut KvCacheManager,
+        namespace: &str,
+        tokens: &[TokenId],
+        state: &mut KvPageTable,
+        capture_rolling: bool,
+    ) -> Result<()> {
         let align = self.align;
         let end = state.tokens() / align * align;
         assert!(tokens.len() >= end, "{} token ids for {end} cached tokens", tokens.len());
@@ -401,7 +414,7 @@ impl PrefixCache {
             let key = &tokens[depth..depth + align];
             let Some(&child) = tree.node(cur).children.get(key) else {
                 // The uncovered tail: one new node.
-                let seg = mgr.save_segment(state, depth..end)?;
+                let seg = mgr.save_segment_with_snapshots(state, depth..end, capture_rolling)?;
                 let id = tree.add(Node {
                     tokens: tokens[depth..end].to_vec(),
                     children: HashMap::new(),
@@ -416,10 +429,10 @@ impl PrefixCache {
             let edge_len = tree.node(child).tokens.len();
             let common = aligned_common(&tree.node(child).tokens, &tokens[depth..end], align);
             let node = if common < edge_len { tree.split(mgr, child, depth + common, align) } else { child };
-            // An existing node: back-fill, then drop the request's duplicates.
-            let seg = tree.node_mut(node).seg.as_mut().expect("live node");
-            mgr.fill_segment(seg, state)?;
             mgr.dedup_segment(state, tree.node(node).seg.as_ref().expect("live node"))?;
+            if capture_rolling {
+                mgr.fill_segment(tree.node_mut(node).seg.as_mut().expect("live node"), state)?;
+            }
             tree.node_mut(node).last_access = self.clock;
             depth = tree.node(node).depth;
             cur = node;
@@ -433,11 +446,24 @@ impl PrefixCache {
     /// evicted node's id retires, staling only the matches through it. The
     /// freed physical is the scheduler's separate `pool.reclaim`.
     pub fn evict_lru_leaves(&mut self, mgr: &mut KvCacheManager, max_nodes: usize) -> usize {
+        self.evict_lru_leaves_inner(mgr, max_nodes, None)
+    }
+
+    /// Evicts cache leaves while keeping the nodes needed to restore `protected`.
+    /// The matched suffix beyond its joint frontier remains evictable. Once
+    /// restored, the request owns its pages and no exclusion is necessary.
+    pub fn evict_lru_leaves_excluding(&mut self, mgr: &mut KvCacheManager, max_nodes: usize, protected: &PrefixMatch) -> usize {
+        self.evict_lru_leaves_inner(mgr, max_nodes, Some(protected))
+    }
+
+    fn evict_lru_leaves_inner(&mut self, mgr: &mut KvCacheManager, max_nodes: usize, protected: Option<&PrefixMatch>) -> usize {
+        let protected_nodes: HashSet<_> = protected.into_iter().flat_map(|m| m.path.iter().copied()).collect();
+        let is_protected = |ns: &str, id: NodeId| protected.is_some_and(|m| m.namespace == ns) && protected_nodes.contains(&id);
         // Min-heap of (last_access, namespace, node) over current leaves.
         let mut heap = BinaryHeap::new();
         for (ns, tree) in &self.trees {
             for id in tree.live_ids() {
-                if tree.is_leaf(id) {
+                if tree.is_leaf(id) && !is_protected(ns, id) {
                     heap.push(Reverse((tree.node(id).last_access, ns.clone(), id)));
                 }
             }
@@ -451,7 +477,7 @@ impl PrefixCache {
             let parent = tree.node(id).parent;
             mgr.release_segment(tree.remove_leaf(id, self.align));
             evicted += 1;
-            if tree.is_leaf(parent) {
+            if tree.is_leaf(parent) && !is_protected(&ns, parent) {
                 heap.push(Reverse((tree.node(parent).last_access, ns, parent)));
             }
         }
@@ -598,6 +624,91 @@ mod tests {
         assert_eq!(allocated(&m), 0);
     }
 
+    #[test]
+    fn joint_fallback_dedups_past_match_end_without_snapshots() {
+        let Some(ctx) = test_ctx() else { return };
+        for end in [64, 71] {
+            let mut m = manager(&ctx, true);
+            let mut pc = PrefixCache::new(m.segment_alignment());
+            let tokens = ids(0, end);
+            let mut a = run(&mut m, &mut pc, &tokens[..32]);
+            m.allocate_tokens_page(&mut a, 16).unwrap();
+            pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+
+            let hit = pc.find_prefix(&m, "ns", &tokens, usize::MAX);
+            assert_eq!((hit.matched_tokens(), hit.reuse_tokens()), (48, 32));
+            let mut b = pc.restore_from_match(&mut m, &hit).unwrap().unwrap();
+            m.allocate_tokens_page(&mut b, end - 32).unwrap();
+            assert_ne!(b.pages(0)[2], a.pages(0)[2]);
+            let tail = b.pages(0)[3..].to_vec();
+            let before: Vec<_> = m.pools().iter().map(|p| p.allocated()).collect();
+
+            // The step ends past the matching prefix, possibly mid-page.
+            pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut b, false).unwrap();
+            assert_eq!(&b.pages(0)[..3], a.pages(0));
+            assert_eq!(&b.pages(0)[3..], tail.as_slice());
+            assert_eq!(m.pools()[0].allocated(), before[0] - 1);
+            for (pool, before) in m.pools()[1..].iter().zip(&before[1..]) {
+                assert_eq!(pool.allocated(), *before);
+            }
+            let next = pc.find_prefix(&m, "ns", &tokens, usize::MAX);
+            assert_eq!((next.matched_tokens(), next.reuse_tokens()), (64, 32));
+
+            m.release_tokens_page(&mut a);
+            m.release_tokens_page(&mut b);
+            pc.release_all(&mut m);
+            assert_eq!(allocated(&m), 0);
+        }
+    }
+
+    #[test]
+    fn snapshot_oom_does_not_prevent_existing_page_dedup() {
+        let Some(ctx) = test_ctx() else { return };
+        // Enough append pages to fill the much larger rolling slots. Their
+        // capacity may be rounded up by the device's VMM granularity.
+        let specs: Vec<(Arc<dyn CacheSpec>, usize)> = vec![
+            (Arc::new(AppendCacheSpec::new(1, 16, 1, kv())), 1024 * 512),
+            (Arc::new(RollingCacheSpec::new(1, 1, 1, vec![PartSpec { shape: vec![16384], dtype: DType::F32 }], 16)), 2 * 65536),
+        ];
+        let pools = specs
+            .into_iter()
+            .map(|(spec, bytes)| {
+                let vmm = VmmManager::new(ctx.clone(), bytes, 1).unwrap();
+                KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
+            })
+            .collect();
+        let mut m = KvCacheManager::new(pools);
+        let mut pc = PrefixCache::new(m.segment_alignment());
+        let tokens = ids(0, 48);
+        let mut a = m.new_page_table();
+        m.allocate_tokens_page(&mut a, 48).unwrap();
+        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+        let mut b = m.new_page_table();
+        m.allocate_tokens_page(&mut b, 32).unwrap();
+        let mut fillers = Vec::new();
+        while m.pools()[1].allocated() < m.pools()[1].capacity() {
+            let mut filler = m.new_page_table();
+            m.allocate_tokens_page(&mut filler, 1).unwrap();
+            fillers.push(filler);
+        }
+        let before = m.pools()[0].allocated();
+
+        let err = pc.save_tokens(&mut m, "ns", &tokens, &mut b).unwrap_err();
+        assert!(matches!(err, hal_api::error::KernelError::OutOfMemory { .. }));
+        assert_eq!(b.pages(0), &a.pages(0)[..2]);
+        assert_eq!(m.pools()[0].allocated(), before - 2);
+        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut b, false).unwrap();
+        assert_eq!(pc.find_prefix(&m, "ns", &tokens, 32).reuse_tokens(), 0);
+
+        for table in &mut fillers {
+            m.release_tokens_page(table);
+        }
+        m.release_tokens_page(&mut a);
+        m.release_tokens_page(&mut b);
+        pc.release_all(&mut m);
+        assert_eq!(allocated(&m), 0);
+    }
+
     /// Chunked inserts build one node per chunk; re-visiting an existing node
     /// is a no-op for pages.
     #[test]
@@ -650,6 +761,33 @@ mod tests {
         m.release_tokens_page(&mut a);
         m.release_tokens_page(&mut b);
         m.release_tokens_page(&mut c);
+        assert_eq!(allocated(&m), 0);
+    }
+
+    #[test]
+    fn protected_eviction_keeps_joint_but_releases_matched_suffix() {
+        let Some(ctx) = test_ctx() else { return };
+        let mut m = manager(&ctx, true);
+        let mut pc = PrefixCache::new(m.segment_alignment());
+        let tokens = ids(0, 48);
+        let mut a = run(&mut m, &mut pc, &tokens[..32]);
+        m.allocate_tokens_page(&mut a, 16).unwrap();
+        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+        let mut other = run(&mut m, &mut pc, &ids(1000, 16));
+        let hit = pc.find_prefix(&m, "ns", &tokens, usize::MAX);
+        assert_eq!((hit.matched_tokens(), hit.reuse_tokens()), (48, 32));
+
+        assert_eq!(pc.evict_lru_leaves_excluding(&mut m, usize::MAX, &hit), 2);
+        assert_eq!(pc.num_nodes(), 1);
+        let mut restored = pc.restore_from_match(&mut m, &hit).unwrap().expect("joint remains live");
+        assert_eq!(restored.tokens(), 32);
+        assert_eq!(restored.pages(0), &a.pages(0)[..2]);
+        assert_eq!(pc.evict_lru_leaves_excluding(&mut m, 1, &hit), 0);
+
+        m.release_tokens_page(&mut a);
+        m.release_tokens_page(&mut other);
+        m.release_tokens_page(&mut restored);
+        pc.release_all(&mut m);
         assert_eq!(allocated(&m), 0);
     }
 

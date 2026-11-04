@@ -1,32 +1,37 @@
 //! `velos-server <model_dir> --chat`: the same pipeline as the HTTP API, fed
 //! from the console instead — a line is a user message, the reply streams
-//! back as it decodes. Earlier user messages are kept and sent again with
-//! each new one; replies are not.
+//! back as it decodes. Completed user and assistant turns are kept and sent
+//! again with each new message.
 //!
 //! `/system TEXT` sets the system message, `/reset` forgets the conversation,
 //! `/exit` (or Ctrl-D) quits. A line ending in `\` continues on the next one.
 
 use std::io::{self, BufRead, Write};
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::api::ModelInfo;
 use super::pipeline::{Failure, Job, Output};
 use super::{ServerError, ServerResult};
-use crate::scheduler::types::{RequestId, SamplingParams};
 use crate::scheduler::FinishReason;
+use crate::scheduler::types::{RequestId, SamplingParams};
 
 pub(crate) fn run(jobs: Sender<Job>, model: &ModelInfo) -> ServerResult<()> {
     let io_err = |e: io::Error| ServerError(format!("console: {e}"));
     let mut lines = io::stdin().lock().lines();
     let mut system: Option<String> = None;
     let mut history: Vec<Value> = Vec::new();
-    eprintln!("velos chat · {} · /system TEXT, /reset, /exit (Ctrl-D quits)", model.name);
+    eprintln!(
+        "velos chat · {} · /system TEXT, /reset, /exit (Ctrl-D quits)",
+        model.name
+    );
     for id in 0u64.. {
-        let Some(input) = read_message(&mut lines).map_err(io_err)? else { break };
+        let Some(input) = read_message(&mut lines).map_err(io_err)? else {
+            break;
+        };
         match input.trim() {
             "" => continue,
             "/exit" | "/quit" => break,
@@ -44,7 +49,10 @@ pub(crate) fn run(jobs: Sender<Job>, model: &ModelInfo) -> ServerResult<()> {
             _ => {}
         }
 
-        let mut messages: Vec<Value> = system.iter().map(|s| json!({"role": "system", "content": s})).collect();
+        let mut messages: Vec<Value> = system
+            .iter()
+            .map(|s| json!({"role": "system", "content": s}))
+            .collect();
         messages.extend(history.iter().cloned());
         let user = json!({"role": "user", "content": input});
         messages.push(user.clone());
@@ -61,7 +69,8 @@ pub(crate) fn run(jobs: Sender<Job>, model: &ModelInfo) -> ServerResult<()> {
         };
         let (sink, mut outputs) = tokio::sync::mpsc::unbounded_channel();
         let job = Job { id: RequestId(id), context, max_tokens: None, sampling: Arc::new(sampling), sink };
-        jobs.send(job).map_err(|_| ServerError("the prompt stage has stopped".into()))?;
+        jobs.send(job)
+            .map_err(|_| ServerError("the prompt stage has stopped".into()))?;
 
         let started = Instant::now();
         let (mut reply, mut prompt_tokens) = (String::new(), 0);
@@ -77,12 +86,13 @@ pub(crate) fn run(jobs: Sender<Job>, model: &ModelInfo) -> ServerResult<()> {
                 Some(Output::Finished { reason, completion_tokens }) => {
                     println!();
                     let secs = started.elapsed().as_secs_f64();
-                    eprintln!("[{} · {prompt_tokens} prompt + {completion_tokens} completion tokens · {secs:.2}s]", reason_name(&reason));
-                    // Only the user's turns are kept: the placeholder scheduler stage's
-                    // reply is the prompt itself, and fed back it would nest
-                    // a copy of the whole conversation into every turn.
+                    eprintln!(
+                        "[{} · {prompt_tokens} prompt + {completion_tokens} completion tokens · {secs:.2}s]",
+                        reason_name(&reason)
+                    );
                     if matches!(reason, FinishReason::StopToken | FinishReason::Length) {
                         history.push(user);
+                        history.push(json!({"role": "assistant", "content": reply}));
                     }
                     break;
                 }

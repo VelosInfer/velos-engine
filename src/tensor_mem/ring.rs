@@ -49,14 +49,17 @@ impl ScratchRing {
     /// Claims the next slot: makes `stream` wait on that slot's previous work,
     /// then hands back a fresh [`Frame`] to fill. Pair with [`ScratchRing::end`]
     /// after the layer's ops are enqueued (drop the frame first).
-    pub fn begin(&mut self, stream: &dyn Stream) -> Result<Frame<'_>> {
-        assert!(self.pending.is_none(), "ScratchRing::begin called twice without end");
+    pub fn begin<'a>(&'a mut self, stream: &'a dyn Stream) -> Result<Frame<'a>> {
+        assert!(
+            self.pending.is_none(),
+            "ScratchRing::begin called twice without end"
+        );
         let slot = self.cursor;
         if let Some(ev) = self.last_use[slot].take() {
             stream.wait_event(ev.as_ref())?; // gate reuse behind prior consumers
         }
         self.pending = Some(slot);
-        Ok(self.arenas[slot].frame())
+        Ok(self.arenas[slot].frame_for_ring(stream))
     }
 
     /// Records completion of this layer's ops on `stream` into the slot (so it

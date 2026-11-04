@@ -20,6 +20,9 @@ pub struct CacheConstraints {
     /// 大于零；未完成 prefill 的中间 chunk 结束位置须对此对齐。
     /// ContextCacheManager 从后端各池的 token 粒度派生，Scheduler 不接触 page。
     pub prefill_chunk_alignment: usize,
+    /// 有状态缓存的 checkpoint 粒度；只在实际结束且对齐的位置保存状态。
+    /// Some 时必须大于零且为 prefill 对齐的整数倍；None 不增加切分要求。
+    pub state_checkpoint_alignment: Option<usize>,
 }
 
 /// [`ContextCacheManager::lookup`] 的结果，对应 vLLM `get_computed_blocks` 的返回值。
@@ -27,6 +30,10 @@ pub struct PrefixHit {
     /// 可直接采用的前缀长度：所有缓存类型都能从这里续算（prefix 树的 joint 前沿），
     /// 不是内容匹配长度；0 表示未命中。
     pub tokens: usize,
+    /// 可选的后续 checkpoint 位置（例如内容匹配比 joint 更深的末端）。
+    /// 必须大于 tokens、不超过 lookup 上限，并对齐 state_checkpoint_alignment。
+    /// 只是停步建议，不表示这部分已经计算或持有任何资源。
+    pub checkpoint_hint: Option<usize>,
     /// 交回 [`ContextCacheManager::allocate`] 采用的后端句柄（如匹配路径）。
     /// 不持有引用：丢弃即放弃这次命中。
     pub handle: Box<dyn Any>,
@@ -47,7 +54,7 @@ pub enum AllocateOutcome {
 ///
 /// | 方法 | 后端操作 | vLLM V1 |
 /// | --- | --- | --- |
-/// | `lookup` | 只读前缀匹配 | `get_computed_blocks` |
+/// | `lookup` | 前缀匹配 | `get_computed_blocks` |
 /// | `allocate` | `restore_from_match` + `allocate_tokens_page` | `allocate_slots` |
 /// | `prepare` | 读页表，组装 block table / slot mapping | 调度输出中的 block ids |
 /// | `cache_computed` | `PrefixCache::save_tokens` | `cache_blocks` |
@@ -59,7 +66,7 @@ pub trait ContextCacheManager {
     fn constraints(&self) -> CacheConstraints;
 
     /// 只对没有页表的请求（admission 中）调用；返回不超过 `max_tokens` 的可采用前缀。
-    /// 只读：不加引用、不改变驱逐顺序或索引结构；索引查询失败按未命中返回。
+    /// 不加页面引用；允许切分索引节点和刷新 LRU。索引查询失败按未命中返回。
     /// Core 紧接着用它对同一请求调用 `allocate`，或丢弃它；两者之间不调用其他方法。
     fn lookup(
         &mut self,

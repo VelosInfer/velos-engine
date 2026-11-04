@@ -22,9 +22,9 @@ mod scheduler_stage;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
 
 use crate::chat_template::ChatTemplate;
 use crate::engine::{EngineConfig, EngineCore};
@@ -52,7 +52,7 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N]
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
-/// [--kv-cache-tokens N]`.
+/// [--kv-cache-tokens N] [--prefix-state-slots N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -80,6 +80,7 @@ pub struct ServerConfig {
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
     pub kv_cache_tokens: Option<usize>,
+    pub prefix_state_slots: Option<usize>,
 }
 
 impl ServerConfig {
@@ -90,6 +91,7 @@ impl ServerConfig {
         let defaults = EngineConfig::new(PathBuf::new());
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
+        let mut prefix_state_slots = defaults.prefix_state_slots;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
@@ -117,6 +119,7 @@ impl ServerConfig {
                     max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
                 }
                 "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
+                "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
                 _ => return Err(ServerError(format!("unexpected argument `{arg}`"))),
@@ -143,6 +146,7 @@ impl ServerConfig {
             max_num_seqs,
             max_num_batched_tokens,
             kv_cache_tokens,
+            prefix_state_slots,
         })
     }
 
@@ -157,6 +161,7 @@ impl ServerConfig {
             max_num_seqs: self.max_num_seqs,
             max_num_batched_tokens: self.max_num_batched_tokens,
             kv_cache_tokens: self.kv_cache_tokens,
+            prefix_state_slots: self.prefix_state_slots,
         }
     }
 }
@@ -166,7 +171,10 @@ impl ServerConfig {
 /// console until it ends.
 pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
     let dir = &cfg.model_dir;
-    let tokenizer = Arc::new(Tokenizer::from_file(&dir.join("tokenizer.json")).map_err(|e| ServerError(e.to_string()))?);
+    let tokenizer = Arc::new(
+        Tokenizer::from_file(&dir.join("tokenizer.json"))
+            .map_err(|e| ServerError(e.to_string()))?,
+    );
     let template = ChatTemplate::load(dir).map_err(|e| ServerError(e.to_string()))?;
     let defaults = GenerationDefaults::load(dir)?;
     let name = match &cfg.served_model_name {
@@ -176,18 +184,36 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
 
     // The engine loads this rank's weights (attached or random), the model,
     // the KV cache and the runner; the pipeline waits for it to come up.
-    let (jobs, max_model_len) = start_pipeline(tokenizer, template, cfg.engine(), CacheNamespace(name.clone()))?;
+    let mut pipeline = start_pipeline(
+        tokenizer,
+        template,
+        cfg.engine(),
+        CacheNamespace(name.clone()),
+    )?;
     let model = ModelInfo {
         name: name.clone(),
-        max_model_len,
+        max_model_len: pipeline.max_model_len,
         stop_token_ids: defaults.stop_token_ids.into(),
         default_temperature: defaults.temperature,
         default_top_p: defaults.top_p,
         api_key: cfg.api_key.clone(),
     };
-    if cfg.chat {
-        return chat::run(jobs, &model);
+    let jobs = pipeline.jobs.clone();
+    let result = if cfg.chat {
+        chat::run(jobs, &model)
+    } else {
+        serve_http(cfg, jobs, model)
+    };
+    let stopped = pipeline.shutdown();
+    if let Err(error) = &stopped {
+        tracing::error!(%error, "pipeline shutdown failed");
     }
+    result.and(stopped)
+}
+
+fn serve_http(cfg: &ServerConfig, jobs: Sender<Job>, model: ModelInfo) -> ServerResult<()> {
+    let max_model_len = model.max_model_len;
+    let name = model.name.clone();
     let state = AppState { model: Arc::new(model), jobs, next_id: Arc::new(AtomicU64::new(0)) };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -208,22 +234,68 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
     })
 }
 
-/// Starts the engine, then the prompt and output threads around it; returns
-/// where jobs go and the context limit the engine settled on.
+/// Owns the engine until the front end exits. The output stage also holds a
+/// command sender, so dropping the front end's jobs alone cannot stop an idle
+/// engine: shutdown is explicit and joins its thread before returning.
+struct Pipeline {
+    jobs: Sender<Job>,
+    max_model_len: usize,
+    commands: Sender<SchedulerCommand>,
+    engine: Option<EngineCore>,
+}
+
+impl Pipeline {
+    fn shutdown(&mut self) -> ServerResult<()> {
+        let Some(engine) = self.engine.take() else {
+            return Ok(());
+        };
+        let _ = self.commands.send(SchedulerCommand::Shutdown);
+        engine.join().map_err(|e| ServerError(e.to_string()))
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if let Err(error) = self.shutdown() {
+            tracing::error!(%error, "pipeline shutdown failed");
+        }
+    }
+}
+
+/// Starts the engine, then the prompt and output threads around it.
 fn start_pipeline(
     tokenizer: Arc<Tokenizer>,
     template: ChatTemplate,
     engine: EngineConfig,
     namespace: CacheNamespace,
-) -> ServerResult<(Sender<Job>, usize)> {
+) -> ServerResult<Pipeline> {
     let (commands_tx, commands_rx) = mpsc::channel();
     let (events_tx, events_rx) = mpsc::channel();
-    // Detached: the engine runs until the command channel closes, and logs
-    // why if it stops early.
-    let engine = EngineCore::spawn(engine, commands_rx, events_tx).map_err(|e| ServerError(e.to_string()))?;
+    let engine = EngineCore::spawn(engine, commands_rx, events_tx)
+        .map_err(|e| ServerError(e.to_string()))?;
     let max_model_len = engine.info().max_model_len;
-    let jobs = start_stages(tokenizer, template, max_model_len, namespace, commands_tx, events_rx)?;
-    Ok((jobs, max_model_len))
+    match start_stages(
+        tokenizer,
+        template,
+        max_model_len,
+        namespace,
+        commands_tx.clone(),
+        events_rx,
+    ) {
+        Ok(jobs) => Ok(Pipeline {
+            jobs,
+            max_model_len,
+            commands: commands_tx,
+            engine: Some(engine),
+        }),
+        Err(error) => {
+            let _ = commands_tx.send(SchedulerCommand::Shutdown);
+            if let Err(stopped) = engine.join() {
+                tracing::error!(error = %stopped, "engine shutdown after pipeline startup failure");
+            }
+            Err(error)
+        }
+    }
 }
 
 /// The pipeline around the echoing [`scheduler_stage`], for the stages' own tests.
@@ -292,15 +364,15 @@ impl GenerationDefaults {
     }
 }
 
-/// The pipeline end to end on the downloaded Qwen3.6 tokenizer and template
-/// (skipped when absent), with the echoing scheduler stage: the streamed text must be
-/// the prompt's own.
+/// Real-engine pipeline and lifecycle checks use a self-contained tiny
+/// tokenizer. Echo-stage text checks use the downloaded Qwen tokenizer and
+/// template when available.
 #[cfg(test)]
 mod tests {
     use super::pipeline::{Failure, Output};
     use super::*;
-    use crate::scheduler::types::{RequestId, SamplingParams};
     use crate::scheduler::FinishReason;
+    use crate::scheduler::types::{RequestId, SamplingParams};
 
     fn model_dir() -> Option<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(".weight/qwen3.6-4layers");
@@ -346,6 +418,153 @@ mod tests {
 
     fn text(outputs: &[Output]) -> String {
         outputs.iter().filter_map(|o| if let Output::Text(t) = o { Some(t.as_str()) } else { None }).collect()
+    }
+
+    /// A tokenizer covering the tiny model's entire vocabulary, independent
+    /// of downloaded checkpoints. Every sampled id decodes to visible text.
+    fn tiny_tokenizer() -> Arc<Tokenizer> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let vocab: serde_json::Map<String, serde_json::Value> = (0..64)
+            .map(|id| (format!("word{id}"), serde_json::json!(id)))
+            .collect();
+        let json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [], "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "word0"},
+        });
+        let path = std::env::temp_dir().join(format!(
+            "velos-pipeline-tokenizer-{}-{}.json",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        std::fs::write(&path, json.to_string()).unwrap();
+        let loaded = Tokenizer::from_file(&path);
+        std::fs::remove_file(path).unwrap();
+        Arc::new(loaded.unwrap())
+    }
+
+    fn tiny_pipeline() -> Pipeline {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen3.5-tiny-bf16/config.json");
+        let mut cfg = EngineConfig::new(fixture);
+        cfg.max_model_len = Some(32);
+        cfg.max_num_seqs = 1;
+        cfg.max_num_batched_tokens = 16;
+        let template = ChatTemplate::from_source("{{ messages[0].content }}".into()).unwrap();
+        start_pipeline(
+            tiny_tokenizer(),
+            template,
+            cfg,
+            CacheNamespace("real-pipeline-test".into()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn closing_prompt_input_stops_scheduler_with_output_sender_still_alive() {
+        let (commands, received) = mpsc::channel();
+        let (_events, events_rx) = mpsc::channel();
+        let template = ChatTemplate::from_source("{{ messages[0].content }}".into()).unwrap();
+        let jobs = start_stages(
+            tiny_tokenizer(),
+            template,
+            32,
+            CacheNamespace("close-test".into()),
+            commands,
+            events_rx,
+        )
+        .unwrap();
+        drop(jobs);
+        assert!(matches!(
+            received.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(SchedulerCommand::Shutdown)
+        ));
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    #[test]
+    fn real_pipeline_generates_and_shutdown_joins_the_engine() {
+        let mut pipeline = tiny_pipeline();
+        let (sink, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sampling = Arc::new(SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 42,
+            stop_token_ids: Arc::from([]),
+            logprobs: None,
+        });
+        pipeline
+            .jobs
+            .send(Job {
+                id: RequestId(1),
+                context: context("word1 word2"),
+                max_tokens: Some(3),
+                sampling,
+                sink,
+            })
+            .unwrap();
+        let (tx, outputs) = mpsc::channel();
+        let collector = std::thread::spawn(move || {
+            while let Some(output) = rx.blocking_recv() {
+                let end = matches!(output, Output::Finished { .. } | Output::Failed(_));
+                if tx.send(output).is_err() || end {
+                    break;
+                }
+            }
+        });
+        let mut result = Vec::new();
+        loop {
+            let output = outputs
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .expect("real pipeline stalled");
+            let end = matches!(output, Output::Finished { .. } | Output::Failed(_));
+            result.push(output);
+            if end {
+                break;
+            }
+        }
+        collector.join().unwrap();
+        assert!(
+            matches!(result.first(), Some(Output::Accepted { prompt_tokens: 2 })),
+            "{result:?}"
+        );
+        assert!(
+            matches!(
+                result.last(),
+                Some(Output::Finished {
+                    reason: FinishReason::Length,
+                    completion_tokens: 3
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            text(&result).split_whitespace().count(),
+            3,
+            "real model emits three tokens for a two-token prompt: {result:?}"
+        );
+
+        // Keep command senders alive: explicit Shutdown must break the cycle
+        // through OutputStage, then join must wait for the receiver to close.
+        let commands = pipeline.commands.clone();
+        pipeline.shutdown().unwrap();
+        assert!(
+            commands
+                .send(SchedulerCommand::Cancel(RequestId(1)))
+                .is_err()
+        );
+        pipeline.shutdown().unwrap(); // idempotent, including the Drop path
+    }
+
+    #[cfg(feature = "backend-cpu")]
+    #[test]
+    fn dropping_pipeline_joins_an_idle_engine() {
+        let pipeline = tiny_pipeline();
+        let commands = pipeline.commands.clone();
+        drop(pipeline);
+        assert!(commands.send(SchedulerCommand::Shutdown).is_err());
     }
 
     #[test]
@@ -425,11 +644,12 @@ mod tests {
     #[test]
     fn from_args_parses_weight_source() {
         let cfg = ServerConfig::from_args(
-            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1"].into_iter().map(String::from),
+            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1", "--prefix-state-slots", "0"].into_iter().map(String::from),
         )
         .unwrap();
         assert_eq!(cfg.weights_dir.as_deref(), Some(Path::new("/dev/shm/w")));
         assert_eq!((cfg.spec.tp, cfg.spec.ep, cfg.rank), (2, 1, 1));
+        assert_eq!(cfg.engine().prefix_state_slots, Some(0));
         // rank must be in range for tp*ep.
         assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "2"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--tp", "0"].into_iter().map(String::from)).is_err());
