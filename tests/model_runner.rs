@@ -97,7 +97,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
         ModelRunner::new(ctx.clone(), model, c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None }).unwrap();
     let ops = Arc::new(Ops::default());
     let _hook = runner.add_post_hook(ops.clone());
-    let sample = Some(SamplingParams::greedy());
+    let sample = Some(SamplingParams { logprobs: Some(3), ..SamplingParams::greedy() });
 
     // Validate before launching anything, including explicit hidden length.
     assert!(runner.execute(&StepBatch { seqs: &[] }).is_err());
@@ -113,6 +113,12 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let prompt_hidden = hidden(4, c.decoder.hidden, 7);
     let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &prompt_hidden).unwrap();
     assert!(out.sampled.iter().all(in_vocab), "sampled {:?}", out.sampled);
+    let probabilities = out.logprobs[0].as_ref().unwrap();
+    assert_eq!(probabilities.top.len(), 3);
+    assert_eq!(probabilities.top[0].0, out.sampled[0].unwrap());
+    assert_eq!(probabilities.top[0].1, probabilities.logprob);
+    assert!(probabilities.logprob.is_finite() && probabilities.logprob < 0.0);
+    assert!(probabilities.top.windows(2).all(|pair| pair[0].1 >= pair[1].1));
     let first_arena = runner.arena_bytes();
     assert!(first_arena > 0);
     for name in ["causal_conv1d", "gated_delta_prefill", "rms_norm_gated"] {
@@ -177,6 +183,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let seqs = [SeqStep { table: &a, tokens: &[6], sample }, SeqStep { table: &b, tokens: &prompt, sample: None }];
     let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &hidden(21, c.decoder.hidden, 13)).unwrap();
     assert!(in_vocab(&out.sampled[0]) && out.sampled[1].is_none(), "sampled {:?}", out.sampled);
+    assert!(out.logprobs[0].is_some() && out.logprobs[1].is_none());
     assert_eq!(count(&ops, "gated_delta_prefill"), n_lin);
     runner.sync().unwrap();
     kv.release_tokens_page(&mut a);
@@ -213,7 +220,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     // Out-of-range parameters are rejected before anything launches.
     let mut t = kv.new_page_table();
     kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
-    for bad in [SamplingParams { temperature: -1.0, top_k: 0, top_p: 1.0 }, SamplingParams { top_p: 0.0, ..SamplingParams::greedy() }] {
+    for bad in [SamplingParams { temperature: -1.0, ..SamplingParams::greedy() }, SamplingParams { top_p: 0.0, ..SamplingParams::greedy() }] {
         ops.0.lock().unwrap().clear();
         let seqs = [SeqStep { table: &t, tokens: &prompt, sample: Some(bad) }];
         assert!(runner.execute(&StepBatch { seqs: &seqs }).is_err(), "{bad:?} accepted");
@@ -224,7 +231,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     // Tempered top-k/top-p draws through the backend's sampling kernels: the
     // same seed must replay the same tokens.
     if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
-        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9 };
+        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
         runner.set_seed(42);
         let first = decode(&mut runner, &mut kv, &prompt, steps, c.vocab_size, p);
         runner.set_seed(42);
@@ -260,7 +267,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let out = greedy(&mut runner, &mut kv, &ids, steps, c.vocab_size);
     eprintln!("greedy text: {:?}", text(&out));
     if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
-        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9 };
+        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
         runner.set_seed(42);
         let out = decode(&mut runner, &mut kv, &ids, steps, c.vocab_size, p);
         eprintln!("sampled text at {p:?}: {:?}", text(&out));

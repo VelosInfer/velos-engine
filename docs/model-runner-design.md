@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 状态 | Draft — 用于架构评审 |
-| 版本 | 0.3 |
-| 最后核对 | 2026-10-21 |
+| 状态 | 当前同步实现与后续目标架构 |
+| 版本 | 0.4 |
+| 最后核对 | 2026-11-03 |
 | 适用范围 | `velos-engine` 单 rank 模型执行、paged KV cache、混合 full/linear attention |
 | 参考实现 | [vLLM V1 GPUModelRunner](https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu_model_runner.py)、[vLLM KVCacheManager](https://github.com/vllm-project/vllm/blob/main/vllm/v1/core/kv_cache_manager.py)、[SGLang ModelRunner](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/model_runner.py)、[SGLang ForwardBatch](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/model_executor/forward_batch_info.py)、[SGLang memory pool](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/memory_pool.py) |
 
@@ -12,7 +12,7 @@
 >
 > Velos 的 `ModelRunner` 应该是一个“单步执行器”：接收 scheduler 已经 reserve 好的 `PreparedStep`，把它编译成设备 metadata，提交一次 forward，并用 `StepHandle` 表达异步完成和资源回收。它不负责调度策略，也不拥有 page accounting。
 >
-> 当前实现已经形成可 bring-up 的同步执行链，但还缺少明确的 cache ownership、多 pool 绑定、事务式 reserve 和异步完成语义。vLLM 值得借鉴的是持久化输入与 cache group 组织，SGLang 值得借鉴的是显式 forward mode、`ScheduleBatch -> ForwardBatch` 分层和 hybrid state pool；两者的巨型 runner 都不应原样搬入 Rust。
+> 当前实现已通过 `EngineCore → SchedulerCore → RunnerWorker → ModelRunner` 运行真实同步推理，包含请求级 RNG、真实 logprobs、跨 pool 分配回滚和执行后的混合缓存提交。`PreparedStep`、`StepHandle`、独立 cache storage 与异步完成仍是后续目标。vLLM 值得借鉴的是持久化输入与 cache group 组织，SGLang 值得借鉴的是显式 forward mode、`ScheduleBatch -> ForwardBatch` 分层和 hybrid state pool；两者的巨型 runner 都不应原样搬入 Rust。
 
 ## 四层运行状态 · 2026-10-21
 
@@ -33,10 +33,10 @@ runner 对需要采样的序列在最后一行执行 final norm、lm head 与采
 `VELOS_TEST_WEIGHTS` 可指定真实 checkpoint 目录；不指定时使用 `.weight/qwen3.6-4layers`，
 目录不存在则用四层 tiny fixture 和确定性随机权重。
 
-当前接口、权重加载与 TP/EP 切分的完整实现说明见
-[ModelRunner 实现与权重加载、切分](model-runner-implementation.md)。本文后续章节保留目标架构与对比，
-其中 `PreparedStep`、`StepHandle`、`CacheLease` 等仍为目标类型。
-历史环境、真实权重位置和本次验证命令记录在 [四层运行记录](model-runner-four-layer-run.md)。
+当前接口见 [`src/runner/mod.rs`](../src/runner/mod.rs)，权重来源与服务装配见
+[`src/engine/`](../src/engine/)。本文后续章节保留目标架构与对比，其中 `PreparedStep`、
+`StepHandle`、`CacheLease` 等仍为目标类型。Engine 当前只接受 `tp=1, ep=1, rank=0`；
+runner 的 TP 接口不等于多 rank Engine 已经实现。
 
 ## 阅读导航
 
@@ -62,22 +62,25 @@ Scheduler allocate_tokens_page
   -> fresh recurrent state clear
   -> real forward
   -> K/V append 或 recurrent state update
-  -> stream synchronize
-  -> StepOutput
+  -> 原始 logits / 请求级采样 / 可选 logprobs
+  -> Frame::finish：drain 后释放 staging
+  -> StepOutput → Worker.wait → cache_computed → 发布输出
 ```
 
 实现入口是 [`src/runner/mod.rs`](../src/runner/mod.rs)，KV operand 组装在 [`src/runner/kv_binding.rs`](../src/runner/kv_binding.rs)，page 分配和 accounting 在 [`src/kv_cache/kv_cache_manager.rs`](../src/kv_cache/kv_cache_manager.rs)。
 
-### 生产化前的四个缺口
+### 当前仍保留的限制
 
 | 优先级 | 缺口 | 当前行为 | 影响 |
 | --- | --- | --- | --- |
-| P0 | 真实 I/O | `SeqStep::tokens` 只参与长度与 slot 计算；`execute` 的 hidden 使用零值；`execute_with_hidden` 接受显式 activations；sampled token 固定为 `0` | forward 结果没有模型语义，不能作为真实推理路径 |
 | P0 | cache lifetime | `KvBinding` 保存 `'static` cache view，实际依赖 manager/pool 地址一直不变 | cache 重建、扩容和 runner 生命周期之间没有类型级保证 |
-| P0 | pool 选择 | 通过 family 找第一个 append/rolling pool | 混合模型、多 attention shape 和多 cache group 无法表达 |
-| P1 | 执行语义 | `execute` 内部同步 stream；`sync` 仍像异步 API 的补丁 | staging、arena、page reclaim 的安全边界不清晰 |
+| P0 | pool 选择 | 通过 family 找第一个 append/rolling pool；当前 Qwen 混合模型可运行 | 多个同 family pool、异构 attention shape 和多个 cache group 尚未显式建模 |
+| P1 | 执行性能 | `execute` 同步完成；请求级 RNG 暂以逐行 sampling kernel 实现 | 尚无异步执行重叠，随机采样每请求增加一次 kernel launch |
+| P1 | 数据搬运 | logits 与 MoE 路由仍经过 host，未缓存 sizing 结果 | 需要后续设备侧处理与持久 buffer 优化 |
 
-另有两个需要一起修正的契约问题：部分 wiring 路径使用 `assert!/expect`，以及 `KvCacheManager::allocate_tokens_page` 的文档承诺 all-or-nothing，但跨 pool 失败时还没有完整 rollback。
+部分 wiring 路径仍使用 `assert!/expect`。`KvCacheManager::allocate_tokens_page` 已实现跨
+pool 失败时的增量回滚；runner 的 `Frame` 已统一持有 staging，普通错误路径先 drain 再释放，
+同步失败则隔离仍可能被访问的资源。
 
 ### 目标边界
 
@@ -130,27 +133,29 @@ sequenceDiagram
     R->>E: clear fresh recurrent state
     R->>M: real forward
     M->>M: append K/V or update recurrent state
-    R->>E: synchronize stream
-    E-->>R: sampled token
+    R->>E: Frame::finish / synchronize stream
+    E-->>R: sampled token + optional raw-logit logprobs
     R-->>S: StepOutput
-    S->>K: release; reclaim after runner sync
+    S->>K: cache_computed / checkpoint / dedup after wait
+    S->>K: release finished requests
 ```
 
 ### 当前模块分工
 
 | 组件 | 当前职责 | 设计判断 |
 | --- | --- | --- |
-| `StepBatch` / `SeqStep` | 携带 page table、当前新增 token 和 sampling 参数 | 可作为 bring-up 输入；生产路径应升级为带 identity 的 `PreparedStep` |
+| `StepBatch` / `SeqStep` | 携带 page table、当前新增 token 和 sampling 参数，含可选 `SequenceRng` 与 logprobs 需求 | 当前生产输入；带 identity 的 `PreparedStep` 仍为目标 |
 | `StepRows` | 从 table 生成 packed rows、位置、page slots 和 batch metadata | 应拆为可独立测试的 `StepCompiler` |
 | `KvBinding` | 初始化每个 full/linear layer 的设备 operand | 目前按 family 的第一个 pool 绑定，且依赖 `'static` view |
 | `KvMeta` / `PrefillPlan` | 为一次 forward 构造 attention metadata | 当前默认一个 forward 一个 plan，隐含 homogeneous shape 假设 |
 | `Executor` / `DeviceArena` | sizing、arena 分配、kernel 发射 | 同一 forward 做 sizing 与 real pass 是正确方向，应保留并加入 shape cache |
-| `StepOutput` | 返回 sampled token | 目前只返回 sampled token（未请求采样的序列为 `None`），不返回 logits；应明确 logits 与 sampled 两种输出模式 |
+| `Frame` / `Staging` | 统一持有本步 pinned 缓冲区；`finish` / Drop 在释放前 drain | `frame_on` 使用实际执行 stream；同步失败时禁止复用 backing |
+| `StepOutput` | 按序列返回 sampled token 和可选真实 logprobs；未请求采样的序列为 `None` | 不返回完整 logits；独立 logits 输出模式仍为目标 |
 | `KvCacheManager` | page 分配、sequence table、release/reclaim | 应继续由 scheduler/cache 层拥有 accounting，runner 只读稳定 storage view |
 
 ### Bring-up 限制
 
-下面几项是当前代码的已知占位，不应被误读为最终协议：
+下面几项是当前代码的执行边界与限制：
 
 - embedding、final norm、lm head 与采样已在 runner 内实现，但要求模型带 `Head`；不带 `Head` 的裸层栈输入零 hidden 且不能采样，`execute_with_hidden` 输入调用方准备的 activations；
 - 采样在 host 与设备间往返：temperature 为 0 时在 host 上取 argmax，其余请求把 logits 在 host 上转成 F32 再上传，由设备 softmax 与后端 sampling kernel 抽样；
@@ -158,6 +163,33 @@ sequenceDiagram
 - `KvBinding::new`、部分 `KvMeta`/layout 校验仍以 panic 表达 wiring 错误；
 - runner 通过 cache pool 的第一个 family 实例推断绑定关系；
 - `execute` 已经等待 stream 完成，尚未真正返回异步完成句柄。
+
+### 当前采样与完成契约
+
+Scheduler 持有已确认输出数。`RunnerWorker` 将每次采样的 `seed`、`output_index` 和
+`logprobs` 需求完整传给 `SeqStep.sample`，其中 `rng: Some(SequenceRng { seed,
+output_index })` 使用请求 seed 与 `output_index * 32` 的 offset。未提供请求 RNG 的独立
+runner 调用仍可使用 `set_seed` 的全局流。中间 prefill 和历史重算不采样，不推进请求输出序号。
+
+HAL 当前只支持整批共享 RNG，且行号属于随机流。因此 forward、LM head 和 softmax 保持
+batch 执行，随机采样逐请求发射一行 kernel，在同一 stream 上统一拷回结果。固定 logits、
+相同后端与采样算法下，同一请求的随机流不受合批、重排或其他请求结束影响；不同后端和
+forward 数值差异不在逐 token 一致性的保证范围内。
+
+`StepOutput.sampled` 和 `StepOutput.logprobs` 都按输入序列排列。logprobs 来自未经过
+temperature / top-p 变换的原始 logits，经稳定 log-softmax 计算；`None` 不计算，
+`Some(0)` 仅返回 sampled token 的值，`Some(k)` 额外返回按概率降序的前
+`min(k, vocab_size)` 项。HTTP 当前仍拒绝 logprobs，Engine token 接口已返回真实结果。
+
+`RunnerWorker::launch` 的预检错误直接返回；执行开始后的成功或错误放入
+`Done(InterfaceResult<ExecutionReport>)`，由 `wait` 交付。Frame 从第一次上传前就持有
+本步 staging，metadata、prefill plan、采样和 MoE helper 的提前失败不会提早释放 pinned
+内存；`finish` / Drop 在资源释放前完成 drain。同步失败时 `completion_known()` 为 false，
+arena、staging 和相关 KV / 权重被隔离保留，Engine 停止，不再复用该执行实例。
+
+成功路径在 wait 后才推进 `computed`、调用 `cache_computed` 并发布输出。GDN checkpoint
+仍只保存实际步末且 block 对齐的状态；Full Attention 的重复完整页在执行及相关复制结束后
+去重。Worker 每批读取最新页表。
 
 ## 与 vLLM、SGLang 的对比
 
@@ -305,6 +337,9 @@ pub struct LinearStateBinding {
 
 ## 单步协议与生命周期
 
+本节描述 `PreparedStep` / `StepHandle` 的后续目标。当前同步执行与资源完成边界见上文
+“当前采样与完成契约”，尚未实现这里的 event 句柄、sizing cache 或独立 copy stream。
+
 ### 从 reserve 到 submit
 
 ```mermaid
@@ -369,7 +404,7 @@ input_ids
    -> sampler (optional)
 ```
 
-`SamplingParams` 的约定：`temperature == 0` 是 greedy；正温度必须是有限值；`top_k == 0` 表示关闭；`top_p` 必须在 `(0, 1]`；RNG ownership 必须固定在 sampler 或 scheduler 之一。
+`SamplingParams` 的约定：`temperature == 0` 是 greedy；正温度必须是有限值；`top_k == 0` 表示关闭；`top_p` 必须在 `(0, 1]`。请求输出序号由 scheduler 持有，runner 按请求提供的 seed / output_index 派生采样位置；无请求 RNG 时才使用独立 runner 的全局流。
 
 ### StepHandle 与状态机
 
@@ -412,6 +447,8 @@ event:          compute completion -> copy wait -> reclaim/reuse
 ## 错误、可观测性与不变量
 
 ### 错误模型
+
+以下为目标错误分类；当前 API 使用 `KernelError`，执行后的错误由 Worker 的 wait 交付。
 
 公共 runner 路径不应使用 `assert!`、`expect` 或 `debug_assert!` 处理外部输入、cache layout 和 device mismatch。建议统一到：
 
@@ -465,8 +502,8 @@ pub struct StepTrace {
 
 | 阶段 | 目标 | 主要工作 | 退出条件 |
 | --- | --- | --- | --- |
-| Phase 0 | 固定 bring-up 契约 | `KvBinding`/`KvMeta` 增加 `Result` 路径；reserve rollback；layer/config 一致性检查；混合层集成测试 | 错误输入不 panic，reserve 失败无残留 allocation |
-| Phase 1 | 补齐真实数据路径（embedding、final norm、lm head 与采样已落地） | logits 选择、packed input upload | token id 影响 logits，sample 不再固定为 `0`（已达成） |
+| Phase 0 | 固定 bring-up 契约 | `KvBinding`/`KvMeta` 增加 `Result` 路径；reserve rollback 已完成；继续收紧 layer/config 一致性检查 | 错误输入不 panic，reserve 失败无残留 allocation |
+| Phase 1 | 真实数据路径已落地 | embedding、final norm、lm head、请求级 RNG、真实 logprobs；Frame 统一 staging 与同步完成保护 | token id 影响 logits，采样真实且请求 RNG 可重放；普通失败先 drain、设备完成未知时隔离资源 |
 | Phase 2 | 收紧 cache ownership | 拆 `CacheStorage`/`CacheAccounting`；引入 `CachePlan`、`PoolId`、generation；移除 cache 的 `'static` lifetime 假设 | runner 可独立于 manager accounting 生命周期存在 |
 | Phase 3 | 支持异构模型 | 多 pool、full-only、linear-only、mixed、多个 attention plan、显式 `ForwardMode` | 同一 runner 接口覆盖三类模型和多种 shape |
 | Phase 4 | 异步与性能 | `execute -> StepHandle`；event reclaim；persistent buffers；sizing cache；copy stream；评估 CUDA Graph | staging/arena/page 只能在 completion 后复用，性能路径可观测 |
@@ -474,11 +511,13 @@ pub struct StepTrace {
 ### 验收清单
 
 - [ ] 删除或 drop scheduler 的局部引用不会让 runner 的 cache device pointer 失效。
-- [ ] 任意一个 pool reserve 失败都不会留下本次调用的部分 allocation。
+- [x] 任意一个 pool reserve 失败都不会留下本次调用的部分 allocation。
 - [ ] runner 不依赖 pool `Vec` 中“第一个 append/rolling pool”的位置。
 - [ ] malformed step、page id、shape overflow 和 layout mismatch 都返回错误。
 - [x] 输入 token id 实际参与 embedding，输出 token 来自真实 logits。
-- [ ] `execute` 的异步/同步语义清晰，reclaim 只能在 completion 之后发生。
+- [x] 当前 `execute` 同步完成，reclaim 只能在确认 completion 之后发生；异步句柄仍待实现。
+- [x] 请求 seed / output_index 真正参与采样，返回原始 logits 的真实 logprobs。
+- [x] Frame 统一保留 staging，提前失败先 drain；设备完成未知时不复用相关资源。
 - [ ] full-only、linear-only、mixed full/linear 三种模型都通过同一个 runner facade。
 - [ ] 不同 attention shape 可以使用不同 plan，不依赖 `debug_assert!` 暴露错误。
 - [ ] CPU reference backend 覆盖 compiler、reserve rollback、真实 I/O 和结果选择。

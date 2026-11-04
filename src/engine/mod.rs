@@ -164,26 +164,42 @@ fn serve(
     commands: Receiver<SchedulerCommand>,
     events: Sender<SchedulerEvent>,
 ) -> EngineResult<()> {
+    if cfg.spec != ParallelSpec::single() || cfg.rank != 0 {
+        return Err(EngineError("EngineCore currently supports only tp=1, ep=1, rank=0; multi-rank execution needs a coordinated communicator".into()));
+    }
     if cfg.max_num_seqs == 0 || cfg.max_num_batched_tokens == 0 {
         return Err(EngineError("max_num_seqs and max_num_batched_tokens must be > 0".into()));
     }
-    let text = std::fs::read_to_string(&cfg.config_path).map_err(|e| EngineError(format!("{}: {e}", cfg.config_path.display())))?;
+    let text = std::fs::read_to_string(&cfg.config_path)
+        .map_err(|e| EngineError(format!("{}: {e}", cfg.config_path.display())))?;
     let family = family_for(&text).map_err(err)?;
     let c = family.config();
-    let max_model_len = cfg.max_model_len.unwrap_or(DEFAULT_MAX_MODEL_LEN).min(c.max_position_embeddings);
+    let max_model_len = cfg
+        .max_model_len
+        .unwrap_or(DEFAULT_MAX_MODEL_LEN)
+        .min(c.max_position_embeddings);
     if max_model_len < 2 {
         return Err(EngineError(format!("max_model_len {max_model_len} leaves no room for output")));
     }
     let linear = kv_specs::linear_config(&text, c)?;
 
     crate::register();
-    let backend = Registry::global().select_best().map_err(|e| EngineError(format!("no backend: {e:?}")))?;
-    let at =
-        *placements(cfg.spec).get(cfg.rank).ok_or_else(|| EngineError(format!("rank {} is out of range for {:?}", cfg.rank, cfg.spec)))?;
+    let backend = Registry::global()
+        .select_best()
+        .map_err(|e| EngineError(format!("no backend: {e:?}")))?;
+    let at = *placements(cfg.spec).get(cfg.rank).ok_or_else(|| {
+        EngineError(format!(
+            "rank {} is out of range for {:?}",
+            cfg.rank, cfg.spec
+        ))
+    })?;
     let device = device_for(&*backend, &at).map_err(err)?;
-    let ctx = backend.open(device).map_err(|e| EngineError(format!("open device: {e:?}")))?;
+    let ctx = backend
+        .open(device)
+        .map_err(|e| EngineError(format!("open device: {e:?}")))?;
 
-    let weights = resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err)?;
+    let weights =
+        resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err)?;
     let model = family.build_model(&*weights).map_err(err)?;
     let act = DType::Bf16;
     let sizing = KvSizing {
@@ -199,9 +215,25 @@ fn serve(
     if cfg.max_num_batched_tokens < align {
         return Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)));
     }
-    let runner = ModelRunner::new(ctx, model, c, &manager, RunnerConfig { spec: cfg.spec, act, comm: None }).map_err(err)?;
+    let runner = ModelRunner::new(
+        ctx,
+        model,
+        c,
+        &manager,
+        RunnerConfig {
+            spec: cfg.spec,
+            act,
+            comm: None,
+        },
+    )
+    .map_err(err)?;
 
-    let kv = Rc::new(RefCell::new(KvState { manager, page_limits, entries: HashMap::new() }));
+    let kv = Rc::new(RefCell::new(KvState {
+        manager,
+        page_limits,
+        entries: HashMap::new(),
+        poisoned: false,
+    }));
     let budget = Budget {
         total_tokens: cfg.max_num_batched_tokens,
         prefill_tokens: cfg.max_num_batched_tokens,
@@ -210,8 +242,12 @@ fn serve(
     };
     let mut core = SchedulerCore::new(
         SchedulerConfig::default(),
-        Box::new(KvContextCache::new(kv.clone(), sizing.seqs, sizing.snapshots)),
-        Box::new(RunnerWorker::new(runner, kv)),
+        Box::new(KvContextCache::new(
+            kv.clone(),
+            sizing.seqs,
+            sizing.snapshots,
+        )),
+        Box::new(RunnerWorker::new(runner, kv.clone())),
         Box::new(FcfsPolicy::new(budget)),
     )
     .map_err(err)?;
@@ -222,11 +258,25 @@ fn serve(
         kv_tokens = sizing.tokens,
         max_num_seqs = cfg.max_num_seqs,
         prefix_state_slots = sizing.snapshots,
-        source = if cfg.weights_dir.is_some() { "attached" } else { "random" },
+        source = if cfg.weights_dir.is_some() {
+            "attached"
+        } else {
+            "random"
+        },
         "engine ready",
     );
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(EngineInfo { max_model_len }));
     }
-    core.run(commands, events).map_err(err)
+    let result = core.run(commands, events).map_err(err);
+    drop(core);
+    // A failed device completion check cannot establish that kernels stopped
+    // reading their weights or cache. Keep those allocations quarantined;
+    // this engine has stopped and must never reuse them.
+    let poisoned = kv.borrow().poisoned;
+    if poisoned {
+        std::mem::forget(weights);
+        std::mem::forget(kv);
+    }
+    result
 }

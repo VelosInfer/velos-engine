@@ -109,11 +109,11 @@ pub struct StepStats {
     pub discarded_requests: usize,
     /// 本批 launch 时的在途批次数（不含本批）；同步模式恒为 0。
     pub inflight_at_launch: usize,
-    /// 从开始规划到 launch 返回的耗时（含重新规划）。异步模式下与前一批执行重叠。
+    /// 从开始规划到 prepare 完成、launch 开始前的耗时（含重新规划）。
     pub schedule_time: Duration,
-    /// 从 launch 返回到 wait 返回的耗时。
+    /// 从 launch 开始到 wait 返回的耗时，包含同步 Worker 在 launch 内的执行。
     pub execute_time: Duration,
-    /// wait 中实际阻塞的耗时；异步模式下明显小于 execute_time 说明重叠生效。
+    /// wait 调用的耗时；同步 Worker 在 launch 中执行，不能单凭此值推断异步重叠。
     pub wait_time: Duration,
 }
 

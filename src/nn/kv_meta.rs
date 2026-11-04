@@ -14,12 +14,12 @@
 
 use hal_api::ops::attention::{KvLayout, PagedRagged};
 
+use hal_api::Executor;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
-use hal_api::{Executor, PinnedScratch};
 
 use crate::kv_cache::KvPageTable;
-use crate::tensor_mem::{Frame, Tensor};
+use crate::tensor_mem::{Frame, Staging, Tensor};
 
 /// Owns one forward's paged-prefill ragged backing. Build it from the frame in
 /// the forward, then put [`KvMeta::ragged`] into [`Inputs`](super::Inputs).
@@ -42,11 +42,9 @@ pub struct KvMeta<'f> {
     layout: KvLayout,
     /// Host-pinned buffers the device `indptr` / block-table copies were sourced
     /// from. The copies are enqueue-only (no per-copy sync), so the source must
-    /// outlive them — this keeps it alive for the whole forward; its drop frees
-    /// the page-locked memory, which synchronizes the stream on a real
-    /// accelerator, after every launch that read the device copies has been
-    /// issued.
-    _staging: Vec<PinnedScratch>,
+    /// outlive them. These are views; the frame owns their allocations and
+    /// drains its stream before releasing them, including on early errors.
+    _staging: Vec<Staging<'f>>,
 }
 
 impl<'f> KvMeta<'f> {
@@ -197,9 +195,13 @@ impl<'f> KvMeta<'f> {
 /// Under a sizing dry run the `copy_h2d` is vetoed, so the device placeholder is
 /// never dereferenced; the pinned buffer is plain host memory, so writing it is
 /// harmless and it is absent from the device high-water mark.
-fn stage_i32<'f>(frame: &'f Frame<'_>, exec: &Executor, data: &[i32]) -> Result<(Tensor<'f>, PinnedScratch)> {
+fn stage_i32<'f>(
+    frame: &'f Frame<'_>,
+    exec: &Executor,
+    data: &[i32],
+) -> Result<(Tensor<'f>, Staging<'f>)> {
     let mut dev = frame.tensor(DType::I32, &[data.len()]);
-    let pin = exec.pinned_scratch(core::mem::size_of_val(data))?;
+    let pin = frame.pinned_scratch(exec, core::mem::size_of_val(data))?;
     // SAFETY: HostPinned memory is host-addressable (its contract) and `pin` is
     // sized for exactly `data.len()` i32.
     unsafe {

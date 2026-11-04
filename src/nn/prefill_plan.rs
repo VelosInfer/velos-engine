@@ -29,9 +29,9 @@ use core::marker::PhantomData;
 use hal_api::error::Result;
 use hal_api::memory::Workspace;
 use hal_api::ops::attention::{PagedAttnWorkspace, PagedPrefillShape, PagedRagged};
-use hal_api::{Executor, PinnedScratch, PreparedAttn};
+use hal_api::{Executor, PreparedAttn};
 
-use crate::tensor_mem::Tensor;
+use crate::tensor_mem::{Staging, Tensor};
 
 use hal_api::dtype::DType;
 
@@ -59,7 +59,7 @@ pub struct PrefillPlan<'f> {
     /// Page-locked host buffer the scheduler stages the int arrays through at
     /// prepare time. Owned here so the [`PreparedAttn`] that borrows it outlives
     /// the prepare call; host memory, so it is *not* in the device high-water.
-    host: PinnedScratch,
+    host: Staging<'f>,
 }
 
 impl<'f> PrefillPlan<'f> {
@@ -90,7 +90,7 @@ impl<'f> PrefillPlan<'f> {
         let sizes = exec.prepare_paged_prefill_workspace_size(&shape, ragged)?;
         let device_int = frame.tensor(DType::U8, &[sizes.device_int_bytes]);
         let device_float = frame.tensor(DType::U8, &[sizes.device_float_bytes]);
-        let host = exec.pinned_scratch(sizes.host_int_bytes)?;
+        let host = frame.pinned_scratch(exec, sizes.host_int_bytes)?;
         Ok(Self {
             shape,
             device_int,

@@ -1,7 +1,8 @@
 # 简化版 Scheduler 接口设计（Rust 初版）
 
 本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9），
-以及 Engine 的 `KvContextCache` / `RunnerWorker` 适配器、真实模型执行与混合 KV 前缀复用。
+以及 Engine 的 `KvContextCache` / `RunnerWorker` 适配器、真实模型执行、请求级采样与
+logprobs、混合 KV 前缀复用。
 异步流水线、投机路径仍是后续设计。
 KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCacheManager` / `PrefixCache`：
 已计算 token 数由 Scheduler 持有，ContextCacheManager 只是 token 坐标到页表操作的薄转换层。
@@ -9,11 +10,11 @@ KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCach
 
 ## 1. 范围与结构
 
-支持单进程、单 Scheduler、单 Worker、本地同步 KV cache、普通自回归生成、chunked prefill、
-prefix reuse、Worker 内部投机解码，以及释放 KV 后重算的抢占。
+当前支持单进程、单 Scheduler、单 Worker、本地同步 KV cache、普通自回归生成、chunked prefill、
+prefix reuse，以及释放 KV 后重算的抢占。Worker 内部投机解码属于后续目标。
 在途批次数由 `SchedulerConfig::max_inflight_batches` 决定：默认 1 为同步模式，逐批
-launch → wait；≥ 2 为异步流水线，Core 在前一批执行期间规划并 launch 下一批（§4.5、§8）。
-两种模式共用同一套接口和同一个主循环，同步模式下所有在途相关字段为空。
+launch → wait；≥ 2 的目标是异步流水线，Core 在前一批执行期间规划并 launch 下一批（§4.5、§8），
+当前构造时拒绝。两种模式的设计共用一套接口，同步模式下所有在途相关字段为空。
 请求输入是已经分词的 token；Engine 负责 tokenizer 和对外服务。
 
 只有三个核心模块，以及一个由 Scheduler 持有的策略对象：
@@ -122,6 +123,10 @@ Core 每次规划前调用 `SchedulingPolicy::budget()` 取本批有效 Budget�
 Scheduler 自己等待命令、选批、执行、收结果、更新历史并发送事件。
 Engine 不接触批次规划、执行视图、执行报告和已计算数。
 
+生产入口由 `server::start_pipeline` 调用 `EngineCore::spawn`，在 `velos-engine` 线程内
+装配 `SchedulerCore(KvContextCache, RunnerWorker, FcfsPolicy)`。当前 Engine 只接受
+`tp=1, ep=1, rank=0`；其余布局在加载模型前拒绝，尚未建立跨 rank 调度与通信器。
+
 初版用标准库 `std::sync::mpsc` 通道，命令发送不会等待当前模型执行完成。
 `run` 在批次边界（每次规划前）处理命令；没有在途批次且无可执行工作时阻塞在命令接收，
 有在途批次时转去 wait 最早的批次，不做忙轮询。
@@ -142,6 +147,14 @@ Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt �
 `max_new_tokens > 0`；`temperature` 必须有限且非负，`top_p` 必须满足 `0 < top_p <= 1`。
 `temperature = 0` 表示 greedy。默认 EOS 由 Engine 放进 `stop_token_ids`。
 `logprobs: Option<usize>` 为 Some(k) 时要求每个输出附带所选 token 及前 k 个候选的对数概率。
+`Some(0)` 只返回所选 token 的 logprob；候选数为 `min(k, vocab_size)`。
+
+`RunnerWorker` 将请求的 `seed` 与 `SampleRequest.output_index` 传给 runner 的
+`SequenceRng`。输出序号由 Scheduler 的已确认输出数决定，中间 prefill、prefix restore
+和抢占后的历史重算都不额外推进随机位置。当前 HAL 的 RNG 是 batch 共享值且包含行号，
+因此 runner 保持整批 forward / softmax，对每个随机采样请求发射单行 sampling，再统一
+拷回结果；每行使用自己的 seed 和 `output_index * 32` offset。固定 logits、相同后端与
+采样算法下，随机流不受合批和请求排序影响；不承诺不同后端或 forward 数值变化后的输出完全相同。
 
 无效 Submit、重复的活跃 ID、空的 ProvidePrompt 或对非 blocked 请求补输入，返回
 `CommandRejected`，不影响原来的活跃请求。取消未知或已结束请求是无操作。
@@ -164,11 +177,14 @@ Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt �
 不会提前可见。
 
 logprobs 取自目标模型 logits 的 log_softmax，不含 temperature / top_p 处理；
-投机时同样来自目标模型验证位置，不来自 draft 模型。
+当前由 runner 根据原始 logits 计算，Worker 只转换返回值，不再填入占位概率。
+投机目标同样使用目标模型验证位置，不使用 draft 模型的概率。
 
 `StepStats` 包含批次请求数、prefill / decode 计算位置数、verified / accepted token 数、
 本批形成前的候选访问数、lookup 次数、抢占次数、discarded 请求数、launch 时的在途批次数，
-以及调度、执行与实际阻塞等待三段耗时。它是 §5.1 验证指标和异步重叠效果的出口，
+以及调度、执行与 wait 调用耗时。`schedule_time` 从开始规划到 prepare 完成、launch 开始前；
+`execute_time` 包含 launch 与 wait；`wait_time` 只计 wait 调用，是执行耗时的子区间。
+它是 §5.1 验证指标和未来异步重叠评估的出口，
 只描述逻辑工作量，不含页表或显存细节；Engine 可忽略该事件，不影响请求语义。
 
 Cancel / Shutdown 不打断已 launch 的批次。该批次的有效输出可以先于取消事件出现；
@@ -630,15 +646,22 @@ fn release(&mut self, request_id: RequestId);
 | `chained_inputs` | 能把在途批次的输出留在设备上接入下一批（`pending_inputs` 非空） | 只能同步：`max_inflight_batches > 1` 时 `new` 返回 Err |
 | `optimistic_positions` | 能按乐观坐标规划、在设备上用实际接受数修正位置 / 序列长度 / slot mapping（§4.5） | 在途投机请求不规划下一批，对它退回逐批同步 |
 
-**launch** 入队设备工作后即返回。`batch` 与 `view` 只在调用期间借用，Worker 须在
-返回前把 token、位置、slot mapping 拷入自有缓冲区（pinned / 设备）。返回 Err 表示没有
-派发任何工作，Core 按 Core 级错误处理。`InFlight = Box<dyn Any>` 只有同一 Worker
+**launch** 的异步实现入队设备工作后返回；同步实现可以在这里执行完成，再由 wait 交付结果。
+`batch` 与 `view` 只在调用期间借用，返回后仍需访问的 token、位置、slot mapping 必须先拷入
+自有缓冲区（pinned / 设备）。返回 Err 表示没有派发任何工作，Core 按 Core 级错误处理。
+一旦开始执行，结果或错误都放入句柄，由 wait 返回；当前 `RunnerWorker` 使用
+`Done(InterfaceResult<ExecutionReport>)`。`InFlight = Box<dyn Any>` 只有同一 Worker
 能解释，按值传给 wait。
 
-**wait** 按 launch 顺序（FIFO）调用。返回时（无论成败）该批 kernel、必要的 prefix adopt /
-pool.preserve 拷贝以及所有对 KV 的访问都已结束，使 Core 可以随后推进已计算数、
+**wait** 按 launch 顺序（FIFO）调用。普通完成与执行错误路径都先等待该批 kernel、必要的 prefix adopt /
+pool.preserve 拷贝以及所有对 KV 的访问结束，使 Core 可以随后推进已计算数、
 cache_computed 或 release，无需独立 fence 接口。跨批的设备侧状态可以继续保留，
 CPU 侧跨批状态在 wait 中更新。同步模式下 Core 在 launch 后立即 wait。
+
+Runner 的 `Frame` 统一持有上传、下载与 attention plan 使用的 pinned staging，helper
+提前返回错误时也由 frame 的完成边界先 drain，再释放 staging 和复用 arena。如果同步失败而
+无法确认设备访问结束，runner / cache 标记资源不可复用并返回致命错误；Engine 停止并保留
+仍可能被设备访问的 arena、staging、权重和 KV，不能按普通失败路径释放这些 backing。
 
 **为什么等待放在 Worker 上。** 形式上对应 vLLM 的 `AsyncModelRunnerOutput.get_output()`，
 但等待由 `worker.wait(handle)` 执行而不是 `handle.wait()`：ngram / suffix 等 CPU 草稿方法
@@ -709,8 +732,10 @@ loop {
 ```
 
 `max_inflight_batches == 1` 时，每次 launch 后流水线即满，下一步必为 wait，行为与逐批
-同步执行完全一致。异步模式下，第 N 批的 wait 与第 N+1 批的规划 / launch 重叠，
-`StepStats.wait_time` 显著小于 `execute_time` 说明重叠生效。
+同步执行完全一致。异步设计允许前一批设备执行与后一批规划 / launch 重叠。
+`wait_time` 小于 `execute_time` 不能单独证明存在重叠：当前同步 `RunnerWorker` 已在 launch
+中完成模型执行，wait 仅交付结果，也会呈现这个差值。评估异步收益还须结合在途批次数、
+实际设备时间线及吞吐 / 延迟对照。
 
 | 失败位置 | 处理 |
 | --- | --- |
@@ -720,13 +745,14 @@ loop {
 | launch Err | 没有派发任何工作；按 Core 级错误处理（先 wait 其余在途批次） |
 | wait Err / 报告不合法 | 该批及其后全部在途批次都可能依赖它的输出：先 wait 其余在途批次，不推进已计算数、不发布任何新 token，按 Core 级错误退出 |
 | cache_computed Err | 按 Core 级错误处理，不发布本批输出 |
-| 后端 Err / 无法清理 / 策略不合法 | 停止新执行，wait 全部在途批次，尽力 release 所有活跃请求并返回 Err |
+| 后端 Err / 无法清理 / 策略不合法 | 停止新执行，wait 全部在途批次，尽力 release 所有活跃请求并返回 Err；完成状态未知的设备资源必须隔离，禁止释放或复用 |
 
 没有批次级回滚：资源属于各请求页表，失败时逐请求 release 即可清理，已计算数之后的
 槽位内容不会被读到。初版将非预期后端错误视为 Core 级失败，不实现复杂的逐请求
 故障隔离或自动重试。
 在仍可完成清理且事件通道可用时，为其余已接受请求发送 Failed 终态。
-若后端已无法完成 release，run 返回错误；该后端实例须由调用方整体销毁，不能继续复用。
+若后端已无法完成 release，run 返回错误；该后端实例不能继续复用。设备完成状态未知时，
+销毁逻辑实例也不能释放仍可能被访问的物理资源，由后端隔离保留。
 
 抢占可以发生在规划中的任何时候，但只能抢占没有在途批次、尚未选入本批的请求；
 先 release，后迁移队列，已计算数清零，本步不再取出或选入它。已确认输出历史不变；
@@ -801,6 +827,8 @@ loop {
 真实链路为 `EngineCore → SchedulerCore → KvContextCache / RunnerWorker → ModelRunner`，
 模型读写持久 Append K/V 与 GDN 状态；适配器在成功执行后登记前缀和去重。后端与 engine
 测试分别验证页面引用、状态隔离、真实续算及容量处理，不能用 fake 测试替代这部分验证。
+真实 Engine 测试还覆盖请求 seed 在 prefix reuse、其他请求采样及抢占重算后重放，真实
+logprobs、取消后继续服务、事件通道断开后的退出，以及同步 launch 的执行计时。
 
 实现顺序：
 
@@ -809,7 +837,7 @@ loop {
 2. 打开 `speculative`：Core 的投机深度限制与扣账、投机报告校验；全拒绝、部分接受、全接受、
    stop 截断和投机后页表裁尾。
 3. 异步流水线（`max_inflight_batches = 2`，`optimistic_positions = false`）：在途 Normal decode
-   与 discarded 处理；投机请求自动退回逐批同步。用 `StepStats` 的三段耗时评估收益。
+   与 discarded 处理；投机请求自动退回逐批同步。结合 `StepStats`、设备时间线和吞吐 / 延迟评估收益。
 4. 异步 + 乐观投机（`optimistic_positions = true`）：先在 velos-kernel 确认 attention 支持
    按长度上限 plan（§4.5 HAL 依赖），再实现设备侧位置修正。
 

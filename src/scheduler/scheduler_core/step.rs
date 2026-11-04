@@ -98,6 +98,7 @@ impl SchedulerCore<'_> {
                 .collect(),
         };
         let view = self.cache.prepare(&batch)?;
+        let executing = Instant::now();
         let inflight = self.worker.launch(&batch, &view)?;
         let launched = Instant::now();
         let report = self.worker.wait(inflight)?;
@@ -117,8 +118,8 @@ impl SchedulerCore<'_> {
             self.cache
                 .cache_computed(p.request_id, req.context(), p.end)?;
         }
-        stats.schedule_time = launched - started;
-        stats.execute_time = done - launched;
+        stats.schedule_time = executing - started;
+        stats.execute_time = done - executing;
         stats.wait_time = done - launched;
         self.publish(planned, report, stats, events)
     }

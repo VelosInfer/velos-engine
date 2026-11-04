@@ -18,6 +18,8 @@ pub(crate) struct KvState {
     pub manager: KvCacheManager,
     pub page_limits: Vec<usize>,
     pub entries: HashMap<RequestId, KvPageTable>,
+    /// Device completion could not be established; retain all storage.
+    pub poisoned: bool,
 }
 
 pub(crate) type SharedKv = Rc<RefCell<KvState>>;
@@ -33,6 +35,9 @@ pub(crate) struct KvContextCache {
 
 impl KvState {
     fn drop_entry(&mut self, id: RequestId) {
+        if self.poisoned {
+            return;
+        }
         if let Some(mut table) = self.entries.remove(&id) {
             self.manager.release_tokens_page(&mut table);
         }
@@ -86,14 +91,24 @@ impl KvContextCache {
         Ok(reclaimed > 0 || evicted > 0)
     }
 
-    fn restore(&mut self, s: &mut KvState, hit: &PrefixMatch) -> InterfaceResult<Option<KvPageTable>> {
+    fn restore(
+        &mut self,
+        s: &mut KvState,
+        hit: &PrefixMatch,
+    ) -> InterfaceResult<Option<KvPageTable>> {
         // Append references already count in allocated(); Rolling adopts a
         // private copy. Protect the source until copying has finished.
         let additional: Vec<_> = s
             .manager
             .pools()
             .iter()
-            .map(|p| if p.spec().family() == Family::Rolling { p.pages_for(hit.reuse_tokens()) } else { 0 })
+            .map(|p| {
+                if p.spec().family() == Family::Rolling {
+                    p.pages_for(hit.reuse_tokens())
+                } else {
+                    0
+                }
+            })
             .collect();
         if !self.make_room(s, &additional, Some(hit)) {
             return Ok(None);
@@ -108,18 +123,31 @@ impl KvContextCache {
                         return Ok(None);
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    s.poisoned |= matches!(e, KernelError::DeviceLost { .. });
+                    return Err(e.into());
+                }
             }
         }
         unreachable!()
     }
 
-    fn grow(&mut self, s: &mut KvState, table: &mut KvPageTable, end: usize) -> InterfaceResult<AllocateOutcome> {
+    fn grow(
+        &mut self,
+        s: &mut KvState,
+        table: &mut KvPageTable,
+        end: usize,
+    ) -> InterfaceResult<AllocateOutcome> {
         if end < table.tokens() {
             return Err("cache allocation cannot move a table backwards".into());
         }
-        let additional: Vec<_> =
-            s.manager.pools().iter().enumerate().map(|(i, p)| p.pages_for(end).saturating_sub(table.pages(i).len())).collect();
+        let additional: Vec<_> = s
+            .manager
+            .pools()
+            .iter()
+            .enumerate()
+            .map(|(i, p)| p.pages_for(end).saturating_sub(table.pages(i).len()))
+            .collect();
         if !self.make_room(s, &additional, None) {
             return Ok(AllocateOutcome::NoCapacity);
         }
@@ -132,7 +160,10 @@ impl KvContextCache {
                         return Ok(AllocateOutcome::NoCapacity);
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    s.poisoned |= matches!(e, KernelError::DeviceLost { .. });
+                    return Err(e.into());
+                }
             }
         }
         unreachable!()
@@ -204,10 +235,23 @@ impl ContextCacheManager for KvContextCache {
         PrefixHit { tokens, checkpoint_hint, handle: Box::new(matched) }
     }
 
-    fn allocate(&mut self, id: RequestId, hit: Option<PrefixHit>, end: usize) -> InterfaceResult<AllocateOutcome> {
+    fn allocate(
+        &mut self,
+        id: RequestId,
+        hit: Option<PrefixHit>,
+        end: usize,
+    ) -> InterfaceResult<AllocateOutcome> {
         let shared = self.state.clone();
         let mut s = shared.borrow_mut();
-        if s.manager.pools().iter().enumerate().any(|(i, p)| p.pages_for(end) > s.page_limits[i].min(p.capacity())) {
+        if s.poisoned {
+            return Err("cannot allocate KV after device completion failed".into());
+        }
+        if s.manager
+            .pools()
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.pages_for(end) > s.page_limits[i].min(p.capacity()))
+        {
             return Ok(AllocateOutcome::Unsatisfiable);
         }
         if s.entries.contains_key(&id) {
@@ -261,19 +305,53 @@ impl ContextCacheManager for KvContextCache {
         Ok(Box::new(()))
     }
 
-    fn cache_computed(&mut self, id: RequestId, ctx: TokenContext<'_>, computed: usize) -> InterfaceResult<()> {
+    fn cache_computed(
+        &mut self,
+        id: RequestId,
+        ctx: TokenContext<'_>,
+        computed: usize,
+    ) -> InterfaceResult<()> {
         let shared = self.state.clone();
         let mut s = shared.borrow_mut();
-        let mut table = s.entries.remove(&id).ok_or_else(|| format!("{id:?}: missing computed cache table"))?;
-        let before: usize = s.manager.pools().iter().filter(|p| p.spec().family() == Family::Append).map(|p| p.allocated()).sum();
+        let mut table = s
+            .entries
+            .remove(&id)
+            .ok_or_else(|| format!("{id:?}: missing computed cache table"))?;
+        let before: usize = s
+            .manager
+            .pools()
+            .iter()
+            .filter(|p| p.spec().family() == Family::Append)
+            .map(|p| p.allocated())
+            .sum();
         let result = if computed != table.tokens() || computed > ctx.token_ids.len() {
             Err(format!("{id:?}: computed {computed}, allocated {}, known {}", table.tokens(), ctx.token_ids.len()).into())
         } else {
             self.save_computed(&mut s, &mut table, ctx)
         };
+        if result.as_ref().err().is_some_and(|e| {
+            matches!(
+                e.downcast_ref::<KernelError>(),
+                Some(KernelError::DeviceLost { .. })
+            )
+        }) {
+            s.poisoned = true;
+        }
         s.entries.insert(id, table);
-        let after: usize = s.manager.pools().iter().filter(|p| p.spec().family() == Family::Append).map(|p| p.allocated()).sum();
-        tracing::debug!(?id, computed, append_pages_before = before, append_pages_after = after, "kv cache committed");
+        let after: usize = s
+            .manager
+            .pools()
+            .iter()
+            .filter(|p| p.spec().family() == Family::Append)
+            .map(|p| p.allocated())
+            .sum();
+        tracing::debug!(
+            ?id,
+            computed,
+            append_pages_before = before,
+            append_pages_after = after,
+            "kv cache committed"
+        );
         result
     }
 
@@ -285,6 +363,12 @@ impl ContextCacheManager for KvContextCache {
 
 impl Drop for KvContextCache {
     fn drop(&mut self) {
+        if self.state.borrow().poisoned {
+            // Retain the pools and their contexts, even when this adapter is
+            // used without EngineCore. No storage can be reused after failure.
+            std::mem::forget(self.state.clone());
+            return;
+        }
         let mut s = self.state.borrow_mut();
         let s = &mut *s;
         for (_, mut table) in s.entries.drain() {
@@ -308,7 +392,12 @@ mod tests {
         let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
         let part = PartSpec { shape: vec![1, 8], dtype: DType::F32 };
         let specs: Vec<Arc<dyn CacheSpec>> = vec![
-            Arc::new(AppendCacheSpec::new(1, 16, 1, vec![part.clone(), part.clone()])),
+            Arc::new(AppendCacheSpec::new(
+                1,
+                16,
+                1,
+                vec![part.clone(), part.clone()],
+            )),
             Arc::new(RollingCacheSpec::new(1, 1, 1, vec![part.clone(), part], 16)),
         ];
         let limits = vec![append_pages, active + snapshots];
@@ -321,7 +410,12 @@ mod tests {
                 KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
             })
             .collect();
-        let state = Rc::new(RefCell::new(KvState { manager: KvCacheManager::new(pools), page_limits: limits, entries: HashMap::new() }));
+        let state = Rc::new(RefCell::new(KvState {
+            manager: KvCacheManager::new(pools),
+            page_limits: limits,
+            entries: HashMap::new(),
+            poisoned: false,
+        }));
         (KvContextCache::new(state.clone(), active, snapshots), state)
     }
 

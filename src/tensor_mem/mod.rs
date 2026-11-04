@@ -6,6 +6,7 @@ mod arena;
 mod dtype;
 mod ring;
 
+pub(crate) use arena::Staging;
 pub use arena::{DeviceArena, Frame, Tensor};
 pub use dtype::dtype_bytes;
 pub use ring::ScratchRing;
