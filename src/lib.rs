@@ -8,11 +8,13 @@
 //!
 //! - `backend-cpu` (default) — the reference CPU backend (`hal_api_cpu`): real,
 //!   correct, single-threaded. Light: depends only on `hal_api`, no CUDA/nvcc.
-//! - `backend-cuda` — the CUDA backend (`hal_api_cuda`) with its `cuda` feature
-//!   (driver plumbing via cudarc; `libcuda` is dlopen'd at run time, so the
-//!   build needs no toolkit and a GPU-less host reports zero devices).
-//! - `backend-cuda-flashinfer` — adds FlashInfer attention kernels (needs the
-//!   prebuilt nvcc archive; see the kernel repo's `scripts/build_flashinfer.sh`).
+//! - `backend-cuda` — the CUDA backend (`hal_api_cuda`) with every op group:
+//!   driver plumbing via cudarc (dlopen'd `libcuda`, so the build needs no
+//!   toolkit) plus the FlashInfer attention/sampling kernels, the hand-written
+//!   kernels (GDN, elementwise, quant) and DeepGEMM FP8 GEMMs, and NCCL for TP
+//!   all-reduce. Requires the prebuilt archives (`velos-kernel`'s
+//!   `scripts/build_*.sh`) and an NCCL install; a missing one fails the link
+//!   with a pointer to the script that builds it.
 //!
 //! Switching to GPU is therefore a build-flag change, not a code change:
 //! `--no-default-features --features backend-cuda`. [`register`] installs every

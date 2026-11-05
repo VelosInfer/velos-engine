@@ -66,10 +66,14 @@ futures-util = "=0.3.34"
 default = ["backend-cpu"]
 # Reference CPU backend: real, correct, single-threaded. Light — only `hal_api`.
 backend-cpu = ["dep:hal_api_cpu"]
-# CUDA driver plumbing (cudarc, dlopen'd libcuda — no toolkit needed to build).
-backend-cuda = ["dep:hal_api_cuda", "hal_api_cuda/cuda"]
-# Adds FlashInfer attention kernels (needs the prebuilt nvcc archive).
-backend-cuda-flashinfer = ["backend-cuda", "hal_api_cuda/flashinfer"]
+# The CUDA backend with every op group compiled in: driver plumbing (cudarc,
+# dlopen'd libcuda) plus the FlashInfer attention/sampling kernels, the
+# hand-written kernels (GDN, elementwise, quant) and DeepGEMM FP8 GEMMs, and
+# NCCL for TP all-reduce. One switch, no per-archive features to spell out.
+# Requires the prebuilt archives (velos-kernel's scripts/build_*.sh) and, for
+# NCCL, an NCCL install — a missing one fails the link with a pointer to the
+# script that builds it.
+backend-cuda = ["dep:hal_api_cuda", "hal_api_cuda/full"]
 # Bringup stubs (a single-request `ForwardBatch`) for the integration tests,
 # until the scheduler builds real batches. Never enabled by a production build.
 test-stubs = []
