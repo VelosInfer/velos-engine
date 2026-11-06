@@ -19,6 +19,7 @@ use hal_api::dtype::DType;
 use hal_api::error::Result;
 
 use crate::kv_cache::KvPageTable;
+use crate::nn::stage;
 use crate::tensor_mem::{Frame, Staging, Tensor};
 
 /// Owns one forward's paged-prefill ragged backing. Build it from the frame in
@@ -59,7 +60,7 @@ impl<'f> KvMeta<'f> {
     ///
     /// Allocates the device `indptr` / block-table buffers from `frame` and
     /// stages the host arrays into them through retained host-pinned buffers (see
-    /// [`stage_i32`]). The copies route through `exec`, so under a dry-run
+    /// [`stage`]). The copies route through `exec`, so under a dry-run
     /// (sizing) executor they are vetoed — the buffers are counted but not written
     /// — the same contract the attention layer relied on when it built these
     /// inline. The pinned sources are kept in `_staging` so the enqueue-only
@@ -77,10 +78,10 @@ impl<'f> KvMeta<'f> {
         let qo_host = vec![0i32, tokens as i32];
         let kvp_host = vec![0i32, num_pages as i32];
 
-        let (qo_indptr, qo_pin) = stage_i32(frame, exec, &qo_host)?;
-        let (page_indptr, kvp_pin) = stage_i32(frame, exec, &kvp_host)?;
-        let (page_indices, pi_pin) = stage_i32(frame, exec, &[0i32])?;
-        let (last_page_len, lpl_pin) = stage_i32(frame, exec, &[tokens as i32])?;
+        let (qo_indptr, qo_pin) = stage(frame, exec, DType::I32, &qo_host)?;
+        let (page_indptr, kvp_pin) = stage(frame, exec, DType::I32, &kvp_host)?;
+        let (page_indices, pi_pin) = stage(frame, exec, DType::I32, &[0i32])?;
+        let (last_page_len, lpl_pin) = stage(frame, exec, DType::I32, &[tokens as i32])?;
 
         Ok(Self {
             qo_host,
@@ -146,10 +147,10 @@ impl<'f> KvMeta<'f> {
             last.push(((tokens - 1) % ps + 1) as i32);
         }
 
-        let (qo_indptr, qo_pin) = stage_i32(frame, exec, &qo_host)?;
-        let (page_indptr, kvp_pin) = stage_i32(frame, exec, &kvp_host)?;
-        let (page_indices, pi_pin) = stage_i32(frame, exec, &indices)?;
-        let (last_page_len, lpl_pin) = stage_i32(frame, exec, &last)?;
+        let (qo_indptr, qo_pin) = stage(frame, exec, DType::I32, &qo_host)?;
+        let (page_indptr, kvp_pin) = stage(frame, exec, DType::I32, &kvp_host)?;
+        let (page_indices, pi_pin) = stage(frame, exec, DType::I32, &indices)?;
+        let (last_page_len, lpl_pin) = stage(frame, exec, DType::I32, &last)?;
 
         Ok(Self {
             qo_host,
@@ -185,28 +186,3 @@ impl<'f> KvMeta<'f> {
     }
 }
 
-/// Allocate a device `[data.len()]` i32 tensor and seed it from `data`, staging
-/// through a **retained** host-pinned buffer: the i32s are written into the
-/// pinned buffer, then an enqueue-only [`Executor::copy_h2d`] uploads them. The
-/// pinned buffer is returned alongside the tensor so the caller keeps it alive
-/// until the stream has drained — the executor no longer owns any throwaway
-/// staging or forced synchronize (that bringup-stub policy lives here instead).
-///
-/// Under a sizing dry run the `copy_h2d` is vetoed, so the device placeholder is
-/// never dereferenced; the pinned buffer is plain host memory, so writing it is
-/// harmless and it is absent from the device high-water mark.
-fn stage_i32<'f>(
-    frame: &'f Frame<'_>,
-    exec: &Executor,
-    data: &[i32],
-) -> Result<(Tensor<'f>, Staging<'f>)> {
-    let mut dev = frame.tensor(DType::I32, &[data.len()]);
-    let pin = frame.pinned_scratch(exec, core::mem::size_of_val(data))?;
-    // SAFETY: HostPinned memory is host-addressable (its contract) and `pin` is
-    // sized for exactly `data.len()` i32.
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), pin.workspace().ptr.base as *mut i32, data.len());
-    }
-    exec.copy_h2d(dev.as_mut(), pin.workspace())?;
-    Ok((dev, pin))
-}

@@ -26,6 +26,7 @@ pub use qkv_prepare::{QkvGate, QkvPrepare, QkvWidths};
 
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
+use hal_api::memory::Workspace;
 use hal_api::ops::collective::{Communicator, ReduceOp};
 use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
 use hal_api::shape::{Shape, MAX_RANK};
@@ -35,6 +36,15 @@ use hal_api::{Capabilities, Executor};
 use crate::tensor_mem::{Frame, Tensor};
 
 use super::Ctx;
+
+/// Scratch for the layer's float GEMMs, carved from `frame`. A layer opens it
+/// once and hands it to every `linear`/`gemm` it issues: launches on one stream
+/// run in order, so one region serves them all.
+pub(crate) fn gemm_workspace<'f>(exec: &Executor, frame: &'f Frame<'_>) -> Workspace<'f> {
+    let bytes = exec.gemm_workspace_size();
+    let region = frame.tensor(DType::U8, &[bytes.max(1)]);
+    Workspace { ptr: region.ptr(), size: bytes, lifetime: core::marker::PhantomData }
+}
 
 /// Materialises a (possibly strided) `view` into a fresh, **contiguous** arena
 /// tensor — the engine-side preparation the kernel `Transform` group leaves to
@@ -168,7 +178,8 @@ pub struct MlpWeights<'w> {
 /// A dense projection `out = x · Wᵀ` into a fresh `[tokens, n]` activation — the
 /// shared dense Linear. `x` supplies the token count, the reduction width `k` and
 /// the activation dtype; `weight` supplies the output width `n` and the GEMM kind
-/// (float `gemm` vs FP8 `quant_gemm`).
+/// (float `gemm` vs FP8 `quant_gemm`). `gemm_ws` is the float path's scratch
+/// (see [`gemm_workspace`]); the FP8 path ignores it.
 ///
 /// The FP8 path quantizes the activation dynamically here (`quantize` →
 /// `quant_gemm`), so `x` stays float. The weight is the caller's: a block passes
@@ -179,6 +190,7 @@ pub struct MlpWeights<'w> {
 pub(crate) fn linear<'f, 'a>(
     exec: &Executor,
     frame: &'f Frame<'a>,
+    gemm_ws: Workspace<'_>,
     x: TensorRef<'_>,
     weight: Weight<'_>,
     caps: &Capabilities,
@@ -188,7 +200,7 @@ pub(crate) fn linear<'f, 'a>(
         Weight::Float(w) => {
             let n = w.desc.shape.dims[0];
             let mut out = frame.tensor(x.desc.dtype, &[tokens, n]);
-            exec.gemm(out.as_mut(), x, w)?;
+            exec.gemm(out.as_mut(), x, w, gemm_ws)?;
             Ok(out)
         }
         Weight::Fp8(w) => {
@@ -293,7 +305,7 @@ mod tests {
 
         let Some((ctx, stream)) = open_ctx() else { return };
         let exec = Executor::new(ctx.clone(), stream.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
         let frame = arena.frame();
 
         let base = frame.tensor(DType::F32, &[ROWS, WIDE]);
@@ -331,7 +343,7 @@ mod tests {
 
         let Some((ctx, stream)) = open_ctx() else { return };
         let exec = Executor::new(ctx.clone(), stream.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
         let frame = arena.frame();
 
         let qkv = frame.tensor(DType::F32, &[TOKENS, fused]);
@@ -389,7 +401,7 @@ mod tests {
             return;
         }
         let exec = Executor::new(ctx.clone(), stream.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let arena = DeviceArena::with_capacity(ctx.clone(), (1 << 16) + (64 << 20)).unwrap();
         let frame = arena.frame();
 
         let x = frame.tensor(DType::Bf16, &[T, K]);
@@ -400,7 +412,8 @@ mod tests {
         crate::testutil::upload_bf16(&ctx, &*stream, x.ptr(), &xv);
         crate::testutil::upload_bf16(&ctx, &*stream, w.ptr(), &wv);
 
-        let out = linear(&exec, &frame, x.as_ref(), Weight::Float(w.as_ref()), ctx.capabilities())
+        let ws = gemm_workspace(&exec, &frame);
+        let out = linear(&exec, &frame, ws, x.as_ref(), Weight::Float(w.as_ref()), ctx.capabilities())
             .expect("float linear runs");
         assert_eq!(&out.desc().shape.dims[..2], &[T, N], "out is [tokens, n]");
         assert_eq!(out.desc().dtype, DType::Bf16, "out takes the activation dtype");
@@ -416,13 +429,13 @@ mod tests {
 
     /// The quantized `linear` path (`Weight::Fp8` → dynamic `quantize` +
     /// `quant_gemm`) runs over a real weight descriptor — placeholder contents,
-    /// real shapes and scales. `K` spans two `128`-wide blocks, so the
+    /// real shapes and scales. `K` spans sixteen `128`-wide blocks, so the
     /// `[tokens, ⌈k/128⌉]` scale grid is exercised, not just a single block.
     #[test]
     fn linear_fp8_path_runs_with_a_quantized_weight() {
         const T: usize = 3;
-        const K: usize = 256;
-        const N: usize = 2;
+        const K: usize = 2048;
+        const N: usize = 256;
 
         let Some((ctx, stream)) = open_ctx() else { return };
         for g in [OpGroup::Matmul, OpGroup::Quant] {
@@ -432,13 +445,14 @@ mod tests {
             }
         }
         let exec = Executor::new(ctx.clone(), stream.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let arena = DeviceArena::with_capacity(ctx.clone(), (1 << 16) + (64 << 20)).unwrap();
         let frame = arena.frame();
 
         let x = frame.tensor(DType::Bf16, &[T, K]);
         let w = crate::testutil::placeholder_fp8_weight(&frame, N, K);
 
-        let out = linear(&exec, &frame, x.as_ref(), w, ctx.capabilities()).expect("fp8 linear runs");
+        let ws = gemm_workspace(&exec, &frame);
+        let out = linear(&exec, &frame, ws, x.as_ref(), w, ctx.capabilities()).expect("fp8 linear runs");
         assert_eq!(&out.desc().shape.dims[..2], &[T, N], "out is [tokens, n]");
         assert_eq!(out.desc().dtype, DType::Bf16, "out takes the activation dtype");
     }

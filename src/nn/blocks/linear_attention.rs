@@ -20,7 +20,7 @@ use hal_api::ops::gated_delta::{
 use hal_api::shape::DimRange;
 use hal_api::tensor::{TensorMut, TensorRef};
 
-use crate::nn::blocks::{all_reduce, contiguous, gemma_rms_norm, linear, Weight};
+use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear, Weight};
 use crate::nn::{Ctx, Inputs, Module, ParallelSpec};
 use crate::tensor_mem::{Frame, Tensor};
 
@@ -158,6 +158,7 @@ impl Module for Qwen3GatedDeltaNet<'_> {
         inputs: &Inputs<'_>,
     ) -> Result<Tensor<'f>> {
         const OP: &str = "qwen3_gated_deltanet";
+        let gemm_ws = gemm_workspace(ctx.exec, frame);
         let (cfg, w) = (self.cfg, self.weights);
         let dims = h.desc().shape;
         let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
@@ -191,8 +192,8 @@ impl Module for Qwen3GatedDeltaNet<'_> {
         // Split the fused projection outputs, keeping FP8 block scales
         // attached to the resident weights the loader produced.
         let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
-        let qkvz = linear(ctx.exec, frame, n.as_ref(), w.in_proj_qkvz, ctx.capabilities)?;
-        let ba = linear(ctx.exec, frame, n.as_ref(), w.in_proj_ba, ctx.capabilities)?;
+        let qkvz = linear(ctx.exec, frame, gemm_ws, n.as_ref(), w.in_proj_qkvz, ctx.capabilities)?;
+        let ba = linear(ctx.exec, frame, gemm_ws, n.as_ref(), w.in_proj_ba, ctx.capabilities)?;
         let qkv = contiguous(ctx.exec, frame, qkvz.as_ref().slice(1, DimRange { start: 0, end: conv_dim }))?;
         let z = contiguous(ctx.exec, frame, qkvz.as_ref().slice(1, DimRange { start: conv_dim, end: conv_dim + value_size }))?;
         let b = contiguous(ctx.exec, frame, ba.as_ref().slice(1, DimRange { start: 0, end: value_heads }))?;
@@ -318,7 +319,7 @@ impl Module for Qwen3GatedDeltaNet<'_> {
         // out_proj: `[tokens, value_size]` back to the residual width.
         // Row-parallel, so the ranks' partials are summed by the all-reduce.
         let flat = redescribe(&core, &[tokens, value_size]);
-        let out = linear(ctx.exec, frame, flat, w.out_proj, ctx.capabilities)?;
+        let out = linear(ctx.exec, frame, gemm_ws, flat, w.out_proj, ctx.capabilities)?;
         debug_assert_eq!(
             out.desc().shape.dims[1],
             hidden,
@@ -495,7 +496,7 @@ mod tests {
 
         // Weights, the state pools and the slot table are persistent — they
         // outlive the per-forward frame, and the dry run cannot stage them.
-        let mut persistent = DeviceArena::with_capacity(ctx.clone(), persistent_bytes(&c, spec)).unwrap();
+        let persistent = DeviceArena::with_capacity(ctx.clone(), persistent_bytes(&c, spec)).unwrap();
         let pf = persistent.frame();
         let staged_bf16 = |dims: &[usize], f: &dyn Fn(usize) -> f32| {
             let t = pf.tensor(DType::Bf16, dims);
@@ -573,20 +574,20 @@ mod tests {
 
         // Pass 1 — size the per-forward arena with a dry run.
         exec.set_sizing(true);
-        let bytes = {
-            let mut counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
+        let (bytes, pinned) = {
+            let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
             {
                 let frame = counting.frame();
                 let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing of the GDN layer");
             }
-            counting.high_water()
+            (counting.high_water(), counting.pinned_high_water())
         };
         assert!(bytes > 0, "[rank {rank}] a non-trivial forward must need some memory");
 
         // Pass 2 — the real run, in exactly the measured capacity.
         exec.set_sizing(false);
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), bytes).unwrap();
+        let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
         {
             let frame = arena.frame();
             let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
@@ -638,8 +639,7 @@ mod tests {
             + 2 * wd.conv_dim * c.conv_kernel
             + 2 * 4 * wd.value_heads
             + 2 * c.value_head_dim
-            + fp8(wd.conv_dim, h)
-            + fp8(wd.value_size, h)
+            + fp8(wd.conv_dim + wd.value_size, h)
             + fp8(h, wd.value_size);
         let pools = 2 * wd.conv_dim * (c.conv_kernel - 1) + 4 * wd.value_heads * c.value_head_dim * c.key_head_dim;
         // The MLP's pre-norm plus `tiny_moe`'s bf16 router and experts.
@@ -897,7 +897,7 @@ mod tests {
         let x = wave(T * h, 0.11, 1.0);
         let want = oracle(&c, &wd, &hw, &x);
         // Weights, pools, slot table and the input live past every forward.
-        let mut persistent = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
+        let persistent = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
         let pf = persistent.frame();
         let bf = |dims: &[usize], v: &[f32]| {
             let t = pf.tensor(DType::Bf16, dims);
@@ -961,20 +961,26 @@ mod tests {
                     ForwardBatch::stub_single_request(frame, cx, &decoder(), pos, len)?.with_linear(linear_in);
                 batch.with_inputs(cx, |inputs| {
                     let out = layer.forward(&hidden, frame, cx, inputs)?;
-                    Ok((!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), len * h)))
+                    let bytes = len * h * 2;
+                    let pin = frame.pinned_scratch(bytes);
+                    cx.exec.copy_d2h(pin.workspace(), out.ptr(), bytes)?;
+                    cx.exec.synchronize()?;
+                    cx.exec.read_pinned(pin.workspace(), |host| {
+                        Ok(host.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect())
+                    })
                 })
             };
             exec.set_sizing(true);
-            let bytes = {
-                let mut counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
+            let (bytes, pinned) = {
+                let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
                 let frame = counting.frame();
                 let cx = Ctx { exec: &exec, spec, comm: None, capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing");
                 drop(frame);
-                counting.high_water()
+                (counting.high_water(), counting.pinned_high_water())
             };
             exec.set_sizing(false);
-            let mut arena = DeviceArena::with_capacity(ctx.clone(), bytes).unwrap();
+            let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
             let frame = arena.frame();
             let cx = Ctx { exec: &exec, spec, comm: None, capabilities: ctx.capabilities() };
             got.extend(forward(&frame, &cx).expect("GDN layer runs").expect("real pass downloads"));

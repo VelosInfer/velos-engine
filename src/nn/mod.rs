@@ -16,6 +16,7 @@ mod model;
 mod module;
 mod parallel;
 mod prefill_plan;
+mod stage;
 
 pub use batch::ForwardBatch;
 pub use kv_meta::KvMeta;
@@ -23,3 +24,4 @@ pub use model::{Head, Model};
 pub use module::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, LinearAttnInputs, LinearLayerState, Module};
 pub use parallel::ParallelSpec;
 pub use prefill_plan::PrefillPlan;
+pub(crate) use stage::stage;

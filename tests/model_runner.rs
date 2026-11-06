@@ -217,6 +217,27 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     eprintln!("greedy continuation of {prompt:?}: {first:?}");
     assert_eq!(first, second, "greedy decoding is deterministic");
 
+    // Greedy and tempered rows in one step: the greedy rows are drawn by index
+    // among the tempered one and still take the single-row greedy token.
+    {
+        let hot = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
+        let mut tables: Vec<_> = (0..3).map(|_| kv.new_page_table()).collect();
+        for t in &mut tables {
+            kv.allocate_tokens_page(t, prompt.len()).unwrap();
+        }
+        let mode = [sample, Some(hot), sample];
+        let seqs: Vec<_> =
+            tables.iter().zip(mode).map(|(table, sample)| SeqStep { table, tokens: &prompt, sample }).collect();
+        let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+        runner.sync().unwrap();
+        assert!(in_vocab(&out.sampled[1]), "sampled {:?}", out.sampled);
+        assert_eq!(out.sampled[0], Some(first[0]), "greedy row beside a tempered one");
+        assert_eq!(out.sampled[2], Some(first[0]), "greedy row after a tempered one");
+        for t in &mut tables {
+            kv.release_tokens_page(t);
+        }
+    }
+
     // Out-of-range parameters are rejected before anything launches.
     let mut t = kv.new_page_table();
     kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
@@ -340,7 +361,12 @@ fn tensor_parallel_greedy_matches_across_ranks() {
                         let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, cfg).unwrap();
                         let ops = Arc::new(Ops::default());
                         let _hook = runner.add_post_hook(ops.clone());
-                        let ids = greedy(&mut runner, &mut kv, prompt, 8, c.vocab_size);
+                        let mut ids = greedy(&mut runner, &mut kv, prompt, 8, c.vocab_size);
+                        // Tempered draws read the gathered logits on the device, so
+                        // every rank's seeded draw must agree as well.
+                        let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
+                        runner.set_seed(42);
+                        ids.extend(decode(&mut runner, &mut kv, prompt, 8, c.vocab_size, p));
                         if tp > 1 {
                             // Embedding, every layer's two row-parallel outputs, and the logits.
                             assert!(count(&ops, "all_reduce") >= 2 * c.n_layers() + 2, "[rank {rank}] all_reduce count");
@@ -354,8 +380,8 @@ fn tensor_parallel_greedy_matches_across_ranks() {
         for (rank, ids) in ranks.iter().enumerate() {
             assert_eq!(ids, &ranks[0], "tp={tp}: rank {rank} drew different tokens than rank 0");
         }
-        eprintln!("tp={tp}: greedy continuation of {prompt:?}: {:?}", ranks[0]);
-        runs.push(ranks.into_iter().next().unwrap());
+        eprintln!("tp={tp}: greedy then sampled continuation of {prompt:?}: {:?}", ranks[0]);
+        runs.push(ranks[0][..8].to_vec());
     }
     if ckpt.is_some() && runs.len() == 2 {
         // Sharding reorders the reductions, so a long greedy run may drift; the

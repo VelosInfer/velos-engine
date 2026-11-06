@@ -20,13 +20,13 @@
 //! ```ignore
 //! let mut exec = Executor::new(ctx.clone(), stream);
 //! exec.set_sizing(true);
-//! let bytes = {
+//! let (bytes, pinned) = {
 //!     let mut counting = DeviceArena::counting(ctx.device(), align);
 //!     forward(&counting.frame(), &Ctx { exec: &exec, .. })?;
-//!     counting.high_water()
+//!     (counting.high_water(), counting.pinned_high_water())
 //! };
 //! exec.set_sizing(false);
-//! let mut arena = DeviceArena::with_capacity(ctx, bytes)?;
+//! let mut arena = DeviceArena::with_pinned(ctx, bytes, pinned)?;
 //! forward(&arena.frame(), &Ctx { exec: &exec, .. })?;
 //! ```
 
@@ -45,7 +45,9 @@ mod tests {
     use crate::tensor_mem::{DeviceArena, Frame};
 
     const T: usize = 4;
-    const H: usize = 8;
+    // DeepGEMM only carries variants for the checkpoint's (n, k) set, so the fp8
+    // projections use its real shapes: qkv 5120x2048, o_proj 2048x4096.
+    const H: usize = 2048;
 
     fn cfg() -> ModelConfig {
         ModelConfig {
@@ -54,12 +56,12 @@ mod tests {
                 hidden: H,
                 // Wider head shard than the residual stream, so the o_proj is in the
                 // counted path (as in the real config).
-                qo_heads: 4,
+                qo_heads: 16,
                 kv_heads: 2,
-                head_dim: 4,
+                head_dim: 256, // the only head_dim the flashinfer build supports
                 page_size: 16,
                 eps: 1e-6,
-                rope: RopeParams { rotary_dim: 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
+                rope: RopeParams { rotary_dim: 64, rope_theta: 1e4, rope_scale: 1.0, interleave: false },
                 attn_output_gate: false,
             },
             vocab_size: 0,
@@ -123,7 +125,7 @@ mod tests {
 
         // Weights are persistent — the model is built **once** — so they live in
         // their own arena, outside the per-forward one the sizing pass measures.
-        let mut weights_arena = DeviceArena::with_capacity(real.clone(), 1 << 16).unwrap();
+        let weights_arena = DeviceArena::with_capacity(real.clone(), 64 << 20).unwrap();
         let weights_frame = weights_arena.frame();
         let model = model(&weights_frame, spec);
         let positions = weights_frame.tensor(DType::I32, &[T]);
@@ -131,11 +133,11 @@ mod tests {
         // The one description of a forward: allocate the batch's tensors from the
         // frame, then run the model. Both passes below run it — once with the
         // executor in sizing mode, once for real — so they cannot drift apart.
-        let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
+        let forward = |arena: &DeviceArena, frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
             let hidden = frame.tensor(DType::Bf16, &[T, H]);
             let batch = ForwardBatch::stub_single_request(frame, cx, &cfg().decoder, positions.as_ref(), T)?;
             batch.with_inputs(cx, |inputs| {
-                let out = model.forward(hidden, frame, cx, inputs)?;
+                let out = model.forward(hidden, arena, cx, inputs)?;
                 assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
                 Ok(())
             })
@@ -146,27 +148,28 @@ mod tests {
 
         // 1) Sizing pass: dry-run the forward against a counting allocator.
         exec.set_sizing(true);
-        let bytes = {
-            let mut counting = DeviceArena::counting(real.device(), real.allocator().preferred_alignment());
+        let (bytes, pinned) = {
+            let counting = DeviceArena::counting(real.device(), real.allocator().preferred_alignment());
             {
                 let frame = counting.frame();
                 let cx = Ctx { exec: &exec, spec, comm: None, capabilities: real.capabilities() };
-                forward(&frame, &cx).unwrap();
+                forward(&counting, &frame, &cx).unwrap();
             }
-            counting.high_water()
+            (counting.high_water(), counting.pinned_high_water())
         };
         assert!(bytes > 0, "a non-trivial forward must need some memory");
 
         // 2) Real pass: same executor, same forward, an arena sized to the
         // measurement — must not OOM.
         exec.set_sizing(false);
-        let mut arena = DeviceArena::with_capacity(real.clone(), bytes).unwrap();
+        let arena = DeviceArena::with_pinned(real.clone(), bytes, pinned).unwrap();
         {
             let frame = arena.frame();
             let cx = Ctx { exec: &exec, spec, comm: None, capabilities: real.capabilities() };
-            forward(&frame, &cx).expect("real run fits the measured capacity");
+            forward(&arena, &frame, &cx).expect("real run fits the measured capacity");
         }
         assert_eq!(arena.high_water(), bytes, "real run's peak matches the sizing measurement");
+        assert_eq!(arena.pinned_high_water(), pinned, "so does its pinned peak");
     }
 }
 

@@ -66,6 +66,16 @@ mod tests {
         Some(backend.open(device).unwrap())
     }
 
+    /// CUDA refuses to open an IPC handle inside the process that exported it, so
+    /// the in-process publish/attach round trip runs on the CPU backend. The CUDA
+    /// cross-process path is covered by velos-kernel's `tests/ipc_mem.rs`.
+    fn open_in_process_ipc_ctx() -> Option<Arc<dyn DeviceContext>> {
+        crate::register();
+        let backend = Registry::global().get("cpu").ok()?;
+        let &device = backend.devices().unwrap_or_default().first()?;
+        Some(backend.open(device).unwrap())
+    }
+
     /// Standalone: random weights fill a slab and validate against the model.
     #[test]
     fn random_source_loads_a_valid_lookup() {
@@ -84,7 +94,7 @@ mod tests {
     /// Attached: a slab published in-process is mapped back by `load`.
     #[test]
     fn attached_source_maps_a_published_slab() {
-        let Some(ctx) = open_ctx() else {
+        let Some(ctx) = open_in_process_ipc_ctx() else {
             eprintln!("no device; skipping");
             return;
         };

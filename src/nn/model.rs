@@ -11,7 +11,7 @@
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
-use crate::tensor_mem::{Frame, Tensor};
+use crate::tensor_mem::{DeviceArena, Tensor};
 
 use super::blocks::Weight;
 use super::module::{Ctx, Inputs, Module};
@@ -63,15 +63,24 @@ impl<'w> Model<'w> {
 
     /// Thread the hidden state through every layer. Each layer reads the hidden
     /// and returns a fresh tensor (its own residual adds happen inside it).
-    pub fn forward<'f, 'a>(
+    ///
+    /// Each layer runs in a frame of its own opened on `arena`, so its
+    /// activations and scratch are freed when it ends. Its output is copied back
+    /// into `h` first; the layer has finished reading `h` by then (same stream).
+    /// `h` and `inputs` come from an older frame of `arena`.
+    pub fn forward<'f>(
         &self,
-        mut h: Tensor<'f>,
-        frame: &'f Frame<'a>,
+        h: Tensor<'f>,
+        arena: &DeviceArena,
         ctx: &Ctx<'_>,
         inputs: &Inputs<'_>,
     ) -> Result<Tensor<'f>> {
+        let desc = h.desc();
+        let bytes = desc.shape.dims[..desc.shape.rank as usize].iter().product::<usize>() * desc.dtype.size_bytes();
         for layer in &self.layers {
-            h = layer.forward(&h, frame, ctx, inputs)?;
+            let inner = arena.frame();
+            let out = layer.forward(&h, &inner, ctx, inputs)?;
+            ctx.exec.copy_d2d(h.ptr(), out.ptr(), bytes)?;
         }
         Ok(h)
     }

@@ -263,7 +263,7 @@ fn execute(r: &Rank, model: &Model<'_>, d: &DecoderConfig, setup: &Setup, ops: A
     let (linear, n_linear) = (setup.linear, setup.n_linear);
     // Batch data that outlives both passes: the positions, and the input
     // hidden state (the same on every rank).
-    let mut persistent = DeviceArena::with_capacity(r.ctx.clone(), 4096).unwrap();
+    let persistent = DeviceArena::with_capacity(r.ctx.clone(), 4096).unwrap();
     let pframe = persistent.frame();
     let positions = pframe.tensor(DType::I32, &[T]);
     upload(&r.ctx, &*r.stream, positions.ptr(), &position_bytes());
@@ -276,18 +276,19 @@ fn execute(r: &Rank, model: &Model<'_>, d: &DecoderConfig, setup: &Setup, ops: A
 
     // Pass 1 — size: every op is a no-op against a counting arena.
     exec.set_sizing(true);
-    let mut counting = DeviceArena::counting(r.ctx.device(), r.ctx.allocator().preferred_alignment());
-    forward(r, &exec, model, d, linear, n_linear, &counting.frame(), positions.as_ref(), None)
+    let counting = DeviceArena::counting(r.ctx.device(), r.ctx.allocator().preferred_alignment());
+    forward(r, &exec, model, d, linear, n_linear, &counting, &counting.frame(), positions.as_ref(), None)
         .expect("sizing dry run");
-    let bytes = counting.high_water();
+    let (bytes, pinned) = (counting.high_water(), counting.pinned_high_water());
     assert!(bytes > 0);
 
     // Pass 2 — run, in an arena of exactly the measured size.
     exec.set_sizing(false);
-    let mut arena = DeviceArena::with_capacity(r.ctx.clone(), bytes).unwrap();
-    let out = forward(r, &exec, model, d, linear, n_linear, &arena.frame(), positions.as_ref(), Some(&input))
+    let arena = DeviceArena::with_pinned(r.ctx.clone(), bytes, pinned).unwrap();
+    let out = forward(r, &exec, model, d, linear, n_linear, &arena, &arena.frame(), positions.as_ref(), Some(&input))
         .expect("forward runs");
     assert_eq!(arena.high_water(), bytes, "[rank {}] the real run's peak is the measurement", r.at.tp_rank);
+    assert_eq!(arena.pinned_high_water(), pinned, "[rank {}] and so is its pinned peak", r.at.tp_rank);
     out
 }
 
@@ -300,6 +301,7 @@ fn forward(
     d: &DecoderConfig,
     linear: GatedDeltaNetConfig,
     n_linear: usize,
+    arena: &DeviceArena,
     frame: &Frame<'_>,
     positions: TensorRef<'_>,
     input: Option<&[u8]>,
@@ -341,7 +343,7 @@ fn forward(
         layers: &states,
     });
     batch.with_inputs(&cx, |inputs| {
-        let out = model.forward(hidden, frame, &cx, inputs)?;
+        let out = model.forward(hidden, arena, &cx, inputs)?;
         assert_eq!(&out.desc().shape.dims[..2], &[T, d.hidden], "hidden shape preserved");
         if input.is_none() {
             return Ok(Vec::new());

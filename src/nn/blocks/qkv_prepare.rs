@@ -4,6 +4,7 @@
 //! `(q, k, v, gate)` an attention launch consumes.
 
 use hal_api::error::Result;
+use hal_api::memory::Workspace;
 use hal_api::shape::DimRange;
 use hal_api::tensor::TensorRef;
 
@@ -87,6 +88,7 @@ impl QkvPrepare<'_> {
         positions: TensorRef<'_>,
         h: &Tensor<'f>,
         frame: &'f Frame<'a>,
+        gemm_ws: Workspace<'_>,
         ctx: &Ctx<'_>,
     ) -> Result<QkvGate<'f>> {
         let dims = h.desc().shape;
@@ -100,7 +102,7 @@ impl QkvPrepare<'_> {
 
         // qkv_proj: one dense projection `[tokens, hidden] → [tokens, fused]` —
         // the shared dense Linear (`out = x · W_qkvᵀ`).
-        let qkv = linear(ctx.exec, frame, h.as_ref(), self.qkv_proj, ctx.capabilities)?;
+        let qkv = linear(ctx.exec, frame, gemm_ws, h.as_ref(), self.qkv_proj, ctx.capabilities)?;
 
         // split([q_part, kv_size, kv_size], dim=-1): carve each shard out of the
         // fused projection as a strided view and pack it to contiguous memory —
@@ -183,7 +185,7 @@ mod tests {
         const HID: usize = 16;
         const QO: u32 = 2;
         const KV: u32 = 2;
-        const HD: u32 = 4;
+        const HD: u32 = 64;
 
         crate::register();
         let Ok(backend) = Registry::global().select_best() else {
@@ -204,7 +206,7 @@ mod tests {
 
         let stream = ctx.default_stream().clone();
         let exec = Executor::new(ctx.clone(), stream.clone());
-        let mut arena = DeviceArena::with_capacity(ctx.clone(), 1 << 20).unwrap();
+        let arena = DeviceArena::with_capacity(ctx.clone(), (1 << 20) + (64 << 20)).unwrap();
         let frame = arena.frame();
 
         // Shared weights + positions (per-head QK-norm weight is [head_dim]).
@@ -239,10 +241,11 @@ mod tests {
             // The fused projection weight this config produces — sized by the
             // block's own width arithmetic, so it matches the split.
             let wq = QkvPrepare::widths(&cfg, ParallelSpec::single());
-            let qkv_proj = crate::testutil::placeholder_fp8_weight(&frame, wq.fused, HID);
+            let qkv_proj = crate::testutil::placeholder_bf16_weight(&frame, wq.fused, HID);
 
             let prep = QkvPrepare { qkv_proj, q_norm_w: qn.as_ref(), k_norm_w: kn.as_ref(), cfg };
-            let out = prep.forward(pos.as_ref(), &hidden, &frame, &cx).expect("qkv prepare runs");
+            let ws = crate::nn::blocks::gemm_workspace(&exec, &frame);
+            let out = prep.forward(pos.as_ref(), &hidden, &frame, ws, &cx).expect("qkv prepare runs");
 
             assert_eq!(&out.q.desc().shape.dims[..3], &[T, QO as usize, HD as usize], "q shape");
             assert_eq!(&out.k.desc().shape.dims[..3], &[T, KV as usize, HD as usize], "k shape");

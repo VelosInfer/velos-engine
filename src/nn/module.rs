@@ -6,7 +6,6 @@ use hal_api::error::Result;
 use hal_api::ops::attention::{PagedPrefillShape, PagedRagged};
 use hal_api::ops::collective::Communicator;
 use hal_api::tensor::{DevicePtr, TensorRef};
-use hal_api::stream::Stream;
 use hal_api::{Capabilities, Executor, PreparedAttn};
 
 use crate::tensor_mem::{Frame, Tensor};
@@ -81,11 +80,6 @@ pub struct Inputs<'i> {
 /// lent here.
 #[derive(Clone, Copy)]
 pub struct KvCacheInputs<'i> {
-    /// Stream the cache writes are enqueued on — the same stream the executor
-    /// issues through, so a write is ordered before the attention launch that
-    /// reads it. There is no paged-append op yet, so the write is a run of
-    /// device-to-device copies rather than an [`Executor`] call.
-    pub stream: &'i dyn Stream,
     /// `[tokens]` destination of each new token, in batch row order (the order
     /// of the ragged query `indptr`), host-side.
     pub slots: &'i [CacheSlot],

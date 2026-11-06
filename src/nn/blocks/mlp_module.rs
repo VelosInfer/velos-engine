@@ -16,7 +16,7 @@ use hal_api::element::{bf16, Element};
 use hal_api::error::{KernelError, Result};
 use hal_api::tensor::{TensorMut, TensorRef};
 
-use super::{all_reduce, contiguous, gemma_rms_norm, linear, MlpWeights, Weight};
+use super::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear, MlpWeights, Weight};
 use crate::config::DecoderConfig;
 use crate::nn::{Ctx, Inputs, Module};
 use crate::tensor_mem::{Frame, Tensor};
@@ -126,11 +126,12 @@ fn gate_rows<'f, 'a>(ctx: &Ctx<'_>, frame: &'f Frame<'a>, y: &mut Tensor<'_>, ga
 fn read_f32(ctx: &Ctx<'_>, frame: &Frame<'_>, t: &Tensor<'_>) -> Result<Vec<f32>> {
     let d = t.desc();
     let n: usize = d.shape.dims[..d.shape.rank as usize].iter().product();
+    let bytes = n * d.dtype.size_bytes();
+    // Taken in sizing too, so the measured pinned peak covers the real run.
+    let pin = frame.pinned_scratch(bytes);
     if ctx.exec.is_sizing() {
         return Ok(vec![0.0; n]);
     }
-    let bytes = n * d.dtype.size_bytes();
-    let pin = frame.pinned_scratch(ctx.exec, bytes)?;
     ctx.exec.copy_d2h(pin.workspace(), t.ptr(), bytes)?;
     ctx.exec.synchronize()?;
     let host = pin.workspace().ptr.base as *const u8;
@@ -153,26 +154,28 @@ unsafe fn decode(dtype: DType, p: *const u8, n: usize) -> Result<Vec<f32>> {
 }
 
 /// Uploads `vals` as a `[n, 1]` tensor of `dtype`, synchronizing before the
-/// staging buffer drops.
+/// staging buffer is reused.
 fn upload_col<'f>(ctx: &Ctx<'_>, frame: &'f Frame<'_>, dtype: DType, vals: &[f32]) -> Result<Tensor<'f>> {
     let mut dev = frame.tensor(dtype, &[vals.len(), 1]);
-    let pin = frame.pinned_scratch(ctx.exec, vals.len() * dtype.size_bytes())?;
-    let host = pin.workspace().ptr.base as *mut u8;
-    unsafe fn store<E: Element>(p: *mut u8, vals: &[f32]) {
-        for (i, &v) in vals.iter().enumerate() {
-            unsafe { *(p as *mut E).add(i) = E::from_f32(v) };
+    let pin = frame.pinned_scratch(vals.len() * dtype.size_bytes());
+    fn store<E: Element>(host: &mut [u8], vals: &[f32]) {
+        for (chunk, &v) in host.chunks_exact_mut(core::mem::size_of::<E>()).zip(vals) {
+            let e = E::from_f32(v);
+            // SAFETY: `E` is a plain float element, so its bytes are valid to copy.
+            chunk.copy_from_slice(unsafe {
+                core::slice::from_raw_parts(&e as *const E as *const u8, core::mem::size_of::<E>())
+            });
         }
     }
-    // SAFETY: `pin` holds `vals.len()` elements of `dtype`.
-    unsafe {
+    ctx.exec.stage_h2d(dev.as_mut(), pin.workspace(), |host| {
         match dtype {
             DType::F32 => store::<f32>(host, vals),
             DType::Bf16 => store::<bf16>(host, vals),
             DType::F16 => store::<hal_api::element::f16>(host, vals),
             other => return Err(KernelError::UnsupportedConfig { op: OP, detail: format!("activations in {other:?}") }),
         }
-    }
-    ctx.exec.copy_h2d(dev.as_mut(), pin.workspace())?;
+        Ok(())
+    })?;
     ctx.exec.synchronize()?;
     Ok(dev)
 }
@@ -187,6 +190,7 @@ impl Module for MlpModule<'_> {
     ) -> Result<Tensor<'f>> {
         let (moe, k) = (self.weights.moe, self.top_k);
         let exec = ctx.exec;
+        let gemm_ws = gemm_workspace(exec, frame);
         let x = gemma_rms_norm(exec, frame, h, self.weights.norm, self.cfg.eps)?;
         let (tokens, hidden) = (x.desc().shape.dims[0], x.desc().shape.dims[1]);
         let act = x.desc().dtype;
@@ -198,7 +202,7 @@ impl Module for MlpModule<'_> {
         let inter = gate_up.desc.shape.dims[1] / 2;
 
         // ── route on the host ────────────────────────────────────────────────
-        let logits = linear(exec, frame, x.as_ref(), moe.router, ctx.capabilities)?;
+        let logits = linear(exec, frame, gemm_ws, x.as_ref(), moe.router, ctx.capabilities)?;
         if logits.desc().shape.dims[1] != experts {
             return Err(KernelError::UnsupportedConfig {
                 op: OP,
@@ -232,14 +236,14 @@ impl Module for MlpModule<'_> {
         // ── experts: gate_up GEMM, SiLU·up, routing weight, down GEMM ───────
         let mut gu = frame.tensor(act, &[slots, 2 * inter]);
         for &(e, start, cnt) in &routing.blocks {
-            exec.gemm(rows_mut(gu.as_mut(), start, cnt), rows_ref(xg.as_ref(), start, cnt), expert_view(gate_up, e))?;
+            exec.gemm(rows_mut(gu.as_mut(), start, cnt), rows_ref(xg.as_ref(), start, cnt), expert_view(gate_up, e), gemm_ws)?;
         }
         let mut a = frame.tensor(act, &[slots, inter]);
         exec.silu_and_mul(a.as_mut(), gu.as_ref())?;
         gate_rows(ctx, frame, &mut a, &wt)?;
         let mut y = frame.tensor(act, &[slots, hidden]);
         for &(e, start, cnt) in &routing.blocks {
-            exec.gemm(rows_mut(y.as_mut(), start, cnt), rows_ref(a.as_ref(), start, cnt), expert_view(down, e))?;
+            exec.gemm(rows_mut(y.as_mut(), start, cnt), rows_ref(a.as_ref(), start, cnt), expert_view(down, e), gemm_ws)?;
         }
 
         // ── scatter per slot, then sum the k slot planes ─────────────────────
@@ -264,13 +268,13 @@ impl Module for MlpModule<'_> {
 
         // ── shared expert, sigmoid-gated ─────────────────────────────────────
         if let Some(shared) = moe.shared_expert {
-            let gu = linear(exec, frame, x.as_ref(), shared.gate_up_proj, ctx.capabilities)?;
+            let gu = linear(exec, frame, gemm_ws, x.as_ref(), shared.gate_up_proj, ctx.capabilities)?;
             let si = gu.desc().shape.dims[1] / 2;
             let mut sa = frame.tensor(act, &[tokens, si]);
             exec.silu_and_mul(sa.as_mut(), gu.as_ref())?;
-            let mut s = linear(exec, frame, sa.as_ref(), shared.down_proj, ctx.capabilities)?;
+            let mut s = linear(exec, frame, gemm_ws, sa.as_ref(), shared.down_proj, ctx.capabilities)?;
             if let Some(gate) = moe.shared_expert_gate {
-                let g = linear(exec, frame, x.as_ref(), gate, ctx.capabilities)?;
+                let g = linear(exec, frame, gemm_ws, x.as_ref(), gate, ctx.capabilities)?;
                 gate_rows(ctx, frame, &mut s, &g)?;
             }
             let (o, acc) = out.as_inout();

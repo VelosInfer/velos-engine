@@ -59,7 +59,7 @@ impl ScratchRing {
             stream.wait_event(ev.as_ref())?; // gate reuse behind prior consumers
         }
         self.pending = Some(slot);
-        Ok(self.arenas[slot].frame_for_ring(stream))
+        Ok(self.arenas[slot].frame())
     }
 
     /// Records completion of this layer's ops on `stream` into the slot (so it
