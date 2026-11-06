@@ -27,10 +27,11 @@
 //! A model carrying a [`Head`] embeds the step's token ids (a row gather from
 //! the embedding table), and for every sequence that asked for a sample runs
 //! the final norm and `lm_head` over its **last** row only, then draws the
-//! token. A sequence at temperature `0` takes a host argmax. The others are
-//! widened to F32 on the host (there is no cast op), uploaded, tempered by a
-//! device softmax and drawn by the backend's sampling kernel (FlashInfer on
-//! CUDA) under their top-k/top-p cut. A request can supply [`SequenceRng`] so
+//! token. The logits are widened to F32 on the device (`cast`). A sequence at
+//! temperature `0` takes a top-k = 1 draw (a tie at the maximum is drawn at
+//! random); the others are tempered by a device softmax and drawn by the
+//! backend's sampling kernel (FlashInfer on CUDA) under their top-k/top-p cut.
+//! Only the drawn ids come back. A request can supply [`SequenceRng`] so
 //! batching, reordering and history replay do not change its random stream.
 //! Draws without an explicit request RNG use [`ModelRunner::set_seed`] and a
 //! runner-owned offset. Requested logprobs come from the raw model logits
@@ -56,15 +57,17 @@ use hal_api::ops::sampling::{
     FilterApplyOrder, SamplingArgs, SamplingFilter, SamplingInput, SamplingOp, SamplingParam, SamplingRng,
     SamplingTransform, SamplingTransformArgs,
 };
+use hal_api::shape::Shape;
 use hal_api::stream::Stream;
+use hal_api::tensor::TensorRef;
 use hal_api::trace::OpTrace;
 use hal_api::{Executor, HookGate, PinnedScratch};
 
 use crate::config::{DecoderConfig, ModelConfig};
 use crate::kv_cache::{KvCacheManager, KvPageTable};
-use crate::nn::blocks::{all_reduce, gemma_rms_norm, linear};
+use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear};
 use crate::nn::{
-    CacheSlot, Ctx, ForwardBatch, Head, KvCacheInputs, KvMeta, LinearAttnInputs, Model, ParallelSpec, PrefillPlan,
+    CacheSlot, Ctx, ForwardBatch, Head, KvCacheInputs, KvMeta, LinearAttnInputs, Model, ParallelSpec, PrefillPlan, stage,
 };
 use crate::tensor_mem::{DeviceArena, Frame, Staging, Tensor};
 
@@ -326,24 +329,11 @@ impl<'w> ModelRunner<'w> {
         self.execute_inner(batch, Some(hidden))
     }
 
-    /// Whether every device access has a confirmed completion boundary.
-    pub fn completion_known(&self) -> bool {
-        self.arena
-            .as_ref()
-            .is_none_or(DeviceArena::completion_known)
-    }
-
     fn execute_inner(
         &mut self,
         batch: &StepBatch<'_>,
         hidden: Option<&[u8]>,
     ) -> Result<StepOutput> {
-        if !self.completion_known() {
-            return Err(KernelError::DeviceLost {
-                device: self.ctx.device(),
-                detail: "runner completion is unknown".into(),
-            });
-        }
         let rows = StepRows::build(batch, &self.binding)?;
         let expected = rows.slots.len() * self.decoder.hidden * self.act.size_bytes();
         if hidden.is_some_and(|h| h.len() != expected) {
@@ -354,39 +344,43 @@ impl<'w> ModelRunner<'w> {
         self.exec.set_sizing(true);
         let measured = {
             let align = self.ctx.allocator().preferred_alignment();
-            let mut counting = DeviceArena::counting(self.ctx.device(), align);
-            let walked = self.forward(&counting.frame(), &rows, hidden);
-            walked.map(|_| counting.high_water())
+            let counting = DeviceArena::counting(self.ctx.device(), align);
+            let frame = counting.frame();
+            let walked = self.forward(&counting, &frame, &rows, hidden);
+            drop(frame);
+            walked.map(|_| (counting.high_water(), counting.pinned_high_water()))
         };
         self.exec.set_sizing(false);
-        let bytes = measured?;
+        let (bytes, pinned) = measured?;
 
-        // Regrow only when this step needs more than any before it. Every
-        // earlier step has drained (see above), so the old slab is idle and is
-        // dropped before the new one is taken, keeping the peak at one arena.
-        if self.arena.as_ref().is_none_or(|a| a.capacity() < bytes) {
+        // Regrow only when this step needs more than any before it, in either
+        // region. Every earlier step has synchronized (see below), so the old
+        // arena is idle and is dropped before the new one is taken, keeping the
+        // peak at one arena.
+        if self.arena.as_ref().is_none_or(|a| a.capacity() < bytes || a.pinned_capacity() < pinned) {
+            let (bytes, pinned) = match &self.arena {
+                Some(a) => (bytes.max(a.capacity()), pinned.max(a.pinned_capacity())),
+                None => (bytes, pinned),
+            };
             self.arena = None;
-            self.arena = Some(DeviceArena::with_capacity(self.ctx.clone(), bytes)?);
+            self.arena = Some(DeviceArena::with_pinned(self.ctx.clone(), bytes, pinned)?);
         }
 
-        // The frame owns all per-step staging before the first copy, including
-        // fresh-state clears. Nested helper failures cannot release it early.
-        let mut arena = self.arena.take().expect("sized above");
+        // The frame's pinned staging is rewound when it drops, so the stream
+        // is synchronized before that, on the error path as well.
+        let arena = self.arena.take().expect("sized above");
         let ran = {
-            let frame = arena.frame_on(self.stream.clone());
+            let frame = arena.frame();
             let result = self
                 .clear_fresh_state(batch)
-                .and_then(|()| self.forward(&frame, &rows, hidden));
-            frame.finish().and(result)
-        };
-        let complete = arena.completion_known();
-        self.arena = Some(arena);
-        if !complete {
-            return Err(KernelError::DeviceLost {
+                .and_then(|()| self.forward(&arena, &frame, &rows, hidden));
+            let synced = self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
                 device: self.ctx.device(),
-                detail: "runner completion is unknown".into(),
+                detail: format!("step synchronization failed: {e}"),
             });
-        }
+            synced.and(result)
+        };
+        self.arena = Some(arena);
 
         // One drawn token per sampling sequence, in batch order.
         let mut drawn = ran?.into_iter();
@@ -440,6 +434,7 @@ impl<'w> ModelRunner<'w> {
     /// sizing, which reads nothing back).
     fn forward(
         &self,
+        arena: &DeviceArena,
         frame: &Frame<'_>,
         rows: &StepRows<'_>,
         input: Option<&[u8]>,
@@ -452,7 +447,7 @@ impl<'w> ModelRunner<'w> {
             return Err(invalid("ModelRunner::execute", "sampling needs a model with an lm_head".into()));
         }
 
-        let (positions, _pos_pin) = stage_i32(frame, exec, &rows.positions)?;
+        let (positions, _pos_pin) = stage(frame, exec, DType::I32, &rows.positions)?;
         let kvm = KvMeta::from_tables(frame, exec, &rows.tables, b.append_pool(), b.page_size())?;
         let plan = PrefillPlan::new(
             frame,
@@ -462,7 +457,7 @@ impl<'w> ModelRunner<'w> {
             &kvm.ragged(),
             kvm.total_rows(),
         )?;
-        let kv = KvCacheInputs { stream: &*self.stream, slots: &rows.slots, layers: b.attn_layers() };
+        let kv = KvCacheInputs { slots: &rows.slots, layers: b.attn_layers() };
         let mut fb = ForwardBatch::new(positions.as_ref(), kvm, plan).with_kv(kv);
 
         // The state slots' device copy and its staging, kept alive to the end
@@ -470,7 +465,7 @@ impl<'w> ModelRunner<'w> {
         let state = rows
             .state_slots
             .as_deref()
-            .map(|host| stage_i32(frame, exec, host))
+            .map(|host| stage(frame, exec, DType::I32, host))
             .transpose()?;
         if let (Some(host), Some((dev, _))) = (rows.state_slots.as_deref(), &state) {
             fb = fb.with_linear(LinearAttnInputs {
@@ -505,7 +500,7 @@ impl<'w> ModelRunner<'w> {
             }
         };
         let ran = fb
-            .with_inputs(&cx, |inputs| self.model.forward(hidden, frame, &cx, inputs))
+            .with_inputs(&cx, |inputs| self.model.forward(hidden, arena, &cx, inputs))
             .and_then(|out| match head {
                 Some(head) if !rows.sample_rows.is_empty() => {
                     self.sample(frame, &cx, &out, head, &rows.sample_rows, &rows.params)
@@ -552,26 +547,21 @@ impl<'w> ModelRunner<'w> {
         Ok(())
     }
 
-    /// Final norm and `lm_head` over the `rows` of `h` that sample, then one
-    /// token per row as `params` (parallel to `rows`) says. Only those rows are
-    /// projected: the logits are `[rows, vocab]`, never `[tokens, vocab]`.
+    /// Final norm and `lm_head` over the `rows` of `h` that sample. Only those
+    /// rows are projected: the logits are `[rows, vocab]`, never
+    /// `[tokens, vocab]`.
     ///
     /// Under TP each rank projects its vocab slice to `[rows, V/tp]`; the slices
     /// are gathered rank-major into `[tp, rows, V/tp]` (each rank writes its own
     /// slot of a zeroed buffer, then a sum), so every rank draws the same token.
-    ///
-    /// The logits come back to the host and are widened to F32 there. Greedy
-    /// rows take an argmax; the rest go back up as F32 `[draws, V]` for a
-    /// tempered device softmax and the backend's sampling kernel ([`Draw`]).
-    fn sample(
+    fn head_logits<'f>(
         &self,
-        frame: &Frame<'_>,
+        frame: &'f Frame<'_>,
         cx: &Ctx<'_>,
         h: &Tensor<'_>,
         head: &Head<'_>,
         rows: &[usize],
-        params: &[SamplingParams],
-    ) -> Result<Vec<SampleOutput>> {
+    ) -> Result<HeadLogits<'f>> {
         let exec = &self.exec;
         let x = gemma_rms_norm(exec, frame, h, head.norm, head.eps)?;
         let row = x.desc().shape.dims[1] * x.desc().dtype.size_bytes();
@@ -582,90 +572,119 @@ impl<'w> ModelRunner<'w> {
             src.byte_offset += r * row;
             exec.copy_d2d(dst, src, row)?;
         }
-        let mut logits = linear(exec, frame, g.as_ref(), head.lm_head, cx.capabilities)?;
+        let head_ws = gemm_workspace(exec, frame);
+        let mut logits = linear(exec, frame, head_ws, g.as_ref(), head.lm_head, cx.capabilities)?;
         let (dtype, local) = (logits.desc().dtype, logits.desc().shape.dims[1]);
         let shard = rows.len() * local * dtype.size_bytes();
-        let tp = self.spec.tp.max(1) as usize;
-        let mut _zeros = None;
-        if tp > 1 {
+        let mut zeros = None;
+        if self.spec.tp > 1 {
+            let tp = self.spec.tp as usize;
             let mut all = frame.tensor(dtype, &[tp, rows.len(), local]);
-            _zeros = Some(upload(frame, exec, &mut all, tp * shard, None)?);
+            zeros = Some(upload(frame, exec, &mut all, tp * shard, None)?);
             let mut dst = all.ptr();
             dst.byte_offset += self.tp_comm()?.rank() as usize * shard;
             exec.copy_d2d(dst, logits.ptr(), shard)?;
             logits = all_reduce(exec, self.tp_comm()?, all)?;
         }
-        // The rows drawn at a temperature, and their device operands —
-        // allocated before the sizing return so the dry run counts them.
-        let vocab = tp * local;
-        let picks: Vec<usize> = (0..rows.len())
-            .filter(|&r| !params[r].is_greedy())
-            .collect();
-        let mut draw = None;
-        if !picks.is_empty() {
-            if !cx.capabilities.op_groups.contains(&OpGroup::Sampling) {
-                return Err(KernelError::UnsupportedConfig {
-                    op: "ModelRunner::sample",
-                    detail: "temperature > 0 needs a backend with the Sampling op group".into(),
-                });
-            }
-            let chosen: Vec<SamplingParams> = picks.iter().map(|&r| params[r]).collect();
-            draw = Some(Draw::new(frame, exec, &chosen, vocab)?);
-        }
-        if exec.is_sizing() {
-            return Ok(vec![
-                SampleOutput {
-                    token: 0,
-                    logprobs: None
-                };
-                rows.len()
-            ]);
-        }
-        let bytes = tp * shard;
-        let pin = frame.pinned_scratch(exec, bytes)?;
-        exec.copy_d2h(pin.workspace(), logits.ptr(), bytes)?;
-        exec.synchronize()?;
-        let host = pin.workspace().ptr.base as *const u8;
-        // SAFETY: `pin` holds `bytes` bytes the synchronized copy just filled.
-        let wide = unsafe { widen(dtype, host, tp * rows.len() * local)? };
-        let wide = &wide[..];
-        // Row `r`'s full vocabulary is slice `r` of every rank's block, in rank
-        // order — so a global id is `rank·V/tp + j`.
-        let block = rows.len() * local;
-        let full = move |r: usize| {
-            (0..tp)
-                .flat_map(move |k| &wide[k * block + r * local..][..local])
-                .copied()
+        Ok(HeadLogits { tensor: logits, local, _zeros: zeros })
+    }
+
+    /// The head logits as row-major `[rows, vocab]` F32 on the device, the
+    /// layout the sampling kernels read. The TP gather is `[tp, rows, local]`,
+    /// so each rank's slice is interleaved back into its row first.
+    fn f32_logits<'f>(&self, frame: &'f Frame<'_>, logits: &HeadLogits<'_>, rows: usize) -> Result<Tensor<'f>> {
+        let exec = &self.exec;
+        let tp = self.spec.tp.max(1) as usize;
+        let (local, vocab) = (logits.local, tp * logits.local);
+        let repacked;
+        let src = if tp > 1 {
+            let view = logits.tensor.as_ref().as_strided(&[rows, tp, local], &[local as isize, (rows * local) as isize, 1]);
+            repacked = contiguous(exec, frame, view)?;
+            // The `[rows, tp, local]` bytes are `[rows, vocab]` row-major.
+            let mut flat = repacked.as_ref();
+            flat.desc.shape = Shape { rank: 2, dims: [rows, vocab, 0, 0, 0, 0, 0, 0] };
+            flat
+        } else {
+            logits.tensor.as_ref()
         };
-        let mut out: Vec<u32> = (0..rows.len())
-            .map(|r| {
-                if params[r].is_greedy() {
-                    argmax(&full(r).collect::<Vec<_>>())
-                } else {
-                    0
+        let mut wide = frame.tensor(DType::F32, &[rows, vocab]);
+        exec.cast(wide.as_mut(), src)?;
+        Ok(wide)
+    }
+
+    /// One token per row of `rows` as `params` (parallel to `rows`) says.
+    ///
+    /// The logits are widened to F32 on the device. Rows drawn at a temperature
+    /// get a tempered softmax and the backend's sampling kernel ([`Draw`]);
+    /// greedy rows take one top-k = 1 draw over the logits ([`Greedy`]), which
+    /// picks among tied maxima at random. The logits are copied to the host
+    /// only for rows that ask for logprobs.
+    fn sample(
+        &self,
+        frame: &Frame<'_>,
+        cx: &Ctx<'_>,
+        h: &Tensor<'_>,
+        head: &Head<'_>,
+        rows: &[usize],
+        params: &[SamplingParams],
+    ) -> Result<Vec<SampleOutput>> {
+        let exec = &self.exec;
+        let has = |g| cx.capabilities.op_groups.contains(&g);
+        if !has(OpGroup::Sampling) || !has(OpGroup::Transform) {
+            return Err(KernelError::UnsupportedConfig {
+                op: "ModelRunner::sample",
+                detail: "sampling needs a backend with the Sampling and Transform op groups".into(),
+            });
+        }
+        let logits = self.head_logits(frame, cx, h, head, rows)?;
+        let tp = self.spec.tp.max(1) as usize;
+        let vocab = tp * logits.local;
+        let wide = self.f32_logits(frame, &logits, rows.len())?;
+        let picks: Vec<usize> = (0..rows.len()).filter(|&r| !params[r].is_greedy()).collect();
+        let greedy_rows: Vec<usize> = (0..rows.len()).filter(|&r| params[r].is_greedy()).collect();
+        // The device operands of both draws, allocated before the sizing
+        // return so the dry run counts them.
+        let mut greedy = (!greedy_rows.is_empty())
+            .then(|| Greedy::new(frame, exec, &greedy_rows, rows.len(), vocab))
+            .transpose()?;
+        let draw = (!picks.is_empty()).then(|| Draw::new(frame, exec, &picks, params, vocab)).transpose()?;
+        // Only rows asking for logprobs need the logits on the host.
+        let dtype = logits.tensor.desc().dtype;
+        let bytes = tp * rows.len() * logits.local * dtype.size_bytes();
+        let pin = params.iter().any(|p| p.logprobs.is_some()).then(|| frame.pinned_scratch(bytes));
+        if let Some(pin) = &pin {
+            exec.copy_d2h(pin.workspace(), logits.tensor.ptr(), bytes)?;
+        }
+        if let Some(greedy) = &mut greedy {
+            greedy.launch(exec, wide.as_ref(), self.seed, self.rng_offset)?;
+        }
+        // Every copy and draw is enqueued on one stream, so the synchronize
+        // inside `run` completes them all. Under sizing nothing was enqueued
+        // and every host read below comes back `None`.
+        let mut tokens = vec![0u32; rows.len()];
+        match draw {
+            Some(draw) => {
+                if let Some(ids) = draw.run(exec, wide.as_ref(), self.seed, self.rng_offset)? {
+                    for (&r, id) in picks.iter().zip(ids) {
+                        tokens[r] = id;
+                    }
                 }
-            })
-            .collect();
-        if let Some(draw) = draw {
-            let picked: Vec<f32> = picks.iter().flat_map(|&r| full(r)).collect();
-            for (&r, id) in
-                picks
-                    .iter()
-                    .zip(draw.run(frame, exec, &picked, self.seed, self.rng_offset)?)
-            {
-                out[r] = id;
+            }
+            None => exec.synchronize()?,
+        }
+        if let Some(ids) = greedy.as_ref().map(|g| g.ids(exec)).transpose()?.flatten() {
+            for (&r, id) in greedy_rows.iter().zip(ids) {
+                tokens[r] = id;
             }
         }
-        out.into_iter()
-            .enumerate()
-            .map(|(r, token)| {
-                let logprobs = params[r]
-                    .logprobs
-                    .map(|k| token_logprobs(&full(r).collect::<Vec<_>>(), token, k))
-                    .transpose()?;
-                Ok(SampleOutput { token, logprobs })
-            })
-            .collect()
+        let logprobs = match &pin {
+            Some(pin) => exec.read_pinned(pin.workspace(), |host| {
+                host_logprobs(host, dtype, tp, logits.local, params, &tokens)
+            })?,
+            None => None,
+        }
+        .unwrap_or_else(|| vec![None; rows.len()]);
+        Ok(tokens.into_iter().zip(logprobs).map(|(token, logprobs)| SampleOutput { token, logprobs }).collect())
     }
 
     /// The TP group's communicator; `new` guarantees one when `tp > 1`.
@@ -674,18 +693,19 @@ impl<'w> ModelRunner<'w> {
     }
 }
 
-impl Drop for ModelRunner<'_> {
-    fn drop(&mut self) {
-        if !self.completion_known() {
-            if let Some(zeros) = self.zeros.take() {
-                std::mem::forget(zeros);
-            }
-        }
-    }
+/// The sampled rows' head logits as the projection produced them.
+struct HeadLogits<'f> {
+    /// `[rows, local]`, or `[tp, rows, local]` after the TP gather.
+    tensor: Tensor<'f>,
+    /// This rank's vocabulary width.
+    local: usize,
+    /// The zero-filled gather buffer's staging, kept until the stream drains.
+    _zeros: Option<Staging<'f>>,
 }
 
 /// Seeds `t`'s leading `bytes` from `data` (zeros when `None`) through a pinned
-/// buffer, returned so the caller keeps it alive until the stream drains.
+/// buffer, returned so the caller keeps it in scope. The frame reuses its bytes
+/// once it drops, so the stream must be synchronized before then.
 fn upload<'f>(
     frame: &'f Frame<'_>,
     exec: &Executor,
@@ -693,18 +713,26 @@ fn upload<'f>(
     bytes: usize,
     data: Option<&[u8]>,
 ) -> Result<Staging<'f>> {
-    let pin = frame.pinned_scratch(exec, bytes)?;
-    let dst = pin.workspace().ptr.base as *mut u8;
-    // SAFETY: pinned host memory has at least `bytes` writable bytes, and
-    // nothing has been enqueued against it yet.
-    unsafe {
-        match data {
-            Some(data) => core::ptr::copy_nonoverlapping(data.as_ptr(), dst, bytes),
-            None => core::ptr::write_bytes(dst, 0, bytes),
-        }
-    }
-    exec.copy_h2d(t.as_mut(), pin.workspace())?;
+    let pin = frame.pinned_scratch(bytes);
+    upload_to(exec, &pin, t, bytes, data)?;
     Ok(pin)
+}
+
+/// [`upload`] through an already-reserved `pin` of exactly `bytes`.
+fn upload_to(
+    exec: &Executor,
+    pin: &Staging<'_>,
+    t: &mut Tensor<'_>,
+    bytes: usize,
+    data: Option<&[u8]>,
+) -> Result<()> {
+    exec.stage_h2d(t.as_mut(), pin.workspace(), |host| {
+        match data {
+            Some(data) => host[..bytes].copy_from_slice(&data[..bytes]),
+            None => host[..bytes].fill(0),
+        }
+        Ok(())
+    })
 }
 
 /// A step's per-row host metadata, derived from the page tables once and read
@@ -778,37 +806,6 @@ impl<'a> StepRows<'a> {
         }
         Ok(rows)
     }
-}
-
-/// Allocate a device `[data.len()]` i32 tensor and seed it from `data` through
-/// a host-pinned buffer, returned so the caller keeps it alive until the stream
-/// has drained (the same staging as `KvMeta`'s). Under sizing the upload is
-/// vetoed and the placeholder never dereferenced.
-fn stage_i32<'f>(
-    frame: &'f Frame<'_>,
-    exec: &Executor,
-    data: &[i32],
-) -> Result<(Tensor<'f>, Staging<'f>)> {
-    stage(frame, exec, DType::I32, data)
-}
-
-/// [`stage_i32`] for any plain element type; `dtype` must describe `T`.
-fn stage<'f, T: Copy>(
-    frame: &'f Frame<'_>,
-    exec: &Executor,
-    dtype: DType,
-    data: &[T],
-) -> Result<(Tensor<'f>, Staging<'f>)> {
-    debug_assert_eq!(dtype.size_bytes(), core::mem::size_of::<T>());
-    let mut dev = frame.tensor(dtype, &[data.len()]);
-    let pin = frame.pinned_scratch(exec, core::mem::size_of_val(data))?;
-    // SAFETY: HostPinned memory is host-addressable (its contract) and `pin` is
-    // sized for at least `data.len()` elements of `T`.
-    unsafe {
-        core::ptr::copy_nonoverlapping(data.as_ptr(), pin.workspace().ptr.base as *mut T, data.len());
-    }
-    exec.copy_h2d(dev.as_mut(), pin.workspace())?;
-    Ok((dev, pin))
 }
 
 /// A sampling threshold: one value for the whole draw, or a device vector when
@@ -893,12 +890,14 @@ fn filter(params: SamplingParams, vocab: usize) -> SamplingFilter<'static> {
     }
 }
 
-/// Device operands for one step's tempered draws: F32 logits in, a softmax at
-/// each row's temperature, then one filtered categorical draw per row.
+/// Device operands for one step's tempered draws: a softmax at each row's
+/// temperature over the step's `[rows, vocab]` F32 logits, then one filtered
+/// categorical draw for each row that asks for one.
 struct Draw<'f> {
-    /// `[draws, vocab]` F32 logits, uploaded by [`Draw::run`].
-    logits: Tensor<'f>,
-    /// `[draws, vocab]` tempered probabilities.
+    /// Logits rows that draw, in output order.
+    rows: Vec<usize>,
+    /// `[rows, vocab]` tempered probabilities (greedy rows are softmaxed at
+    /// temperature 1 and ignored).
     probs: Tensor<'f>,
     /// `[draws]` I32 drawn ids.
     tokens: Tensor<'f>,
@@ -908,23 +907,33 @@ struct Draw<'f> {
     ws: Tensor<'f>,
     ws_bytes: usize,
     temperature: Knob<'f, f32>,
-    /// Filters and RNG are selected per request, independently of other rows.
+    /// Filters and RNG of each of `rows`, selected per request independently of
+    /// the other rows.
     params: Vec<SamplingParams>,
     /// Staging for per-row knobs, alive until `run` synchronizes.
     _pins: Vec<Staging<'f>>,
+    /// The drawn ids and status read back. Reserved here so the sizing pass
+    /// counts them.
+    id_pin: Staging<'f>,
+    ok_pin: Staging<'f>,
 }
 
 impl<'f> Draw<'f> {
-    /// Allocate and stage everything a draw of `params` (none greedy) needs.
+    /// Allocate and stage everything for drawing `rows` (none greedy) out of the
+    /// step's `[params.len(), vocab]` F32 logits; `params` covers every logits
+    /// row, greedy ones included.
     fn new(
         frame: &'f Frame<'_>,
         exec: &Executor,
+        rows: &[usize],
         params: &[SamplingParams],
         vocab: usize,
     ) -> Result<Self> {
-        let m = params.len();
-        let (ts, ks, ps) = knobs(params, vocab);
-        let mut ws_bytes = exec.sampling_workspace_size(SamplingOp::Softmax, m, vocab)?;
+        let (total, m) = (params.len(), rows.len());
+        let chosen: Vec<SamplingParams> = rows.iter().map(|&r| params[r]).collect();
+        let (_, ks, ps) = knobs(&chosen, vocab);
+        let ts: Vec<f32> = params.iter().map(|p| if p.is_greedy() { 1.0 } else { p.temperature }).collect();
+        let mut ws_bytes = exec.sampling_workspace_size(SamplingOp::Softmax, total, vocab)?;
         for (&k, &p) in ks.iter().zip(&ps) {
             let op = draw_op(cuts(&[k], &[p], vocab));
             ws_bytes = ws_bytes.max(exec.sampling_workspace_size(op, 1, vocab)?);
@@ -932,30 +941,25 @@ impl<'f> Draw<'f> {
         let mut pins = Vec::new();
         let temperature = Knob::new(frame, exec, DType::F32, &ts, &mut pins)?;
         Ok(Self {
-            logits: frame.tensor(DType::F32, &[m, vocab]),
-            probs: frame.tensor(DType::F32, &[m, vocab]),
+            rows: rows.to_vec(),
+            probs: frame.tensor(DType::F32, &[total, vocab]),
             tokens: frame.tensor(DType::I32, &[m]),
             valid: frame.tensor(DType::Bool, &[m]),
             ws: frame.tensor(DType::U8, &[ws_bytes.max(1)]),
             ws_bytes,
             temperature,
-            params: params.to_vec(),
+            params: chosen,
             _pins: pins,
+            id_pin: frame.pinned_scratch(m * 4),
+            ok_pin: frame.pinned_scratch(m),
         })
     }
 
-    /// Upload `host` (`[draws, vocab]` F32 logits), draw, and wait for the ids.
-    fn run(
-        self,
-        frame: &Frame<'_>,
-        exec: &Executor,
-        host: &[f32],
-        seed: u64,
-        offset: u64,
-    ) -> Result<Vec<u32>> {
-        const OP: &str = "ModelRunner::sample";
+    /// Draw over `logits` (`[rows, vocab]` F32), and wait for the ids (`None`
+    /// under a sizing dry run).
+    fn run(self, exec: &Executor, logits: TensorRef<'_>, seed: u64, offset: u64) -> Result<Option<Vec<u32>>> {
         let Self {
-            mut logits,
+            rows,
             mut probs,
             mut tokens,
             mut valid,
@@ -964,24 +968,23 @@ impl<'f> Draw<'f> {
             temperature,
             params,
             _pins,
+            id_pin,
+            ok_pin,
         } = self;
-        let m = tokens.desc().shape.dims[0];
-        let vocab = logits.desc().shape.dims[1];
+        let m = rows.len();
+        let vocab = logits.desc.shape.dims[1];
         let scratch = || Workspace { ptr: ws.ptr(), size: ws_bytes, lifetime: PhantomData };
-        // SAFETY: f32 has no padding, so its bytes are plain data.
-        let bytes = unsafe { core::slice::from_raw_parts(host.as_ptr().cast::<u8>(), core::mem::size_of_val(host)) };
-        let _up = upload(frame, exec, &mut logits, bytes.len(), Some(bytes))?;
         exec.sampling_transform(
             SamplingTransformArgs {
                 out: probs.as_mut(),
-                input: logits.as_ref(),
+                input: logits,
                 transform: SamplingTransform::Softmax { temperature: temperature.param() },
                 deterministic: true,
             },
             scratch(),
         )?;
         let mut fallback_offset = offset;
-        for (i, &params) in params.iter().enumerate() {
+        for (i, (&row, &params)) in rows.iter().zip(&params).enumerate() {
             // HAL uses the row index as part of its RNG stream. Each call has
             // one row, so the same request always samples row zero, regardless
             // of batch compaction, ordering or the other requests' filters.
@@ -994,7 +997,7 @@ impl<'f> Draw<'f> {
                 }
             };
             let mut input = probs.as_ref();
-            input.ptr.byte_offset += i * vocab * core::mem::size_of::<f32>();
+            input.ptr.byte_offset += row * vocab * core::mem::size_of::<f32>();
             input.desc.shape.dims[0] = 1;
             let mut out = tokens.as_mut();
             out.ptr.byte_offset += i * core::mem::size_of::<i32>();
@@ -1019,43 +1022,111 @@ impl<'f> Draw<'f> {
                 scratch(),
             )?;
         }
-        let (id_pin, ok_pin) = (
-            frame.pinned_scratch(exec, m * 4)?,
-            frame.pinned_scratch(exec, m)?,
-        );
         exec.copy_d2h(id_pin.workspace(), tokens.ptr(), m * 4)?;
         exec.copy_d2h(ok_pin.workspace(), valid.ptr(), m)?;
         exec.synchronize()?;
-        // SAFETY: both pins hold what the synchronized copies just wrote.
-        let (ids, ok) = unsafe {
-            (
-                core::slice::from_raw_parts(id_pin.workspace().ptr.base as *const i32, m),
-                core::slice::from_raw_parts(ok_pin.workspace().ptr.base as *const u8, m),
-            )
-        };
-        ids.iter()
-            .zip(ok)
-            .enumerate()
-            .map(|(i, (&id, &ok))| {
-                if ok != 0 && (0..vocab as i64).contains(&(id as i64)) {
-                    Ok(id as u32)
-                } else {
-                    Err(invalid(OP, format!("draw {i}: backend returned id {id} (valid={ok})")))
-                }
-            })
-            .collect()
+        checked_ids(exec, &id_pin, &ok_pin, vocab)
     }
 }
 
-/// Index of the largest value; ties go to the lowest index, like `torch.argmax`.
-fn argmax(row: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &v) in row.iter().enumerate() {
-        if v > row[best] {
-            best = i;
-        }
+/// Device operands for one step's greedy rows: a single top-k = 1 draw over
+/// the F32 logits, the rows picked by index. Top-k keeps every tie at the
+/// maximum, so rows with tied maxima draw among them.
+struct Greedy<'f> {
+    /// `[draws]` I32 logits-row index of each greedy row.
+    rows: Tensor<'f>,
+    /// `[draws]` I32 drawn ids.
+    tokens: Tensor<'f>,
+    /// `[draws]` Bool sampling status.
+    valid: Tensor<'f>,
+    ws: Tensor<'f>,
+    ws_bytes: usize,
+    vocab: usize,
+    /// Staging for `rows`, alive until the step synchronizes.
+    _rows_pin: Staging<'f>,
+    id_pin: Staging<'f>,
+    ok_pin: Staging<'f>,
+}
+
+impl<'f> Greedy<'f> {
+    /// Operands for drawing `rows` (indices into `total` logits rows).
+    fn new(frame: &'f Frame<'_>, exec: &Executor, rows: &[usize], total: usize, vocab: usize) -> Result<Self> {
+        let m = rows.len();
+        let ws_bytes = exec.sampling_workspace_size(SamplingOp::TopKTopPSamplingFromLogits, total, vocab)?;
+        let index: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+        let (rows, rows_pin) = stage(frame, exec, DType::I32, &index)?;
+        Ok(Self {
+            rows,
+            tokens: frame.tensor(DType::I32, &[m]),
+            valid: frame.tensor(DType::Bool, &[m]),
+            ws: frame.tensor(DType::U8, &[ws_bytes.max(1)]),
+            ws_bytes,
+            vocab,
+            _rows_pin: rows_pin,
+            id_pin: frame.pinned_scratch(m * 4),
+            ok_pin: frame.pinned_scratch(m),
+        })
     }
-    best as u32
+
+    /// Enqueue the draw over `logits` (`[total, vocab]` F32) and the readback
+    /// of its ids; [`Greedy::ids`] reads them after the stream synchronizes.
+    fn launch(&mut self, exec: &Executor, logits: TensorRef<'_>, seed: u64, offset: u64) -> Result<()> {
+        let m = self.tokens.desc().shape.dims[0];
+        exec.sample(
+            SamplingArgs {
+                out: self.tokens.as_mut(),
+                valid: self.valid.as_mut(),
+                input: logits,
+                source: SamplingInput::Logits,
+                filter: SamplingFilter::TopKTopP {
+                    top_k: SamplingParam::Scalar(1),
+                    top_p: SamplingParam::Scalar(1.0),
+                    order: FilterApplyOrder::TopKFirst,
+                },
+                indices: Some(self.rows.as_ref()),
+                rng: SamplingRng { seed: SamplingParam::Scalar(seed), offset: SamplingParam::Scalar(offset) },
+                deterministic: true,
+            },
+            Workspace { ptr: self.ws.ptr(), size: self.ws_bytes, lifetime: PhantomData },
+        )?;
+        exec.copy_d2h(self.id_pin.workspace(), self.tokens.ptr(), m * 4)?;
+        exec.copy_d2h(self.ok_pin.workspace(), self.valid.ptr(), m)
+    }
+
+    /// The drawn ids (`None` under a sizing dry run); the stream must have
+    /// synchronized since [`Greedy::launch`].
+    fn ids(&self, exec: &Executor) -> Result<Option<Vec<u32>>> {
+        checked_ids(exec, &self.id_pin, &self.ok_pin, self.vocab)
+    }
+}
+
+/// Reads `m` drawn ids and their status flags back from synchronized pins,
+/// rejecting any the backend marked invalid or put outside the vocabulary.
+/// `None` under a sizing dry run.
+fn checked_ids(
+    exec: &Executor,
+    id_pin: &Staging<'_>,
+    ok_pin: &Staging<'_>,
+    vocab: usize,
+) -> Result<Option<Vec<u32>>> {
+    const OP: &str = "ModelRunner::sample";
+    let ids = exec.read_pinned(id_pin.workspace(), |ids| {
+        exec.read_pinned(ok_pin.workspace(), |ok| {
+            ids.chunks_exact(4)
+                .zip(ok)
+                .enumerate()
+                .map(|(i, (id, &ok))| {
+                    let id = i32::from_ne_bytes([id[0], id[1], id[2], id[3]]);
+                    if ok != 0 && (0..vocab as i64).contains(&(id as i64)) {
+                        Ok(id as u32)
+                    } else {
+                        Err(invalid(OP, format!("draw {i}: backend returned id {id} (valid={ok})")))
+                    }
+                })
+                .collect()
+        })
+    })?;
+    Ok(ids.flatten())
 }
 
 /// Stable log-softmax on the raw logits. Temperature and truncation only
@@ -1097,6 +1168,38 @@ fn token_logprobs(logits: &[f32], token: u32, k: usize) -> Result<TokenLogprobs>
     })
 }
 
+/// Logprobs of the rows that ask for them, from the head logits in `host`.
+/// Row `r`'s full vocabulary is slice `r` of every rank's block, in rank order,
+/// so a global id is `rank·V/tp + j`. `host` holds the `[tp, params.len(), local]`
+/// logits in `dtype`, copied from the device and synchronized.
+fn host_logprobs(
+    host: &[u8],
+    dtype: DType,
+    tp: usize,
+    local: usize,
+    params: &[SamplingParams],
+    tokens: &[u32],
+) -> Result<Vec<Option<TokenLogprobs>>> {
+    let rows = params.len();
+    debug_assert_eq!(host.len(), tp * rows * local * dtype.size_bytes());
+    // SAFETY: `host` holds `tp * rows * local` elements of `dtype`.
+    let wide = unsafe { widen(dtype, host.as_ptr(), tp * rows * local)? };
+    let block = rows * local;
+    params
+        .iter()
+        .zip(tokens)
+        .enumerate()
+        .map(|(r, (p, &token))| {
+            p.logprobs
+                .map(|k| {
+                    let full: Vec<f32> = (0..tp).flat_map(|t| wide[t * block + r * local..][..local].iter().copied()).collect();
+                    token_logprobs(&full, token, k)
+                })
+                .transpose()
+        })
+        .collect()
+}
+
 /// Widens `n` host elements of `dtype` at `p` to f32.
 ///
 /// # Safety
@@ -1122,15 +1225,8 @@ fn invalid(op: &'static str, detail: String) -> KernelError {
 #[cfg(test)]
 mod tests {
     use super::{
-        Draw, SamplingOp, SamplingParams, SequenceRng, argmax, cuts, draw_op, knobs, token_logprobs,
+        Draw, SamplingOp, SamplingParams, SequenceRng, cuts, draw_op, knobs, token_logprobs,
     };
-
-    #[test]
-    fn argmax_takes_the_first_maximum() {
-        assert_eq!(argmax(&[0.5, 2.0, -1.0, 2.0]), 1);
-        assert_eq!(argmax(&[f32::NEG_INFINITY, -3.0]), 1);
-        assert_eq!(argmax(&[1.0]), 0);
-    }
 
     #[test]
     fn knobs_clamp_top_k_into_the_vocabulary() {
@@ -1204,6 +1300,7 @@ mod tests {
     fn request_rng_is_independent_of_batch_order_and_other_filters() {
         use crate::tensor_mem::DeviceArena;
         use hal_api::device::OpGroup;
+        use hal_api::dtype::DType;
         use hal_api::{Executor, Registry};
         crate::register();
         let backend = Registry::global().select_best().unwrap();
@@ -1212,13 +1309,16 @@ mod tests {
             return;
         }
         let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
-        let mut arena = DeviceArena::with_capacity(ctx, 64 * 1024).unwrap();
+        let arena = DeviceArena::with_pinned(ctx.clone(), 64 * 1024, 64 * 1024).unwrap();
         let logits = [0.1, 0.5, -0.2, 0.7, 0.0, 0.3];
-        let mut sample = |params: &[SamplingParams]| {
+        let stream = ctx.default_stream().clone();
+        let sample = |params: &[SamplingParams]| {
             let frame = arena.frame();
-            let draw = Draw::new(&frame, &exec, params, logits.len()).unwrap();
-            draw.run(&frame, &exec, &logits.repeat(params.len()), 999, 123)
-                .unwrap()
+            let input = frame.tensor(DType::F32, &[params.len(), logits.len()]);
+            crate::testutil::upload(&ctx, &*stream, input.ptr(), &logits.repeat(params.len()));
+            let rows: Vec<usize> = (0..params.len()).collect();
+            let draw = Draw::new(&frame, &exec, &rows, params, logits.len()).unwrap();
+            draw.run(&exec, input.as_ref(), 999, 123).unwrap().unwrap()
         };
         let mut observed = std::collections::HashSet::new();
         for output_index in 0..32 {

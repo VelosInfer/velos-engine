@@ -338,7 +338,7 @@ mod tests {
         for rank in 0..TP {
             let mut loaded: Vec<HostTensor> = Vec::new();
             a.load_weights(&ckpt, &at(TP, rank), src, DST, &mut loaded).unwrap();
-            let mut arena = DeviceArena::with_capacity(ctx.clone(), 64 << 20).unwrap();
+            let arena = DeviceArena::with_capacity(ctx.clone(), 64 << 20).unwrap();
             let frame = arena.frame();
             let mut map = HashMap::new();
             for t in &loaded {
@@ -350,7 +350,8 @@ mod tests {
             let run = |weight, x: &[f32], k: usize, n: usize| {
                 let xd = frame.tensor(DType::Bf16, &[T, k]);
                 upload_bf16(&ctx, &*stream, xd.ptr(), x);
-                let y = linear(&exec, &frame, view(&xd), weight, ctx.capabilities()).unwrap();
+                let ws = crate::nn::blocks::gemm_workspace(&exec, &frame);
+                let y = linear(&exec, &frame, ws, view(&xd), weight, ctx.capabilities()).unwrap();
                 download_bf16(&ctx, &*stream, y.ptr(), T * n)
             };
 

@@ -144,6 +144,14 @@ pub(crate) fn placeholder_fp8_weight<'f>(frame: &'f Frame<'_>, n: usize, k: usiz
     })
 }
 
+/// A placeholder bf16 weight `[n, k]` with uninitialised bytes, for tests that
+/// exercise a block's plumbing rather than the FP8 GEMM. Unlike
+/// [`placeholder_fp8_weight`] it works at any shape: the DeepGEMM build only
+/// carries variants for the checkpoint's own `(n, k)` set.
+pub(crate) fn placeholder_bf16_weight<'f>(frame: &'f Frame<'_>, n: usize, k: usize) -> Weight<'f> {
+    Weight::Float(view(&frame.tensor(DType::Bf16, &[n, k])))
+}
+
 /// A two-expert, `I = 8` bf16 sparse-MoE bundle over `hidden` — the smallest
 /// real MoE a block test can hand an `MlpModule`. `alloc` makes each tensor
 /// (uninitialised, or staged with whatever values the caller wants); no shared

@@ -90,7 +90,7 @@ impl<'f> PrefillPlan<'f> {
         let sizes = exec.prepare_paged_prefill_workspace_size(&shape, ragged)?;
         let device_int = frame.tensor(DType::U8, &[sizes.device_int_bytes]);
         let device_float = frame.tensor(DType::U8, &[sizes.device_float_bytes]);
-        let host = frame.pinned_scratch(exec, sizes.host_int_bytes)?;
+        let host = frame.pinned_scratch(sizes.host_int_bytes);
         Ok(Self {
             shape,
             device_int,

@@ -6,12 +6,13 @@
 
 use core::marker::PhantomData;
 
+use hal_api::Executor;
 use hal_api::error::Result;
 use hal_api::ops::attention::PagedPrefillData;
 use hal_api::tensor::TensorRef;
 
 use crate::config::DecoderConfig;
-use crate::nn::blocks::{all_reduce, gemma_rms_norm, linear, AttentionWeights, QkvPrepare};
+use crate::nn::blocks::{all_reduce, gemm_workspace, gemma_rms_norm, linear, AttentionWeights, QkvPrepare};
 use crate::nn::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, Module};
 use crate::tensor_mem::{Frame, Tensor};
 
@@ -50,6 +51,7 @@ impl Module for GatedAttention<'_> {
         inputs: &Inputs<'_>,
     ) -> Result<Tensor<'f>> {
         let (cfg, w) = (self.cfg, self.weights);
+        let gemm_ws = gemm_workspace(ctx.exec, frame);
         let dims = h.desc().shape;
         let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
         let hd = cfg.head_dim as usize;
@@ -58,7 +60,7 @@ impl Module for GatedAttention<'_> {
         // projection → split → per-head QK-norm → RoPE, yielding q/k/v (+ gate).
         let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
         let prep = QkvPrepare { qkv_proj: w.qkv_proj, q_norm_w: w.q_norm, k_norm_w: w.k_norm, cfg };
-        let g = prep.forward(inputs.positions, &n, frame, ctx)?;
+        let g = prep.forward(inputs.positions, &n, frame, gemm_ws, ctx)?;
 
         // Tensor-parallel: this rank owns a slice of the heads.
         let local_qo = ctx.spec.shard(cfg.qo_heads as usize);
@@ -95,9 +97,7 @@ impl Module for GatedAttention<'_> {
         let (k, v, k_strides, v_strides) = match inputs.kv {
             Some(kv) => {
                 let layer = kv.layers[self.attn_index];
-                if !ctx.exec.is_sizing() {
-                    append_kv(&kv, &layer, &g.k, &g.v, local_kv * hd)?;
-                }
+                append_kv(ctx.exec, &kv, &layer, &g.k, &g.v, local_kv * hd)?;
                 (layer.k, layer.v, layer.k_strides, layer.v_strides)
             }
             None => (g.k.as_ref(), g.v.as_ref(), row_strides, row_strides),
@@ -139,7 +139,7 @@ impl Module for GatedAttention<'_> {
         // o_proj: the head shard back to `[tokens, hidden]`. Row-parallel, so the
         // ranks' partials are summed by the all-reduce below — this is what lets
         // `hidden` differ from `qo_heads * head_dim`.
-        let out = linear(ctx.exec, frame, attn.as_ref(), w.o_proj, ctx.capabilities)?;
+        let out = linear(ctx.exec, frame, gemm_ws, attn.as_ref(), w.o_proj, ctx.capabilities)?;
         debug_assert_eq!(
             out.desc().shape.dims[1],
             hidden,
@@ -175,7 +175,7 @@ impl Module for GatedAttention<'_> {
 /// slot stride equals the row and the head stride `head_dim` — which is the
 /// NHD layout [`KvBinding`](crate::runner) builds. The copy moves bytes and
 /// never casts, so the cache dtype must equal the activation dtype.
-fn append_kv(kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Tensor<'_>, row: usize) -> Result<()> {
+fn append_kv(exec: &Executor, kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Tensor<'_>, row: usize) -> Result<()> {
     let tokens = k.desc().shape.dims[0];
     assert_eq!(kv.slots.len(), tokens, "one cache slot per new token");
     for (src, dst, strides) in [(k, layer.k, layer.k_strides), (v, layer.v, layer.v_strides)] {
@@ -196,7 +196,7 @@ fn append_kv(kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Te
             s.byte_offset += t * row_bytes;
             let mut d = dst.ptr;
             d.byte_offset += (page as usize * strides[0] as usize + slot as usize * strides[1] as usize) * elem;
-            kv.stream.copy_d2d(d, s, n * row_bytes)?;
+            exec.copy_d2d(d, s, n * row_bytes)?;
             t += n;
         }
     }

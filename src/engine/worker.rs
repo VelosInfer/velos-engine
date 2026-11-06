@@ -7,6 +7,7 @@
 //! tables, including Append pages deduplicated after the previous step.
 
 use std::collections::HashSet;
+use hal_api::error::KernelError;
 
 use crate::runner::{self, ModelRunner, SeqStep, StepBatch};
 use crate::scheduler::cache::CacheView;
@@ -101,21 +102,15 @@ impl WorkerExecutor for RunnerWorker<'_> {
                 sample,
             });
         }
-        // From here execution may have enqueued work. Even a synchronous
-        // failure is delivered by wait, after the runner's completion gate.
-        let mut result = self
-            .runner
-            .execute(&StepBatch { seqs: &seqs })
-            .map_err(Into::into)
-            .and_then(|out| report(batch, out));
+        // A failed device synchronization surfaces as `DeviceLost`; the cache
+        // state may then be mid-write, so it is not reused.
+        let executed = self.runner.execute(&StepBatch { seqs: &seqs });
         drop(seqs);
         drop(kv);
-        if !self.runner.completion_known() {
+        if matches!(executed, Err(KernelError::DeviceLost { .. })) {
             self.kv.borrow_mut().poisoned = true;
-            if result.is_ok() {
-                result = Err("runner did not establish device completion".into());
-            }
         }
+        let result = executed.map_err(Into::into).and_then(|out| report(batch, out));
         Ok(Box::new(Done(result)))
     }
 
