@@ -1,6 +1,6 @@
 //! Where the server gets its weights: either random (standalone, no
 //! checkpoint — for bringing the data path up without a daemon) or attached
-//! to a running `velos-weightd` (the real weights, mapped from its slab).
+//! to a running `vllm-weightd` (the real weights, mapped from its slab).
 //!
 //! Both produce a `dyn WeightLookup`, so everything downstream (the future
 //! worker's `build_model` / forward) is identical either way. Held for the
@@ -94,7 +94,7 @@ mod tests {
         }
         let family = family_from_file(&fixture_config()).unwrap();
         let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
-        let dir = std::env::temp_dir().join(format!("velos-server-resident-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vllm-server-resident-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // Stand in for the daemon: random slab → export → publish.

@@ -2,7 +2,7 @@
 //! into device memory once and keeps them there, so engine processes can map
 //! them instead of loading — and an engine restart costs no reload.
 //!
-//! **Daemon side** (`velos-weightd`, [`run`]):
+//! **Daemon side** (`vllm-weightd`, [`run`]):
 //! 1. select the family from the model's `config.json`, open the checkpoint;
 //! 2. for every rank, **in parallel** (one thread each): open its device,
 //!    size a [`WeightSlab`] from the rank's weight metadata, load into it,
@@ -41,7 +41,7 @@ use crate::nn::ParallelSpec;
 use crate::weights::components::Placement;
 use crate::weights::{Checkpoint, WeightError, WeightResult};
 
-/// What `velos-weightd` is asked to do.
+/// What `vllm-weightd` is asked to do.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     /// The model directory: `config.json` and the safetensors.
@@ -54,7 +54,7 @@ pub struct DaemonConfig {
 
 impl DaemonConfig {
     /// From the command line:
-    /// `velos-weightd <model_dir> [--tp N] [--ep N] --out <dir>`.
+    /// `vllm-weightd <model_dir> [--tp N] [--ep N] --out <dir>`.
     pub fn from_args(args: impl Iterator<Item = String>) -> WeightResult<Self> {
         let (mut model_dir, mut out_dir, mut tp, mut ep) = (None, None, 1u32, 1u32);
         let mut args = args.peekable();

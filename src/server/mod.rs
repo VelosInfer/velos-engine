@@ -49,7 +49,7 @@ impl std::error::Error for ServerError {}
 
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
-/// `velos-server <model_dir> [--host H] [--port P] [--served-model-name N]
+/// `vllm-server <model_dir> [--host H] [--port P] [--served-model-name N]
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--prefix-state-slots N]`.
@@ -67,7 +67,7 @@ pub struct ServerConfig {
     /// Chat on the console instead of serving HTTP (`--host`, `--port` and
     /// `--api-key` then do nothing).
     pub chat: bool,
-    /// Where a `velos-weightd` published its manifests. `Some` → attach to
+    /// Where a `vllm-weightd` published its manifests. `Some` → attach to
     /// that rank's slab; `None` → fill a fresh slab with random weights
     /// (standalone, no checkpoint).
     pub weights_dir: Option<PathBuf>,
