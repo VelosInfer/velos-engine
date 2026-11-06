@@ -4,7 +4,7 @@
 //! manifest, then `attach` it back (import the slab, check it, build the
 //! model). Uses random weights on the shrunk fixture config, so it needs no
 //! download and runs on CI. When the real four-layer checkpoint is present, a
-//! second test spawns the actual `velos-weightd` binary and attaches across
+//! second test spawns the actual `vllm-weightd` binary and attaches across
 //! processes.
 
 mod common;
@@ -48,7 +48,7 @@ fn load_publish_and_attach_in_process() {
 
     let family = family_from_file(&fixture_config()).unwrap();
     let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
-    let dir = std::env::temp_dir().join(format!("velos-weightd-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vllm-weightd-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     // ---- daemon: fill a slab with random weights, export, publish.
@@ -79,7 +79,7 @@ fn load_publish_and_attach_in_process() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The real daemon process: spawn `velos-weightd`, wait for the manifest, then
+/// The real daemon process: spawn `vllm-weightd`, wait for the manifest, then
 /// attach across processes and build the model. Needs the downloaded weights.
 #[test]
 fn spawns_the_daemon_and_attaches_across_processes() {
@@ -98,15 +98,15 @@ fn spawns_the_daemon_and_attaches_across_processes() {
 
     let family = family_from_file(&model_dir.join("config.json")).unwrap();
     let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
-    let dir = std::env::temp_dir().join(format!("velos-weightd-proc-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("vllm-weightd-proc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_velos-weightd"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_vllm-weightd"))
         .arg(&model_dir)
         .args(["--tp", "1", "--out"])
         .arg(&dir)
         .spawn()
-        .expect("spawn velos-weightd");
+        .expect("spawn vllm-weightd");
 
     // Wait (bounded) for the rank's manifest to appear.
     let path = Manifest::path(&dir, &at);

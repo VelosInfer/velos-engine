@@ -1,4 +1,4 @@
-//! `velos-weightd <model_dir> [--tp N] [--ep N] --out <dir>`: loads every
+//! `vllm-weightd <model_dir> [--tp N] [--ep N] --out <dir>`: loads every
 //! rank's weights onto its device, publishes one manifest per rank in
 //! `<dir>`, and holds the weights until killed.
 

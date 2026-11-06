@@ -1,4 +1,4 @@
-//! `velos-server <model_dir> --chat`: the same pipeline as the HTTP API, fed
+//! `vllm-server <model_dir> --chat`: the same pipeline as the HTTP API, fed
 //! from the console instead — a line is a user message, the reply streams
 //! back as it decodes. Completed user and assistant turns are kept and sent
 //! again with each new message.

@@ -67,7 +67,7 @@ pub const DEFAULT_MAX_MODEL_LEN: usize = 4096;
 pub struct EngineConfig {
     /// The model's `config.json`.
     pub config_path: PathBuf,
-    /// Attach to a `velos-weightd`'s published slab; `None` → random weights.
+    /// Attach to a `vllm-weightd`'s published slab; `None` → random weights.
     pub weights_dir: Option<PathBuf>,
     pub spec: ParallelSpec,
     /// Which of [`placements`]`(spec)` this engine runs.
