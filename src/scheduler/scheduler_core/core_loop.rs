@@ -1,9 +1,9 @@
 //! 主循环外层：命令处理、请求结束与失败清理（设计文档 §3、§8）。
 
-use std::sync::mpsc::{Receiver, RecvError, Sender, TryRecvError};
+use std::sync::mpsc::{RecvError, Sender, TryRecvError};
 
 use super::{
-    FinishReason, SchedulerCommand, SchedulerCore, SchedulerEvent,
+    CommandSource, FinishReason, SchedulerCommand, SchedulerCore, SchedulerEvent,
     state::{QueueState, RequestRuntime},
     step::StepOutcome,
 };
@@ -27,7 +27,7 @@ enum Flow {
 impl SchedulerCore<'_> {
     pub(super) fn run_loop(
         &mut self,
-        commands: &Receiver<SchedulerCommand>,
+        commands: &mut dyn CommandSource,
         events: &Sender<SchedulerEvent>,
     ) -> InterfaceResult<()> {
         loop {

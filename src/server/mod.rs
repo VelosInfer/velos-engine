@@ -50,7 +50,7 @@ impl std::error::Error for ServerError {}
 pub type ServerResult<T> = std::result::Result<T, ServerError>;
 
 /// `vllm-server <model_dir> [--host H] [--port P] [--served-model-name N]
-/// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N] [--rank R]
+/// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--prefix-state-slots N]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,13 +68,12 @@ pub struct ServerConfig {
     /// `--api-key` then do nothing).
     pub chat: bool,
     /// Where a `vllm-weightd` published its manifests. `Some` → attach to
-    /// that rank's slab; `None` → fill a fresh slab with random weights
+    /// every rank's slab; `None` → fill a fresh slab with random weights
     /// (standalone, no checkpoint).
     pub weights_dir: Option<PathBuf>,
-    /// The parallel layout the weights were loaded for, and which rank this
-    /// server instance serves (`rank` indexes [`placements`], ep-major).
+    /// The parallel layout the weights were loaded for. The engine runs
+    /// every rank of it in this process.
     pub spec: ParallelSpec,
-    pub rank: usize,
     /// Engine sizing; see [`EngineConfig`] for the defaults.
     pub max_model_len: Option<usize>,
     pub max_num_seqs: usize,
@@ -87,7 +86,7 @@ impl ServerConfig {
     pub fn from_args(args: impl Iterator<Item = String>) -> ServerResult<Self> {
         let (mut model_dir, mut host, mut port, mut name, mut api_key) = (None, "127.0.0.1".to_string(), 8000u16, None, None);
         let mut chat = false;
-        let (mut weights_dir, mut tp, mut ep, mut rank) = (None, 1u32, 1u32, 0usize);
+        let (mut weights_dir, mut tp, mut ep) = (None, 1u32, 1u32);
         let defaults = EngineConfig::new(PathBuf::new());
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
@@ -109,10 +108,6 @@ impl ServerConfig {
                 "--weights-dir" => weights_dir = Some(PathBuf::from(value("--weights-dir")?)),
                 "--tp" => tp = num(value("--tp")?, "--tp")?,
                 "--ep" => ep = num(value("--ep")?, "--ep")?,
-                "--rank" => {
-                    let v = value("--rank")?;
-                    rank = v.parse().map_err(|_| ServerError(format!("--rank expects a number, got `{v}`")))?;
-                }
                 "--max-model-len" => max_model_len = Some(size(value("--max-model-len")?, "--max-model-len")?),
                 "--max-num-seqs" => max_num_seqs = size(value("--max-num-seqs")?, "--max-num-seqs")?,
                 "--max-num-batched-tokens" => {
@@ -129,9 +124,6 @@ impl ServerConfig {
         if tp == 0 || ep == 0 {
             return Err(ServerError("--tp and --ep must be >= 1".into()));
         }
-        if rank >= (tp * ep) as usize {
-            return Err(ServerError(format!("--rank {rank} is out of range for tp*ep = {}", tp * ep)));
-        }
         Ok(Self {
             model_dir,
             host,
@@ -141,7 +133,6 @@ impl ServerConfig {
             chat,
             weights_dir,
             spec: ParallelSpec { tp, ep },
-            rank,
             max_model_len,
             max_num_seqs,
             max_num_batched_tokens,
@@ -156,7 +147,6 @@ impl ServerConfig {
             config_path: self.model_dir.join("config.json"),
             weights_dir: self.weights_dir.clone(),
             spec: self.spec,
-            rank: self.rank,
             max_model_len: self.max_model_len,
             max_num_seqs: self.max_num_seqs,
             max_num_batched_tokens: self.max_num_batched_tokens,
@@ -182,7 +172,7 @@ pub fn run(cfg: &ServerConfig) -> ServerResult<()> {
         None => dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "model".into()),
     };
 
-    // The engine loads this rank's weights (attached or random), the model,
+    // The engine loads every rank's weights (attached or random), the model,
     // the KV cache and the runner; the pipeline waits for it to come up.
     let mut pipeline = start_pipeline(
         tokenizer,
@@ -635,7 +625,7 @@ mod tests {
         assert_eq!((cfg.model_dir, cfg.host.as_str(), cfg.port), (PathBuf::from("m"), "127.0.0.1", 9000));
         assert_eq!((cfg.served_model_name.as_deref(), cfg.api_key.as_deref()), (Some("q"), Some("k")));
         assert!(!cfg.chat);
-        assert_eq!((cfg.weights_dir, cfg.spec.tp, cfg.spec.ep, cfg.rank), (None, 1, 1, 0));
+        assert_eq!((cfg.weights_dir, cfg.spec.tp, cfg.spec.ep), (None, 1, 1));
         assert!(ServerConfig::from_args(["m", "--chat"].into_iter().map(String::from)).unwrap().chat);
         assert!(ServerConfig::from_args(["--port", "1"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--port", "x"].into_iter().map(String::from)).is_err());
@@ -644,14 +634,15 @@ mod tests {
     #[test]
     fn from_args_parses_weight_source() {
         let cfg = ServerConfig::from_args(
-            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--rank", "1", "--prefix-state-slots", "0"].into_iter().map(String::from),
+            ["m", "--weights-dir", "/dev/shm/w", "--tp", "2", "--prefix-state-slots", "0"].into_iter().map(String::from),
         )
         .unwrap();
         assert_eq!(cfg.weights_dir.as_deref(), Some(Path::new("/dev/shm/w")));
-        assert_eq!((cfg.spec.tp, cfg.spec.ep, cfg.rank), (2, 1, 1));
+        assert_eq!((cfg.spec.tp, cfg.spec.ep), (2, 1));
+        assert_eq!(cfg.engine().spec, ParallelSpec::tp(2));
         assert_eq!(cfg.engine().prefix_state_slots, Some(0));
-        // rank must be in range for tp*ep.
-        assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "2"].into_iter().map(String::from)).is_err());
+        // The engine runs every rank; there is no rank to pick.
+        assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "1"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--tp", "0"].into_iter().map(String::from)).is_err());
     }
 }

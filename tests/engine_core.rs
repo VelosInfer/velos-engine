@@ -217,20 +217,15 @@ fn bring_up_errors_are_reported() {
 
 #[test]
 fn unsupported_parallel_layouts_fail_before_model_loading() {
-    for (spec, rank) in [
-        (ParallelSpec { tp: 2, ep: 1 }, 0),
-        (ParallelSpec { tp: 1, ep: 2 }, 0),
-        (ParallelSpec::single(), 1),
-    ] {
+    for spec in [ParallelSpec { tp: 0, ep: 1 }, ParallelSpec { tp: 1, ep: 2 }, ParallelSpec { tp: 2, ep: 2 }] {
         let (_commands, commands_rx) = mpsc::channel();
         let (events_tx, _events) = mpsc::channel();
         let mut cfg = EngineConfig::new(PathBuf::from("missing-config.json"));
         cfg.spec = spec;
-        cfg.rank = rank;
         let e = EngineCore::spawn(cfg, commands_rx, events_tx)
             .err()
             .expect("layout must fail");
-        assert!(e.0.contains("tp=1, ep=1, rank=0"), "{e}");
+        assert!(e.0.contains("tensor parallelism only"), "{e}");
     }
 }
 
@@ -413,4 +408,161 @@ fn zero_snapshot_budget_keeps_real_worker_running_without_false_hits() {
     assert_eq!(first, second);
     assert_eq!((first_work, second_work), (42, 42));
     shutdown(rig);
+}
+
+/// Whether the backend can host `tp` ranks: a device each and collectives.
+fn tp_runnable(tp: usize) -> bool {
+    if !runnable() {
+        return false;
+    }
+    let backend = Registry::global().select_best().unwrap();
+    let devices = backend.devices().unwrap();
+    let ok = devices.len() >= tp && backend.open(devices[0]).unwrap().comm_provider().is_some();
+    if !ok {
+        eprintln!("backend `{}` cannot host tp={tp}; skipping", backend.name());
+    }
+    ok
+}
+
+fn tp_config(tp: u32) -> EngineConfig {
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.spec = ParallelSpec::tp(tp);
+    cfg
+}
+
+/// Every rank of a tp=2 engine runs the scheduler, cache and runner over its
+/// shard; the same mixes of chunked prefill, decode, preemption and prefix
+/// reuse as on one rank must come out whole and repeatable.
+#[test]
+fn tensor_parallel_engine_schedules_like_a_single_rank() {
+    if !tp_runnable(2) {
+        return;
+    }
+    let mut cfg = tp_config(2);
+    cfg.max_num_seqs = 4;
+    cfg.max_num_batched_tokens = 16;
+    let rig = rig(cfg);
+    submit(&rig, 1, 40, 4, &[]);
+    submit(&rig, 2, 5, 3, &[]);
+    submit(&rig, 3, 7, 10, &[]);
+    let (done, _) = collect(&rig, 3);
+    assert_length(&done, 1, 4);
+    assert_length(&done, 2, 3);
+    assert_length(&done, 3, 10);
+    let first = done[&3].0[0];
+    submit(&rig, 4, 7, 10, &[first]);
+    assert_eq!(collect(&rig, 1).0[&4], (vec![first], FinishReason::StopToken));
+    shutdown(rig);
+
+    // Two K/V pages per rank: one of the two requests is preempted and
+    // recomputed, and must land on the same tokens as the other.
+    let mut cfg = tp_config(2);
+    cfg.kv_cache_tokens = Some(32);
+    let rig = self::rig(cfg);
+    submit(&rig, 1, 10, 10, &[]);
+    submit(&rig, 2, 10, 10, &[]);
+    let (done, preemptions) = collect(&rig, 2);
+    assert!(preemptions > 0);
+    assert_eq!(done[&1].0, done[&2].0);
+    assert_length(&done, 1, 10);
+    shutdown(rig);
+}
+
+#[test]
+fn tensor_parallel_engine_reuses_prefixes_and_replays_seeds() {
+    if !tp_runnable(2) {
+        return;
+    }
+    let mut cfg = tp_config(2);
+    cfg.max_num_seqs = 1;
+    cfg.prefix_state_slots = Some(2);
+    let rig = rig(cfg);
+    let (cold, cold_work) = measured_request(&rig, 1, "a");
+    let (warm, warm_work) = measured_request(&rig, 2, "a");
+    assert_eq!(cold, warm);
+    assert_eq!((cold_work, warm_work), (42, 10));
+    if sampling_supported() {
+        rig.commands.send(sampled_request(3, 42, 40, 6)).unwrap();
+        let first = collect(&rig, 1).0.remove(&3).unwrap().0;
+        rig.commands.send(sampled_request(4, 99, 40, 6)).unwrap();
+        let other = collect(&rig, 1).0.remove(&4).unwrap().0;
+        rig.commands.send(sampled_request(5, 42, 40, 6)).unwrap();
+        let replay = collect(&rig, 1).0.remove(&5).unwrap().0;
+        assert_eq!(first, replay);
+        assert_ne!(first, other);
+    }
+    shutdown(rig);
+}
+
+/// The same tp=2 engine twice yields the same tokens: the ranks' collectives
+/// and the leader's report leave nothing to timing.
+#[test]
+fn tensor_parallel_engine_is_repeatable() {
+    if !tp_runnable(2) {
+        return;
+    }
+    let run = || {
+        let rig = rig(tp_config(2));
+        submit(&rig, 1, 23, 8, &[]);
+        submit(&rig, 2, 3, 8, &[]);
+        let done = collect(&rig, 2).0;
+        shutdown(rig);
+        (done[&1].0.clone(), done[&2].0.clone())
+    };
+    assert_eq!(run(), run());
+}
+
+#[test]
+fn tensor_parallel_bring_up_errors_stop_every_rank() {
+    if !tp_runnable(2) {
+        return;
+    }
+    let spawn = |cfg| {
+        let (_commands, commands_rx) = mpsc::channel();
+        let (events_tx, _events) = mpsc::channel();
+        EngineCore::spawn(cfg, commands_rx, events_tx).err().expect("bring-up must fail")
+    };
+    // The fixture's 4 attention heads do not divide over 3 ranks.
+    if tp_runnable(3) {
+        let e = spawn(tp_config(3));
+        assert!(e.0.contains("cannot be split over 3 ranks"), "{e}");
+    }
+    // More ranks than devices.
+    let e = spawn(tp_config(64));
+    assert!(e.0.contains("one device per rank"), "{e}");
+    // A phase every rank fails after the group formed.
+    let mut cfg = tp_config(2);
+    cfg.max_num_batched_tokens = 8;
+    let e = spawn(cfg);
+    assert!(e.0.contains("alignment"), "{e}");
+}
+
+/// Commands closed while ranks are idle: every rank shuts down and joins.
+#[test]
+fn tensor_parallel_engine_joins_every_rank_on_disconnect() {
+    if !tp_runnable(2) {
+        return;
+    }
+    let Rig { commands, events, engine } = rig(tp_config(2));
+    submit_raw(&commands, 1, 8);
+    loop {
+        if let SchedulerEvent::Token { .. } = events.recv_timeout(Duration::from_secs(120)).unwrap() {
+            break;
+        }
+    }
+    drop(commands);
+    engine.join().unwrap();
+}
+
+fn submit_raw(commands: &Sender<SchedulerCommand>, id: u64, prompt_len: usize) {
+    let sampling = Arc::new(SamplingParams { temperature: 0.0, top_p: 1.0, seed: 0, stop_token_ids: Arc::from([]), logprobs: None });
+    commands
+        .send(SchedulerCommand::Submit(GenerationRequest {
+            request_id: RequestId(id),
+            namespace: CacheNamespace("raw".into()),
+            prompt: PromptInput::Ready((1..=prompt_len as u32).collect()),
+            max_new_tokens: 1_000,
+            sampling,
+        }))
+        .unwrap();
 }
