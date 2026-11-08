@@ -219,7 +219,7 @@ mod tests {
         crate::testutil::upload_bf16(&ctx, &*stream, kn.ptr(), &ones);
         crate::testutil::upload_i32(&ctx, &*stream, pos.ptr(), &(0..T as i32).collect::<Vec<_>>());
 
-        let cx = Ctx { exec: &exec, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
+        let cx = Ctx { exec: &exec, aux: None, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
         // Partial rotary: only the first half of each head is rotated.
         let rope = RopeParams { rotary_dim: (HD as usize) / 2, rope_theta: 1e4, rope_scale: 1.0, interleave: false };
 

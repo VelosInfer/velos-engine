@@ -47,7 +47,7 @@ use velos_infer::weights::store_random;
 const T: usize = 4;
 
 /// Op groups the forward needs.
-const REQUIRED: [OpGroup; 8] = [
+const REQUIRED: [OpGroup; 9] = [
     OpGroup::Norm,
     OpGroup::Matmul,
     OpGroup::Attention,
@@ -56,6 +56,7 @@ const REQUIRED: [OpGroup; 8] = [
     OpGroup::Quant,
     OpGroup::Elementwise,
     OpGroup::LinearAttention,
+    OpGroup::Moe,
 ];
 
 #[test]
@@ -306,7 +307,7 @@ fn forward(
     positions: TensorRef<'_>,
     input: Option<&[u8]>,
 ) -> Result<Vec<f32>> {
-    let cx = Ctx { exec, spec: r.at.spec, comm: r.comm.as_deref(), capabilities: r.ctx.capabilities() };
+    let cx = Ctx { exec, aux: None, spec: r.at.spec, comm: r.comm.as_deref(), capabilities: r.ctx.capabilities() };
 
     let hidden = frame.tensor(DType::Bf16, &[T, d.hidden]);
     if let Some(bytes) = input {

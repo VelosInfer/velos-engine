@@ -19,6 +19,10 @@ use super::ParallelSpec;
 pub struct Ctx<'c> {
     /// The per-stream op surface every module issues through.
     pub exec: &'c Executor,
+    /// A second stream's executor sharing `exec`'s hooks
+    /// ([`Executor::fork`]), for work a module overlaps with its main stream —
+    /// the MoE shared expert, as vLLM runs it. `None` keeps every op on `exec`.
+    pub aux: Option<&'c Executor>,
     /// Tensor/expert parallel layout — drives local shard sizes and where
     /// collectives are inserted.
     pub spec: ParallelSpec,

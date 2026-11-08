@@ -578,7 +578,7 @@ mod tests {
             let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
             {
                 let frame = counting.frame();
-                let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+                let cx = Ctx { exec: &exec, aux: None, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing of the GDN layer");
             }
             (counting.high_water(), counting.pinned_high_water())
@@ -590,7 +590,7 @@ mod tests {
         let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
         {
             let frame = arena.frame();
-            let cx = Ctx { exec: &exec, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+            let cx = Ctx { exec: &exec, aux: None, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
             forward(&frame, &cx).expect("GDN layer runs end-to-end");
         }
         assert_eq!(arena.high_water(), bytes, "[rank {rank}] the real run's peak matches the dry run");
@@ -609,7 +609,7 @@ mod tests {
             "rms_norm_gated",
         ];
         if with_mlp {
-            expected.extend(["copy_d2d", "silu_and_mul", "sigmoid_and_mul"]);
+            expected.extend(["moe_topk_softmax", "moe_permute", "grouped_gemm", "silu_and_mul", "moe_unpermute"]);
         }
         if spec.tp > 1 {
             expected.push("all_reduce");
@@ -617,7 +617,8 @@ mod tests {
         for op in expected {
             assert!(ops.contains(&op), "[rank {rank}] layer issued `{op}`: {ops:?}");
         }
-        // Fused qkvz and out_proj; the MoE's bf16 router and experts use float `gemm`.
+        // Fused qkvz and out_proj; the MoE's bf16 router uses float `gemm`, its
+        // experts `grouped_gemm`.
         let fp8_gemms = ops.iter().filter(|&&o| o == "quant_gemm").count();
         assert_eq!(fp8_gemms, 2, "[rank {rank}] FP8 GEMMs: {ops:?}");
         // The pipeline order: conv before the scan, the scan before its norm.
@@ -974,7 +975,7 @@ mod tests {
             let (bytes, pinned) = {
                 let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
                 let frame = counting.frame();
-                let cx = Ctx { exec: &exec, spec, comm: None, capabilities: ctx.capabilities() };
+                let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing");
                 drop(frame);
                 (counting.high_water(), counting.pinned_high_water())
@@ -982,7 +983,7 @@ mod tests {
             exec.set_sizing(false);
             let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
             let frame = arena.frame();
-            let cx = Ctx { exec: &exec, spec, comm: None, capabilities: ctx.capabilities() };
+            let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: ctx.capabilities() };
             got.extend(forward(&frame, &cx).expect("GDN layer runs").expect("real pass downloads"));
         }
         {

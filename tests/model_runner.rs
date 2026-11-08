@@ -60,6 +60,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
         OpGroup::Transform,
         OpGroup::LinearAttention,
         OpGroup::Elementwise,
+        OpGroup::Moe,
     ] {
         if !ctx.capabilities().op_groups.contains(&group) {
             eprintln!("backend missing {group:?}; skipping runner test");
@@ -231,8 +232,19 @@ fn all_layers_prefill_decode_and_mixed_batch() {
         let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
         runner.sync().unwrap();
         assert!(in_vocab(&out.sampled[1]), "sampled {:?}", out.sampled);
-        assert_eq!(out.sampled[0], Some(first[0]), "greedy row beside a tempered one");
-        assert_eq!(out.sampled[2], Some(first[0]), "greedy row after a tempered one");
+        // Each greedy row takes a maximal token, and the single-row greedy token
+        // is among them. On tied maxima the sampler picks any of them, so the
+        // ids themselves need not equal `first[0]`.
+        for (row, what) in [(0, "beside"), (2, "after")] {
+            let lp = out.logprobs[row].as_ref().unwrap();
+            assert_eq!(lp.logprob, lp.top[0].1, "greedy row {what} a tempered one takes a maximal token");
+            assert!(
+                lp.top.iter().any(|&(id, l)| id == first[0] && l == lp.logprob),
+                "greedy row {what} a tempered one: {} is among its maximal tokens {:?}",
+                first[0],
+                lp.top
+            );
+        }
         for t in &mut tables {
             kv.release_tokens_page(t);
         }
