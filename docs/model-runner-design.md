@@ -35,8 +35,11 @@ runner 对需要采样的序列在最后一行执行 final norm、lm head 与采
 
 当前接口见 [`src/runner/mod.rs`](../src/runner/mod.rs)，权重来源与服务装配见
 [`src/engine/`](../src/engine/)。本文后续章节保留目标架构与对比，其中 `PreparedStep`、
-`StepHandle`、`CacheLease` 等仍为目标类型。Engine 当前只接受 `tp=1, ep=1, rank=0`；
-runner 的 TP 接口不等于多 rank Engine 已经实现。
+`StepHandle`、`CacheLease` 等仍为目标类型。Engine 支持张量并行（`tp >= 1, ep = 1`）：
+同一进程内每个 rank 一个线程、一张设备，各自持有 scheduler / KV cache / runner 的完整副本。
+rank 0 持有真实命令通道，把每次取命令的结果和每步的执行报告转发给其余 rank，
+各 rank 因而做出相同的调度并提交相同的 token（见 [`src/engine/tp.rs`](../src/engine/tp.rs)）。
+EP 和跨进程多 rank 尚未实现。
 
 ## 阅读导航
 

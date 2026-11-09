@@ -5,6 +5,9 @@
 //! The runner returns once its step has drained, so `launch` runs the step
 //! and `wait` only hands the report over. Each launch reads the latest page
 //! tables, including Append pages deduplicated after the previous step.
+//!
+//! Under tensor parallelism every rank's worker runs the same step; the
+//! leader's report is the one every rank commits (see [`super::tp`]).
 
 use std::collections::HashSet;
 use hal_api::error::KernelError;
@@ -18,18 +21,44 @@ use crate::scheduler::worker::{
 };
 
 use super::context_cache::SharedKv;
+use super::tp::Peers;
 
 pub(crate) struct RunnerWorker<'w> {
     runner: ModelRunner<'w>,
     kv: SharedKv,
+    peers: Peers,
 }
 
 /// A finished step's report, handed out by `wait`.
 struct Done(InterfaceResult<ExecutionReport>);
 
 impl<'w> RunnerWorker<'w> {
-    pub fn new(runner: ModelRunner<'w>, kv: SharedKv) -> Self {
-        Self { runner, kv }
+    pub fn new(runner: ModelRunner<'w>, kv: SharedKv, peers: Peers) -> Self {
+        Self { runner, kv, peers }
+    }
+
+    /// Makes `own` (this rank's outcome) the one every rank commits: the
+    /// leader hands it to the followers, a follower swaps it for the leader's.
+    fn agree(&self, own: InterfaceResult<ExecutionReport>) -> InterfaceResult<ExecutionReport> {
+        match &self.peers {
+            Peers::Leader(followers) => {
+                for f in followers {
+                    let _ = f.send(own.as_ref().map(Clone::clone).map_err(ToString::to_string));
+                }
+                own
+            }
+            Peers::Follower(leader) => {
+                let leader = leader.recv().map_err(|_| "tp leader is gone")?;
+                // This rank's own failure stands: its cache may be unusable.
+                let own = own?;
+                let leader = leader.map_err(|e| format!("tp leader: {e}"))?;
+                let tokens = |r: &ExecutionReport| r.results.iter().map(|r| r.accepted_tokens.clone()).collect::<Vec<_>>();
+                if tokens(&own) != tokens(&leader) {
+                    tracing::warn!(own = ?tokens(&own), leader = ?tokens(&leader), "tp follower drew other tokens than the leader; using the leader's");
+                }
+                Ok(leader)
+            }
+        }
     }
 }
 
@@ -111,7 +140,7 @@ impl WorkerExecutor for RunnerWorker<'_> {
             self.kv.borrow_mut().poisoned = true;
         }
         let result = executed.map_err(Into::into).and_then(|out| report(batch, out));
-        Ok(Box::new(Done(result)))
+        Ok(Box::new(Done(self.agree(result))))
     }
 
     fn wait(&mut self, inflight: InFlight) -> InterfaceResult<ExecutionReport> {

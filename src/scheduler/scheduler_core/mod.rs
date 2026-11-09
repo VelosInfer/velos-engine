@@ -17,7 +17,7 @@ mod step;
 
 use std::{
     num::NonZeroUsize,
-    sync::mpsc::{Receiver, Sender},
+    sync::mpsc::{Receiver, RecvError, Sender, TryRecvError},
     time::Duration,
 };
 
@@ -204,13 +204,42 @@ impl<'runtime> SchedulerCore<'runtime> {
     /// 返回 Err 前尽力 release 全部活跃请求，并为清理成功者发送 `Finished { Failed }`。
     pub fn run(
         &mut self,
-        commands: Receiver<SchedulerCommand>,
+        mut commands: Receiver<SchedulerCommand>,
         events: Sender<SchedulerEvent>,
     ) -> InterfaceResult<()> {
-        let result = self.run_loop(&commands, &events);
+        self.run_from(&mut commands, events)
+    }
+
+    /// 同 [`run`](Self::run)，命令取自任意 [`CommandSource`]。
+    pub fn run_from(
+        &mut self,
+        commands: &mut dyn CommandSource,
+        events: Sender<SchedulerEvent>,
+    ) -> InterfaceResult<()> {
+        let result = self.run_loop(commands, &events);
         if let Err(e) = &result {
             self.fail_all(&events, &e.to_string());
         }
         result
+    }
+}
+
+/// 主循环读取命令的来源，语义同 [`Receiver`] 的 `try_recv` / `recv`。
+///
+/// 循环只在批次边界取命令，且取法（先非阻塞取尽，空闲时阻塞取一条）只由
+/// Core 状态决定。因此两个状态相同的 Core 按同一结果序列取命令，就会做出
+/// 相同的调度——张量并行的各 rank 由此保持一致。
+pub trait CommandSource {
+    fn try_recv(&mut self) -> Result<SchedulerCommand, TryRecvError>;
+    fn recv(&mut self) -> Result<SchedulerCommand, RecvError>;
+}
+
+impl CommandSource for Receiver<SchedulerCommand> {
+    fn try_recv(&mut self) -> Result<SchedulerCommand, TryRecvError> {
+        Receiver::try_recv(self)
+    }
+
+    fn recv(&mut self) -> Result<SchedulerCommand, RecvError> {
+        Receiver::recv(self)
     }
 }
