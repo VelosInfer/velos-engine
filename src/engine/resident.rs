@@ -17,7 +17,10 @@ use crate::weight_daemon::{attach, WeightSlab};
 use crate::weights::{store_random, WeightLookup, WeightResult};
 use crate::weights::components::Placement;
 
-/// Seed for the standalone random weights — fixed so a run repeats.
+/// Seed for the standalone random weights — fixed so a run repeats. Each
+/// rank offsets it by its index: with one seed, every tensor-parallel rank
+/// would hold the same shard, so the gathered logits would repeat every
+/// `V/tp` entries and tie exactly.
 const RANDOM_SEED: u64 = 0x5eed;
 
 /// Loads rank `at`'s weights on `ctx`'s device. `weights_dir` present →
@@ -36,7 +39,8 @@ pub(crate) fn load(
         None => {
             let layout = family.get_weights_meta(&at)?;
             let mut slab = WeightSlab::allocate_for_weights(ctx, &layout)?;
-            store_random(&layout, &mut slab, RANDOM_SEED)?;
+            let rank = at.ep_rank * at.spec.tp as usize + at.tp_rank;
+            store_random(&layout, &mut slab, RANDOM_SEED.wrapping_add(rank as u64))?;
             slab.finish_loading();
             family.check_weight_meta(&at, &slab)?;
             Ok(Box::new(slab))
