@@ -24,6 +24,7 @@ use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
 use hal_api::memory::{Allocation, MemoryKind, Workspace};
+use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
 use hal_api::shape::{Layout, MAX_RANK, Shape};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorMut, TensorRef};
 
@@ -73,6 +74,107 @@ impl Tensor<'_> {
         let out = TensorMut { ptr: self.ptr, desc: self.desc, device: self.device, lifetime: PhantomData };
         let input = TensorRef { ptr: self.ptr, desc: self.desc, device: self.device, lifetime: PhantomData };
         (out, input)
+    }
+}
+
+/// A quantized tensor placed in an arena: the packed payload and the block scales
+/// as two arena tensors, plus the format metadata `hal_api` needs to read them.
+/// Convert to `hal_api` views to feed kernels, like [`Tensor`].
+#[derive(Debug)]
+pub struct QuantTensor<'a> {
+    packed: Tensor<'a>,
+    scales: Tensor<'a>,
+    scheme: QuantScheme,
+    pack: PackFormat,
+    scale_layout: ScaleLayout,
+    logical_shape: Shape,
+}
+
+impl QuantTensor<'_> {
+    /// Read-only view for an operand.
+    pub fn as_ref(&self) -> QuantizedTensorRef<'_> {
+        QuantizedTensorRef {
+            packed: self.packed.as_ref(),
+            scales: self.scales.as_ref(),
+            zero_points: None,
+            group_bias: None,
+            scheme: self.scheme,
+            pack: self.pack,
+            scale_layout: self.scale_layout,
+            logical_shape: self.logical_shape,
+        }
+    }
+    /// Writable view for the destination of a quantize op. Exclusive by `&mut self`.
+    pub fn as_mut(&mut self) -> QuantizedTensorMut<'_> {
+        QuantizedTensorMut {
+            packed: self.packed.as_mut(),
+            scales: self.scales.as_mut(),
+            zero_points: None,
+            scheme: self.scheme,
+            pack: self.pack,
+            scale_layout: self.scale_layout,
+            logical_shape: self.logical_shape,
+        }
+    }
+    /// Logical (dequantized) extents.
+    pub fn logical_shape(&self) -> &Shape {
+        &self.logical_shape
+    }
+    /// Device the bytes live on.
+    pub fn device(&self) -> DeviceId {
+        self.packed.device
+    }
+}
+
+/// Either kind of arena tensor, for code that holds both without caring which.
+/// Kernels still take the concrete views: match to reach them.
+#[derive(Debug)]
+pub enum AnyTensor<'a> {
+    Dense(Tensor<'a>),
+    Quant(QuantTensor<'a>),
+}
+
+impl AnyTensor<'_> {
+    /// Extents of the values the tensor represents: the shape itself for a dense
+    /// tensor, the dequantized extents for a quantized one.
+    pub fn logical_shape(&self) -> &Shape {
+        match self {
+            AnyTensor::Dense(t) => &t.desc.shape,
+            AnyTensor::Quant(q) => q.logical_shape(),
+        }
+    }
+    /// Device the bytes live on.
+    pub fn device(&self) -> DeviceId {
+        match self {
+            AnyTensor::Dense(t) => t.device(),
+            AnyTensor::Quant(q) => q.device(),
+        }
+    }
+    /// The dense tensor, if this is one.
+    pub fn as_dense(&self) -> Option<&Tensor<'_>> {
+        match self {
+            AnyTensor::Dense(t) => Some(t),
+            AnyTensor::Quant(_) => None,
+        }
+    }
+    /// The quantized tensor, if this is one.
+    pub fn as_quant(&self) -> Option<&QuantTensor<'_>> {
+        match self {
+            AnyTensor::Quant(q) => Some(q),
+            AnyTensor::Dense(_) => None,
+        }
+    }
+}
+
+impl<'a> From<Tensor<'a>> for AnyTensor<'a> {
+    fn from(t: Tensor<'a>) -> Self {
+        AnyTensor::Dense(t)
+    }
+}
+
+impl<'a> From<QuantTensor<'a>> for AnyTensor<'a> {
+    fn from(q: QuantTensor<'a>) -> Self {
+        AnyTensor::Quant(q)
     }
 }
 
@@ -309,6 +411,29 @@ impl Frame<'_> {
         let s = &other.desc.shape;
         self.tensor(other.desc.dtype, &s.dims[..s.rank as usize])
     }
+
+    /// Allocates a quantized tensor with dequantized extents `logical_shape`: the
+    /// packed payload and its block scales, the latter sized for `scale_layout`.
+    ///
+    /// Only FP8 E4M3 with `Block` granularity over a 2-D shape is supported so
+    /// far; anything else panics.
+    pub fn quant_tensor(
+        &self,
+        scheme: QuantScheme,
+        pack: PackFormat,
+        scale_layout: ScaleLayout,
+        logical_shape: &[usize],
+    ) -> QuantTensor<'_> {
+        let (dtype, num_scales) = match (scheme, logical_shape) {
+            (QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows, cols } }, &[m, k]) => {
+                (DType::F8E4M3, scale_layout.num_scales(m.div_ceil(rows), k.div_ceil(cols)))
+            }
+            _ => panic!("quant_tensor: unsupported scheme {scheme:?} for shape {logical_shape:?}"),
+        };
+        let packed = self.tensor(dtype, logical_shape);
+        let scales = self.tensor(DType::F32, &[num_scales]);
+        QuantTensor { packed, scales, scheme, pack, scale_layout, logical_shape: to_shape(logical_shape) }
+    }
 }
 
 impl Drop for Frame<'_> {
@@ -362,6 +487,53 @@ mod tests {
         let f = arena.frame();
         let c = f.tensor(DType::F32, &[4]);
         assert_eq!(c.ptr().byte_offset, 0); // reused from the base
+    }
+
+    #[test]
+    fn quant_tensor_sizes_scales_for_the_layout() {
+        let dev = DeviceId { kind: DeviceKind::Cpu, index: 0 };
+        let scheme = QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: 1, cols: 128 } };
+        // 3 tokens x 256 -> a 3 x 2 block grid.
+        let arena = DeviceArena::counting(dev, 256);
+        let f = arena.frame();
+        let q = f.quant_tensor(scheme, PackFormat::Linear, ScaleLayout::RowMajor, &[3, 256]);
+        let v = q.as_ref();
+        assert_eq!(v.packed.desc.dtype, DType::F8E4M3);
+        assert_eq!(v.scales.desc.shape.dims[0], 6);
+        assert_eq!(v.logical_shape.dims[..2], [3, 256]);
+        assert_eq!(arena.high_water(), 768 + 6 * 4);
+
+        // TMA-aligned: tokens padded 3 -> 4, so 2 x 4 scales.
+        let arena = DeviceArena::counting(dev, 256);
+        let f = arena.frame();
+        let q = f.quant_tensor(scheme, PackFormat::Linear, ScaleLayout::MnMajorTmaAligned, &[3, 256]);
+        assert_eq!(q.as_ref().scales.desc.shape.dims[0], 8);
+    }
+
+    #[test]
+    fn any_tensor_reports_logical_shape_and_variant() {
+        let dev = DeviceId { kind: DeviceKind::Cpu, index: 0 };
+        let scheme = QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: 1, cols: 128 } };
+        let arena = DeviceArena::counting(dev, 256);
+        let f = arena.frame();
+        let dense: AnyTensor = f.tensor(DType::F32, &[2, 5]).into();
+        let quant: AnyTensor = f.quant_tensor(scheme, PackFormat::Linear, ScaleLayout::RowMajor, &[3, 256]).into();
+        assert_eq!(dense.logical_shape().dims[..2], [2, 5]);
+        assert_eq!(quant.logical_shape().dims[..2], [3, 256]);
+        assert_eq!(dense.device(), dev);
+        assert_eq!(quant.device(), dev);
+        assert!(dense.as_dense().is_some() && dense.as_quant().is_none());
+        assert!(quant.as_quant().is_some() && quant.as_dense().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported scheme")]
+    fn quant_tensor_rejects_unsupported_schemes() {
+        let dev = DeviceId { kind: DeviceKind::Cpu, index: 0 };
+        let arena = DeviceArena::counting(dev, 256);
+        let f = arena.frame();
+        let scheme = QuantScheme::Int8 { granularity: QuantGranularity::PerTensor };
+        let _ = f.quant_tensor(scheme, PackFormat::Linear, ScaleLayout::RowMajor, &[3, 256]);
     }
 
     #[test]

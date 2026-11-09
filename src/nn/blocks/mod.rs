@@ -28,8 +28,7 @@ use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::Workspace;
 use hal_api::ops::collective::{Communicator, ReduceOp};
-use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
-use hal_api::shape::{Shape, MAX_RANK};
+use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
 use hal_api::tensor::TensorRef;
 use hal_api::{Capabilities, Executor};
 
@@ -217,32 +216,9 @@ pub(crate) fn linear<'f, 'a>(
                 op: "linear",
                 detail: format!("backend does not advertise a block-scale layout for {scheme:?}"),
             })?;
-            let kblocks = k.div_ceil(BLK);
-            let mut packed = frame.tensor(DType::F8E4M3, &[tokens, k]);
-            let mut scales = frame.tensor(DType::F32, &[layout.num_scales(tokens, kblocks)]);
-            exec.quantize(
-                QuantizedTensorMut {
-                    packed: packed.as_mut(),
-                    scales: scales.as_mut(),
-                    zero_points: None,
-                    scheme,
-                    pack: PackFormat::Linear,
-                    scale_layout: layout,
-                    logical_shape: shape(&[tokens, k]),
-                },
-                x,
-            )?;
-            let a = QuantizedTensorRef {
-                packed: packed.as_ref(),
-                scales: scales.as_ref(),
-                zero_points: None,
-                group_bias: None,
-                scheme,
-                pack: PackFormat::Linear,
-                scale_layout: layout,
-                logical_shape: shape(&[tokens, k]),
-            };
-            exec.quant_gemm(out.as_mut(), a, w)?;
+            let mut a = frame.quant_tensor(scheme, PackFormat::Linear, layout, &[tokens, k]);
+            exec.quantize(a.as_mut(), x)?;
+            exec.quant_gemm(out.as_mut(), a.as_ref(), w)?;
             Ok(out)
         }
     }
@@ -253,13 +229,6 @@ pub(crate) fn linear<'f, 'a>(
 /// `None` when the backend does not accept the scheme at all.
 fn scale_layout_for(caps: &Capabilities, scheme: QuantScheme) -> Option<ScaleLayout> {
     caps.quant_schemes.iter().find(|s| s.scheme == scheme).map(|s| s.scale_layout)
-}
-
-/// Fixed-capacity `Shape` from extents.
-fn shape(dims: &[usize]) -> Shape {
-    let mut s = Shape { rank: dims.len() as u8, dims: [0; MAX_RANK] };
-    s.dims[..dims.len()].copy_from_slice(dims);
-    s
 }
 
 #[cfg(test)]
