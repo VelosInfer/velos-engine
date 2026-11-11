@@ -28,7 +28,8 @@ use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::Workspace;
 use hal_api::ops::collective::{Communicator, ReduceOp};
-use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
+use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
+use hal_api::shape::{Shape, MAX_RANK};
 use hal_api::tensor::TensorRef;
 use hal_api::{Capabilities, Executor};
 
@@ -194,7 +195,7 @@ pub(crate) fn linear<'f, 'a>(
     weight: Weight<'_>,
     caps: &Capabilities,
 ) -> Result<Tensor<'f>> {
-    let (tokens, k) = (x.desc.shape.dims[0], x.desc.shape.dims[1]);
+    let tokens = x.desc.shape.dims[0];
     match weight {
         Weight::Float(w) => {
             let n = w.desc.shape.dims[0];
@@ -205,23 +206,80 @@ pub(crate) fn linear<'f, 'a>(
         Weight::Fp8(w) => {
             let n = w.logical_shape.dims[0];
             let mut out = frame.tensor(x.desc.dtype, &[tokens, n]);
-            // Dynamic activation quantization (`activation_scheme = "dynamic"`):
-            // pack the float activation into FP8 e4m3 with per-token `1×128` block
-            // scales — the payload `quant_gemm` reads.
-            let scheme = QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: 1, cols: BLK } };
-            // The layout the backend's quantized GEMM reads, straight from what it
-            // advertises: `RowMajor` on the CPU reference, `MnMajorTmaAligned` on
-            // the DeepGEMM SM90 path (`sfa`).
-            let layout = scale_layout_for(caps, scheme).ok_or_else(|| KernelError::UnsupportedConfig {
-                op: "linear",
-                detail: format!("backend does not advertise a block-scale layout for {scheme:?}"),
-            })?;
-            let mut a = frame.quant_tensor(scheme, PackFormat::Linear, layout, &[tokens, k]);
-            exec.quantize(a.as_mut(), x)?;
+            let a = quantize_activation(exec, frame, x, caps, "linear")?;
             exec.quant_gemm(out.as_mut(), a.as_ref(), w)?;
             Ok(out)
         }
     }
+}
+
+/// A dynamically quantized activation: FP8 e4m3 `[m, k]` with per-token `1×BLK`
+/// block scales, in the layout the backend's quantized GEMMs read.
+pub(crate) struct QuantAct<'f> {
+    packed: Tensor<'f>,
+    scales: Tensor<'f>,
+    scheme: QuantScheme,
+    layout: ScaleLayout,
+    shape: Shape,
+}
+
+impl QuantAct<'_> {
+    /// The payload as a quantized GEMM operand.
+    pub(crate) fn as_ref(&self) -> QuantizedTensorRef<'_> {
+        QuantizedTensorRef {
+            packed: self.packed.as_ref(),
+            scales: self.scales.as_ref(),
+            zero_points: None,
+            group_bias: None,
+            scheme: self.scheme,
+            pack: PackFormat::Linear,
+            scale_layout: self.layout,
+            logical_shape: self.shape,
+        }
+    }
+}
+
+/// Dynamic activation quantization (`activation_scheme = "dynamic"`): packs the
+/// float `x` (`[m, k]`) into FP8 e4m3 with per-token `1×BLK` block scales, the
+/// payload `quant_gemm` and the grouped FP8 GEMM read. The scale layout is the
+/// one the backend advertises (`caps`): `RowMajor` on the CPU reference,
+/// `MnMajorTmaAligned` on the DeepGEMM SM90 path (`sfa`). `op` names the caller
+/// in the error when the backend takes no such scheme.
+pub(crate) fn quantize_activation<'f>(
+    exec: &Executor,
+    frame: &'f Frame<'_>,
+    x: TensorRef<'_>,
+    caps: &Capabilities,
+    op: &'static str,
+) -> Result<QuantAct<'f>> {
+    let (m, k) = (x.desc.shape.dims[0], x.desc.shape.dims[1]);
+    let scheme = QuantScheme::Fp8E4M3 { granularity: QuantGranularity::Block { rows: 1, cols: BLK } };
+    let layout = scale_layout_for(caps, scheme).ok_or_else(|| KernelError::UnsupportedConfig {
+        op,
+        detail: format!("backend does not advertise a block-scale layout for {scheme:?}"),
+    })?;
+    let mut packed = frame.tensor(DType::F8E4M3, &[m, k]);
+    let mut scales = frame.tensor(DType::F32, &[layout.num_scales(m, k.div_ceil(BLK))]);
+    exec.quantize(
+        QuantizedTensorMut {
+            packed: packed.as_mut(),
+            scales: scales.as_mut(),
+            zero_points: None,
+            scheme,
+            pack: PackFormat::Linear,
+            scale_layout: layout,
+            logical_shape: shape(&[m, k]),
+        },
+        x,
+    )?;
+    Ok(QuantAct { packed, scales, scheme, layout, shape: shape(&[m, k]) })
+}
+
+/// A device scratch region of `bytes` bytes carved from `frame`, for an op that
+/// takes its temporaries as a [`Workspace`].
+pub(crate) fn scratch<'f>(frame: &'f Frame<'_>, bytes: usize) -> Workspace<'f> {
+    let region = frame.tensor(DType::U8, &[bytes.max(1)]);
+    Workspace { ptr: region.ptr(), size: bytes, lifetime: core::marker::PhantomData }
 }
 
 /// The block-scale layout the backend advertises for `scheme` — what a producer
@@ -229,6 +287,13 @@ pub(crate) fn linear<'f, 'a>(
 /// `None` when the backend does not accept the scheme at all.
 fn scale_layout_for(caps: &Capabilities, scheme: QuantScheme) -> Option<ScaleLayout> {
     caps.quant_schemes.iter().find(|s| s.scheme == scheme).map(|s| s.scale_layout)
+}
+
+/// Fixed-capacity `Shape` from extents.
+fn shape(dims: &[usize]) -> Shape {
+    let mut s = Shape { rank: dims.len() as u8, dims: [0; MAX_RANK] };
+    s.dims[..dims.len()].copy_from_slice(dims);
+    s
 }
 
 #[cfg(test)]

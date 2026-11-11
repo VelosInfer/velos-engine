@@ -1,5 +1,5 @@
 //! Qwen3.5 model assembly from resident weights. Linear and full attention
-//! run their mixers; the MLP is the host-routed sparse MoE ([`MlpModule`]).
+//! run their mixers; the MLP is the sparse MoE ([`MlpModule`]), routed on the device.
 
 use crate::config::{DecoderConfig, qwen3_5::LinearAttentionConfig};
 use crate::nn::blocks::{

@@ -36,6 +36,7 @@ fn runnable() -> bool {
         OpGroup::Transform,
         OpGroup::LinearAttention,
         OpGroup::Elementwise,
+        OpGroup::Moe,
     ];
     let ok = ctx.virtual_memory().is_some() && groups.iter().all(|g| ctx.capabilities().op_groups.contains(g));
     if !ok {
