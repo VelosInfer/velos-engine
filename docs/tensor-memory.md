@@ -64,7 +64,7 @@ impl DeviceArena {
 - **释放两级**：`Frame` drop → rewind（批量）；`DeviceArena` drop → `deallocate`（整块）。**不做单 tensor free**（arena 的取舍）。
 
 当前 runner 使用 `frame_on(stream)` 绑定实际执行 stream，通过 `Frame::pinned_scratch`
-统一持有 metadata、采样和 MoE 的 host staging。helper 返回的 `Staging` 只是借用视图，
+统一持有 metadata 与采样的 host staging。helper 返回的 `Staging` 只是借用视图，
 提前报错不会释放已入队复制使用的内存。`Frame::finish(self)` 消费 frame 并等待完成，
 未显式 finish 的退出路径由 Drop 完成等待；同步失败会隔离 staging 和 arena backing，
 禁止复用。Engine 同时保留对应 KV 和权重，停止该执行实例。

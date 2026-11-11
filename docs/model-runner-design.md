@@ -23,10 +23,13 @@ Qwen 的私有配置无需重新放回公共 `ModelConfig`。
 
 `execute_with_hidden` 支持显式传入 `[new_tokens, hidden]` activation bytes，用于前四层的实际
 权重验证；模型带 `Head` 时，`execute` 从 token id 做 embedding。Qwen3.5 的 input、post-attention、Q/K
-norm 使用 `1 + weight` 的 Gemma RMSNorm 约定。MLP 子层现在是稀疏 MoE（host 端路由 + 逐专家 GEMM），
-runner 对需要采样的序列在最后一行执行 final norm、lm head 与采样（本段 MLP、embedding 与采样的描述已按
-2026-11-03 的代码更新）。下面的四层验证使用显式 hidden，不等于端到端文本生成；全量检查点的端到端生成由
-`tests/model_runner.rs` 覆盖。
+norm 使用 `1 + weight` 的 Gemma RMSNorm 约定。MLP 子层是稀疏 MoE，按 vLLM 0.27.1 在 Hopper 上的做法在设备上
+完成，不读回数据：router 与 shared expert 走 cuBLAS；bf16 专家走 vLLM 的 CUTLASS MoE 流程（`moe_permute` →
+CUTLASS 分组 GEMM → `silu_and_mul` → 分组 GEMM → `moe_unpermute`），FP8 专家走 vLLM 的 DeepGEMM 流程（128 行
+对齐的 permute → 逐 token 量化 → DeepGEMM contiguous 分组 GEMM）；不超过 256 token 时 shared expert 在第二条
+stream 上与路由专家并行。runner 对需要采样的序列在最后一行执行 final norm、lm head 与采样（本段
+embedding 与采样的描述已按 2026-11-03 的代码更新，MoE 按 2026-11-08）。下面的四层验证使用显式 hidden，
+不等于端到端文本生成；全量检查点的端到端生成由 `tests/model_runner.rs` 覆盖。
 
 集成检查涵盖三层 GDN 的 prefill/decode、单层 paged attention、跨页混合 batch，
 并比较“一次 prefill 五个 token”和“prefill 四个 token 后 decode 一个 token”的 recurrent state。
@@ -79,7 +82,7 @@ Scheduler allocate_tokens_page
 | P0 | cache lifetime | `KvBinding` 保存 `'static` cache view，实际依赖 manager/pool 地址一直不变 | cache 重建、扩容和 runner 生命周期之间没有类型级保证 |
 | P0 | pool 选择 | 通过 family 找第一个 append/rolling pool；当前 Qwen 混合模型可运行 | 多个同 family pool、异构 attention shape 和多个 cache group 尚未显式建模 |
 | P1 | 执行性能 | `execute` 同步完成；请求级 RNG 暂以逐行 sampling kernel 实现 | 尚无异步执行重叠，随机采样每请求增加一次 kernel launch |
-| P1 | 数据搬运 | logits 与 MoE 路由仍经过 host，未缓存 sizing 结果 | 需要后续设备侧处理与持久 buffer 优化 |
+| P1 | 数据搬运 | logits 仍经过 host，未缓存 sizing 结果 | 需要后续设备侧处理与持久 buffer 优化 |
 
 部分 wiring 路径仍使用 `assert!/expect`。`KvCacheManager::allocate_tokens_page` 已实现跨
 pool 失败时的增量回滚；runner 的 `Frame` 已统一持有 staging，普通错误路径先 drain 再释放，
@@ -162,7 +165,7 @@ sequenceDiagram
 
 - embedding、final norm、lm head 与采样已在 runner 内实现，但要求模型带 `Head`；不带 `Head` 的裸层栈输入零 hidden 且不能采样，`execute_with_hidden` 输入调用方准备的 activations；
 - 采样在 host 与设备间往返：temperature 为 0 时在 host 上取 argmax，其余请求把 logits 在 host 上转成 F32 再上传，由设备 softmax 与后端 sampling kernel 抽样；
-- MoE 路由在 host 上完成，需要读回 router logits 并同步，尚不支持 EP；
+- MoE 的 top-k 路由、按专家分组、分组专家 GEMM 与加权合并都在设备上，不读回 router logits；bf16 与 FP8（128×128 block scale）专家都支持，尚不支持 EP；
 - `KvBinding::new`、部分 `KvMeta`/layout 校验仍以 panic 表达 wiring 错误；
 - runner 通过 cache pool 的第一个 family 实例推断绑定关系；
 - `execute` 已经等待 stream 完成，尚未真正返回异步完成句柄。
@@ -186,7 +189,7 @@ temperature / top-p 变换的原始 logits，经稳定 log-softmax 计算；`Non
 
 `RunnerWorker::launch` 的预检错误直接返回；执行开始后的成功或错误放入
 `Done(InterfaceResult<ExecutionReport>)`，由 `wait` 交付。Frame 从第一次上传前就持有
-本步 staging，metadata、prefill plan、采样和 MoE helper 的提前失败不会提早释放 pinned
+本步 staging，metadata、prefill plan 与采样的提前失败不会提早释放 pinned
 内存；`finish` / Drop 在资源释放前完成 drain。同步失败时 `completion_known()` 为 false，
 arena、staging 和相关 KV / 权重被隔离保留，Engine 停止，不再复用该执行实例。
 

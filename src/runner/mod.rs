@@ -195,6 +195,9 @@ pub struct ModelRunner<'w> {
     /// The stream every launch and cache write of a step is ordered on.
     stream: Arc<dyn Stream>,
     exec: Executor,
+    /// A second stream for work a module overlaps with `stream` (the MoE shared
+    /// expert); each step forks `exec` onto it, events order the two.
+    aux_stream: Arc<dyn Stream>,
     spec: ParallelSpec,
     comm: Option<Arc<dyn Communicator>>,
     act: DType,
@@ -239,6 +242,7 @@ impl<'w> ModelRunner<'w> {
         }
         let stream = ctx.default_stream().clone();
         let exec = Executor::new(ctx.clone(), stream.clone());
+        let aux_stream = ctx.create_stream(stream.priority())?;
         let binding = KvBinding::new(model_cfg, kv, cfg.spec, cfg.act, ctx.device());
 
         // Every slot's slabs have the same sizes, so slot 0 tells the largest.
@@ -259,6 +263,7 @@ impl<'w> ModelRunner<'w> {
             ctx,
             stream,
             exec,
+            aux_stream,
             spec: cfg.spec,
             comm: cfg.comm,
             act: cfg.act,
@@ -440,7 +445,15 @@ impl<'w> ModelRunner<'w> {
         input: Option<&[u8]>,
     ) -> Result<Vec<SampleOutput>> {
         let exec = &self.exec;
-        let cx = Ctx { exec, spec: self.spec, comm: self.comm.as_deref(), capabilities: self.ctx.capabilities() };
+        // A fork per step, so it carries every hook registered so far.
+        let aux = exec.fork(self.aux_stream.clone());
+        let cx = Ctx {
+            exec,
+            aux: Some(&aux),
+            spec: self.spec,
+            comm: self.comm.as_deref(),
+            capabilities: self.ctx.capabilities(),
+        };
         let b = &self.binding;
         let head = self.model.head();
         if head.is_none() && !rows.sample_rows.is_empty() {

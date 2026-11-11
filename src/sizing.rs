@@ -115,6 +115,8 @@ mod tests {
             OpGroup::Position,
             OpGroup::Transform,
             OpGroup::Quant,
+            OpGroup::Elementwise,
+            OpGroup::Moe,
         ] {
             if !real.capabilities().op_groups.contains(&g) {
                 eprintln!("backend missing {g:?}; skipping");
@@ -152,7 +154,7 @@ mod tests {
             let counting = DeviceArena::counting(real.device(), real.allocator().preferred_alignment());
             {
                 let frame = counting.frame();
-                let cx = Ctx { exec: &exec, spec, comm: None, capabilities: real.capabilities() };
+                let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: real.capabilities() };
                 forward(&counting, &frame, &cx).unwrap();
             }
             (counting.high_water(), counting.pinned_high_water())
@@ -165,7 +167,7 @@ mod tests {
         let arena = DeviceArena::with_pinned(real.clone(), bytes, pinned).unwrap();
         {
             let frame = arena.frame();
-            let cx = Ctx { exec: &exec, spec, comm: None, capabilities: real.capabilities() };
+            let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: real.capabilities() };
             forward(&arena, &frame, &cx).expect("real run fits the measured capacity");
         }
         assert_eq!(arena.high_water(), bytes, "real run's peak matches the sizing measurement");
