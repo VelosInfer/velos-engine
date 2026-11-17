@@ -89,7 +89,9 @@ pub struct EngineConfig {
     /// Longest prompt + output; `None` → the model's limit, at most
     /// [`DEFAULT_MAX_MODEL_LEN`].
     pub max_model_len: Option<usize>,
-    /// Maximum resident requests and requests per batch.
+    /// Maximum resident requests and requests per batch. The default is vLLM's
+    /// for the API server on large GPUs; cache pools reserve address space for
+    /// it and map memory as sequences use it.
     pub max_num_seqs: usize,
     /// Token positions per batch.
     pub max_num_batched_tokens: usize,
@@ -109,7 +111,7 @@ impl EngineConfig {
             weights_dir: None,
             spec: ParallelSpec::single(),
             max_model_len: None,
-            max_num_seqs: 8,
+            max_num_seqs: 1024,
             max_num_batched_tokens: 8192,
             kv_cache_tokens: None,
             prefix_state_slots: None,
@@ -296,7 +298,7 @@ fn serve(
     let budget = Budget {
         total_tokens: cfg.max_num_batched_tokens,
         prefill_tokens: cfg.max_num_batched_tokens,
-        decode_tokens: cfg.max_num_seqs,
+        decode_tokens: cfg.max_num_batched_tokens,
         max_requests: cfg.max_num_seqs,
     };
     let core = SchedulerCore::new(
