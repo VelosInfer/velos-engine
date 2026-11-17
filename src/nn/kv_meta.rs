@@ -34,6 +34,9 @@ pub struct KvMeta<'f> {
     qo_host: Vec<i32>,
     /// `[batch+1]` page offsets, host copy — borrowed by the ragged.
     kvp_host: Vec<i32>,
+    /// `[batch]` valid slots of each request's last page, host copy — borrowed by
+    /// the ragged.
+    last_host: Vec<i32>,
     /// Device copies the kernel dereferences; frame-backed, kept alive here.
     qo_indptr: Tensor<'f>,
     page_indptr: Tensor<'f>,
@@ -86,6 +89,7 @@ impl<'f> KvMeta<'f> {
         Ok(Self {
             qo_host,
             kvp_host,
+            last_host: vec![tokens as i32],
             qo_indptr,
             page_indptr,
             page_indices,
@@ -155,6 +159,7 @@ impl<'f> KvMeta<'f> {
         Ok(Self {
             qo_host,
             kvp_host,
+            last_host: last,
             qo_indptr,
             page_indptr,
             page_indices,
@@ -176,6 +181,7 @@ impl<'f> KvMeta<'f> {
         PagedRagged {
             qo_indptr_host: &self.qo_host,
             kv_page_indptr_host: &self.kvp_host,
+            kv_last_page_len_host: &self.last_host,
             qo_indptr: self.qo_indptr.ptr(),
             page_indptr: self.page_indptr.ptr(),
             page_indices: self.page_indices.ptr(),

@@ -91,6 +91,7 @@ fn permute<'f>(
     let mut row_experts = with_experts.then(|| frame.tensor(DType::I32, &[rows]));
     let mut slot_rows = frame.tensor(DType::I32, &[tokens, k]);
     let mut gathered = frame.tensor(x.desc.dtype, &[rows, hidden]);
+    let ws = scratch(frame, exec.moe_permute_workspace_size(tokens, k, experts));
     exec.moe_permute(MoePermuteData {
         ids,
         layout,
@@ -99,7 +100,7 @@ fn permute<'f>(
         row_experts: row_experts.as_mut().map(|t| t.as_mut()),
         slot_rows: slot_rows.as_mut(),
         gather: Some((gathered.as_mut(), x)),
-    })?;
+    }, ws)?;
     Ok(Permuted { offsets, row_experts, slot_rows, rows: gathered })
 }
 

@@ -133,13 +133,19 @@ impl WorkerExecutor for RunnerWorker<'_> {
         }
         // A failed device synchronization surfaces as `DeviceLost`; the cache
         // state may then be mid-write, so it is not reused.
-        let executed = self.runner.execute(&StepBatch { seqs: &seqs });
-        drop(seqs);
+        // Short sequences (decode rows, short chunks) go ahead of long ones, so an
+        // attention backend can run the two groups as two contiguous launches. The
+        // sort is stable and only the runner sees it: `report` maps results back.
+        let mut order: Vec<usize> = (0..seqs.len()).collect();
+        order.sort_by_key(|&i| seqs[i].tokens.len());
+        let ordered: Vec<SeqStep> = order.iter().map(|&i| seqs[i]).collect();
+        let executed = self.runner.execute(&StepBatch { seqs: &ordered });
+        drop((ordered, seqs));
         drop(kv);
         if matches!(executed, Err(KernelError::DeviceLost { .. })) {
             self.kv.borrow_mut().poisoned = true;
         }
-        let result = executed.map_err(Into::into).and_then(|out| report(batch, out));
+        let result = executed.map_err(Into::into).and_then(|out| report(batch, &order, out));
         Ok(Box::new(Done(self.agree(result))))
     }
 
@@ -153,12 +159,15 @@ impl WorkerExecutor for RunnerWorker<'_> {
     fn release(&mut self, _request_id: RequestId) {}
 }
 
-fn report(batch: &ExecutionBatch<'_>, out: runner::StepOutput) -> InterfaceResult<ExecutionReport> {
+/// The report for `batch`, whose items the runner ran in `order` (`order[j]` is
+/// the batch index of the runner's `j`-th sequence); results come back in batch order.
+fn report(batch: &ExecutionBatch<'_>, order: &[usize], out: runner::StepOutput) -> InterfaceResult<ExecutionReport> {
     if out.sampled.len() != batch.items.len() || out.logprobs.len() != batch.items.len() {
         return Err("runner output length differs from the batch".into());
     }
-    let mut results = Vec::with_capacity(batch.items.len());
-    for ((item, sampled), logprobs) in batch.items.iter().zip(out.sampled).zip(out.logprobs) {
+    let mut results: Vec<Option<RequestExecutionResult>> = (0..batch.items.len()).map(|_| None).collect();
+    for ((&at, sampled), logprobs) in order.iter().zip(out.sampled).zip(out.logprobs) {
+        let item = &batch.items[at];
         if sampled.is_some() != item.sample.is_some() {
             return Err(format!(
                 "{:?}: runner sampling result does not match the request",
@@ -181,7 +190,7 @@ fn report(batch: &ExecutionBatch<'_>, out: runner::StepOutput) -> InterfaceResul
                 return Err(format!("{:?}: invalid runner logprobs", item.request_id).into());
             }
         }
-        results.push(RequestExecutionResult {
+        results[at] = Some(RequestExecutionResult {
             request_id: item.request_id,
             accepted_tokens: sampled.into_iter().collect(),
             logprobs: logprobs
@@ -195,5 +204,5 @@ fn report(batch: &ExecutionBatch<'_>, out: runner::StepOutput) -> InterfaceResul
             discarded: false,
         });
     }
-    Ok(ExecutionReport { results })
+    Ok(ExecutionReport { results: results.into_iter().flatten().collect() })
 }

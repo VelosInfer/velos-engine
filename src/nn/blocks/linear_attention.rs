@@ -20,7 +20,7 @@ use hal_api::ops::gated_delta::{
 use hal_api::shape::DimRange;
 use hal_api::tensor::{TensorMut, TensorRef};
 
-use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear, Weight};
+use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear, scratch, Weight};
 use crate::nn::{Ctx, Inputs, Module, ParallelSpec};
 use crate::tensor_mem::{Frame, Tensor};
 
@@ -305,7 +305,8 @@ impl Module for Qwen3GatedDeltaNet<'_> {
             };
             let mut opts = GatedDeltaPrefillOpts::default();
             opts.use_initial_state = true;
-            ctx.exec.gated_delta_prefill(&shape, &ragged, &data, state, &opts)?;
+            let ws = scratch(frame, ctx.exec.gated_delta_prefill_workspace_size(&shape, q.desc().dtype, tokens));
+            ctx.exec.gated_delta_prefill(&shape, &ragged, &data, state, &opts, ws)?;
         }
 
         // RMSNormGated per head, in place: `norm(core) · w · silu(z)`, with `z`
