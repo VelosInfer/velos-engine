@@ -60,7 +60,7 @@ fn loads_and_checks_the_real_four_layer_model_per_rank() {
         slab.finish_loading();
         assert_eq!(slab.resident_entries().len(), layout.len(), "every layout entry stored once");
         let expected: usize = layout.iter().map(|m| m.nbytes().next_multiple_of(WeightSlab::ALIGN)).sum();
-        assert_eq!(slab.slab_bytes(), expected, "the slab holds exactly the layout");
+        assert_eq!(slab.slab_bytes(), expected.next_multiple_of(WeightSlab::PAGE), "the slab holds the layout, rounded up to whole device pages");
 
         // ---- engine: the slab it was handed is this model's, at this rank.
         family.check_weight_meta(&at, &slab).unwrap();

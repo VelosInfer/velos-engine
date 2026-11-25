@@ -51,14 +51,21 @@ impl WeightSlab {
     pub const ALIGN: usize = 256;
     /// H2D transfer granularity, and the pinned bounce buffer's size.
     const CHUNK: usize = 16 << 20;
+    /// The slab's size is rounded up to this, the device page. A process that maps
+    /// the slab through CUDA IPC gets small GPU pages when the exported size is not
+    /// a whole number of 2 MiB pages, and the TLB then misses on most weight reads
+    /// of a decode step (about 20% slower decode on an H20).
+    pub const PAGE: usize = 2 << 20;
 
-    /// Allocates a slab that holds exactly `weight_meta` — this rank's
-    /// resident tensors, each on [`ALIGN`](Self::ALIGN) — on `ctx`'s device,
-    /// plus the transient load-phase buffers.
+    /// Allocates a slab that holds `weight_meta` — this rank's resident tensors,
+    /// each on [`ALIGN`](Self::ALIGN) — on `ctx`'s device, rounded up to a whole
+    /// number of [`PAGE`](Self::PAGE)s, plus the transient load-phase buffers.
     pub fn allocate_for_weights(ctx: Arc<dyn DeviceContext>, weight_meta: &[TensorMeta]) -> WeightResult<Self> {
         let size: usize = weight_meta.iter().map(|m| align_up(m.nbytes())).sum();
         let alloc = ctx.allocator();
-        let mem = alloc.allocate(size.max(1), Self::ALIGN, MemoryKind::Device).map_err(|e| WeightError(format!("slab: {e:?}")))?;
+        let mem = alloc
+            .allocate(size.max(1).next_multiple_of(Self::PAGE), Self::ALIGN, MemoryKind::Device)
+            .map_err(|e| WeightError(format!("slab: {e:?}")))?;
         let bounce = alloc.allocate(Self::CHUNK, 64, MemoryKind::HostPinned).map_err(|e| WeightError(format!("bounce: {e:?}")))?;
         let stream = ctx.default_stream().clone();
         let staging = Some(Staging { scratch: Vec::new(), bounce });
@@ -206,5 +213,42 @@ pub(super) fn device_tensor_ref<'a>(entry: &ManifestEntry, ptr: DevicePtr, devic
         desc: TensorDesc { dtype: entry.meta.dtype, shape, layout: Layout::Contiguous },
         device,
         lifetime: PhantomData,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hal_api::Registry;
+    use hal_api::dtype::DType;
+
+    use super::*;
+
+    fn meta(name: &str, dtype: DType, shape: &[usize]) -> TensorMeta {
+        TensorMeta { name: name.into(), dtype, shape: shape.to_vec() }
+    }
+
+    /// A process that opens the slab through IPC maps it with small GPU pages unless
+    /// its size is a whole number of device pages, so the allocation is rounded up
+    /// whatever the layout adds up to, and not past the next page.
+    #[test]
+    fn slab_is_a_whole_number_of_device_pages() {
+        crate::register();
+        let Ok(backend) = Registry::global().select_best() else { return };
+        let Some(&device) = backend.devices().unwrap_or_default().first() else { return };
+        let ctx = backend.open(device).unwrap();
+        let page = WeightSlab::PAGE;
+        // Each layout with the bytes it packs to (every tensor on `ALIGN`).
+        let cases = [
+            (vec![meta("a", DType::Bf16, &[3])], 256),
+            (vec![meta("a", DType::Bf16, &[3]), meta("b", DType::F32, &[1001])], 256 + 4096),
+            (vec![meta("a", DType::Bf16, &[page / 2])], page),
+            (vec![meta("a", DType::Bf16, &[page / 2 + 1])], page + 256),
+        ];
+        for (layout, packed) in cases {
+            let mut slab = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
+            slab.finish_loading();
+            assert_eq!(slab.slab_bytes(), packed.next_multiple_of(page), "a layout packing to {packed} bytes");
+            assert_eq!(slab.slab_bytes() % page, 0);
+        }
     }
 }
