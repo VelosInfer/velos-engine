@@ -16,6 +16,7 @@
 
 mod api;
 mod chat;
+mod engine;
 mod pipeline;
 #[cfg(test)]
 mod scheduler_stage;
@@ -27,11 +28,12 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 
 use crate::chat_template::ChatTemplate;
-use crate::engine::{EngineConfig, EngineCore};
 use crate::nn::ParallelSpec;
 use crate::scheduler::types::{CacheNamespace, TokenId};
 use crate::scheduler::{SchedulerCommand, SchedulerEvent};
 use crate::tokenizer::Tokenizer;
+
+pub use engine::{EngineConfig, EngineCore};
 
 use api::{AppState, ModelInfo};
 use pipeline::{Job, OutputStage, PromptStage, Routes};
@@ -52,8 +54,9 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// `vllm-server <model_dir> [--host H] [--port P] [--served-model-name N]
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
-/// [--kv-cache-tokens N] [--prefix-state-slots N]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
+/// [--prefix-state-slots N] [--decode-graphs]`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
     /// (optionally) `generation_config.json`.
@@ -79,7 +82,14 @@ pub struct ServerConfig {
     pub max_num_seqs: usize,
     pub max_num_batched_tokens: usize,
     pub kv_cache_tokens: Option<usize>,
+    /// `--gpu-memory-utilization`: the share of the memory free after the weights,
+    /// the arena and the graphs that the KV cache may map.
+    pub gpu_memory_utilization: f64,
+    /// `--kv-premap-fraction`: the share of the device mapped ahead in each KV pool.
+    pub kv_premap_fraction: f64,
     pub prefix_state_slots: Option<usize>,
+    /// `--decode-graphs`: replay recorded CUDA graphs for decode steps.
+    pub decode_graphs: bool,
 }
 
 impl ServerConfig {
@@ -91,11 +101,16 @@ impl ServerConfig {
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
         let mut prefix_state_slots = defaults.prefix_state_slots;
+        let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
+        let mut decode_graphs = defaults.decode_graphs;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
             let num = |v: String, flag: &str| v.parse().map_err(|_| ServerError(format!("{flag} expects a number, got `{v}`")));
             let size = |v: String, flag: &str| v.parse::<usize>().map_err(|_| ServerError(format!("{flag} expects a number, got `{v}`")));
+            let fraction = |v: String, flag: &str| {
+                v.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(|| ServerError(format!("{flag} expects a fraction like 0.9, got `{v}`")))
+            };
             match arg.as_str() {
                 "--host" => host = value("--host")?,
                 "--port" => {
@@ -114,6 +129,11 @@ impl ServerConfig {
                     max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
                 }
                 "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
+                "--gpu-memory-utilization" => {
+                    gpu_memory_utilization = fraction(value("--gpu-memory-utilization")?, "--gpu-memory-utilization")?
+                }
+                "--kv-premap-fraction" => kv_premap_fraction = fraction(value("--kv-premap-fraction")?, "--kv-premap-fraction")?,
+                "--decode-graphs" => decode_graphs = true,
                 "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
@@ -123,6 +143,12 @@ impl ServerConfig {
         let model_dir = model_dir.ok_or_else(|| ServerError("missing <model_dir>".into()))?;
         if tp == 0 || ep == 0 {
             return Err(ServerError("--tp and --ep must be >= 1".into()));
+        }
+        if !(gpu_memory_utilization > 0.0 && gpu_memory_utilization <= 1.0) {
+            return Err(ServerError("--gpu-memory-utilization must be in (0, 1]".into()));
+        }
+        if !(0.0..1.0).contains(&kv_premap_fraction) {
+            return Err(ServerError("--kv-premap-fraction must be in [0, 1)".into()));
         }
         Ok(Self {
             model_dir,
@@ -137,7 +163,10 @@ impl ServerConfig {
             max_num_seqs,
             max_num_batched_tokens,
             kv_cache_tokens,
+            gpu_memory_utilization,
+            kv_premap_fraction,
             prefix_state_slots,
+            decode_graphs,
         })
     }
 
@@ -151,7 +180,10 @@ impl ServerConfig {
             max_num_seqs: self.max_num_seqs,
             max_num_batched_tokens: self.max_num_batched_tokens,
             kv_cache_tokens: self.kv_cache_tokens,
+            gpu_memory_utilization: self.gpu_memory_utilization,
+            kv_premap_fraction: self.kv_premap_fraction,
             prefix_state_slots: self.prefix_state_slots,
+            decode_graphs: self.decode_graphs,
         }
     }
 }
@@ -622,11 +654,21 @@ mod tests {
     fn from_args_parses_flags() {
         let args = ["m", "--port", "9000", "--served-model-name", "q", "--api-key", "k"].into_iter().map(String::from);
         let cfg = ServerConfig::from_args(args).unwrap();
+        assert!(!cfg.decode_graphs && !cfg.engine().decode_graphs, "graphs are opt-in");
         assert_eq!((cfg.model_dir, cfg.host.as_str(), cfg.port), (PathBuf::from("m"), "127.0.0.1", 9000));
         assert_eq!((cfg.served_model_name.as_deref(), cfg.api_key.as_deref()), (Some("q"), Some("k")));
         assert!(!cfg.chat);
         assert_eq!((cfg.weights_dir, cfg.spec.tp, cfg.spec.ep), (None, 1, 1));
         assert!(ServerConfig::from_args(["m", "--chat"].into_iter().map(String::from)).unwrap().chat);
+        let graphs = ServerConfig::from_args(["m", "--decode-graphs"].into_iter().map(String::from)).unwrap();
+        assert!(graphs.decode_graphs && graphs.engine().decode_graphs);
+        // The KV cache may map 90% of what is free, and 2% of the device is mapped ahead per pool.
+        assert_eq!((cfg.gpu_memory_utilization, cfg.kv_premap_fraction), (0.9, 0.02));
+        let tuned = ServerConfig::from_args(["m", "--gpu-memory-utilization", "0.8", "--kv-premap-fraction", "0"].into_iter().map(String::from)).unwrap();
+        assert_eq!((tuned.engine().gpu_memory_utilization, tuned.engine().kv_premap_fraction), (0.8, 0.0));
+        for bad in [["--gpu-memory-utilization", "0"], ["--gpu-memory-utilization", "1.5"], ["--kv-premap-fraction", "1"], ["--kv-premap-fraction", "x"]] {
+            assert!(ServerConfig::from_args(["m", bad[0], bad[1]].into_iter().map(String::from)).is_err(), "{bad:?}");
+        }
         assert!(ServerConfig::from_args(["--port", "1"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--port", "x"].into_iter().map(String::from)).is_err());
     }

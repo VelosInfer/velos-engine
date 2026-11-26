@@ -16,12 +16,14 @@ mod model;
 mod module;
 mod parallel;
 mod prefill_plan;
+mod segment;
 mod stage;
 
 pub use batch::ForwardBatch;
 pub use kv_meta::KvMeta;
-pub use model::{Head, Model};
+pub use model::{Model, PostProcess};
 pub use module::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, LinearAttnInputs, LinearLayerState, Module};
 pub use parallel::ParallelSpec;
 pub use prefill_plan::PrefillPlan;
+pub use segment::{Eager, Enter, ExecuteType, OUT, Replay, run_segments};
 pub(crate) use stage::stage;

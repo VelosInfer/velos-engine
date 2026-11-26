@@ -1,7 +1,7 @@
 //! 默认策略：running 优先 + admission FCFS + chunked prefill（设计文档 §5）。
 
 use super::{BatchBuilder, Budget, ScheduleOutcome, SchedulingPolicy, WorkSelection};
-use crate::scheduler::{types::RequestId, worker::DecodeMode};
+use crate::scheduler::{types::RequestId, execution::DecodeMode};
 
 /// 默认调度策略，持有固定的每批 [`Budget`]；循环结构与 vLLM V1 `Scheduler.schedule` 相同。
 /// 以下顺序与停止规则都是本策略的选择，[`BatchBuilder`] 不强制：

@@ -17,6 +17,7 @@ use hal_api::ops::attention::{KvLayout, PagedRagged};
 use hal_api::Executor;
 use hal_api::dtype::DType;
 use hal_api::error::Result;
+use hal_api::tensor::DevicePtr;
 
 use crate::kv_cache::KvPageTable;
 use crate::nn::stage;
@@ -37,11 +38,13 @@ pub struct KvMeta<'f> {
     /// `[batch]` valid slots of each request's last page, host copy — borrowed by
     /// the ragged.
     last_host: Vec<i32>,
-    /// Device copies the kernel dereferences; frame-backed, kept alive here.
-    qo_indptr: Tensor<'f>,
-    page_indptr: Tensor<'f>,
-    page_indices: Tensor<'f>,
-    last_page_len: Tensor<'f>,
+    /// Device copies the kernel dereferences. Frame-backed (kept alive by
+    /// `_backing`) when this was built from tables, or views into a packed
+    /// step buffer (see [`Self::from_parts`]).
+    qo_indptr: DevicePtr,
+    page_indptr: DevicePtr,
+    page_indices: DevicePtr,
+    last_page_len: DevicePtr,
     page_size: u32,
     layout: KvLayout,
     /// Host-pinned buffers the device `indptr` / block-table copies were sourced
@@ -49,6 +52,8 @@ pub struct KvMeta<'f> {
     /// outlive them. These are views; the frame owns their allocations and
     /// drains its stream before releasing them, including on early errors.
     _staging: Vec<Staging<'f>>,
+    /// The frame tensors behind the device pointers, when there are any.
+    _backing: Vec<Tensor<'f>>,
 }
 
 impl<'f> KvMeta<'f> {
@@ -90,13 +95,14 @@ impl<'f> KvMeta<'f> {
             qo_host,
             kvp_host,
             last_host: vec![tokens as i32],
-            qo_indptr,
-            page_indptr,
-            page_indices,
-            last_page_len,
+            qo_indptr: qo_indptr.ptr(),
+            page_indptr: page_indptr.ptr(),
+            page_indices: page_indices.ptr(),
+            last_page_len: last_page_len.ptr(),
             page_size,
             layout: KvLayout::Nhd,
             _staging: vec![qo_pin, kvp_pin, pi_pin, lpl_pin],
+            _backing: vec![qo_indptr, page_indptr, page_indices, last_page_len],
         })
     }
 
@@ -160,14 +166,41 @@ impl<'f> KvMeta<'f> {
             qo_host,
             kvp_host,
             last_host: last,
+            qo_indptr: qo_indptr.ptr(),
+            page_indptr: page_indptr.ptr(),
+            page_indices: page_indices.ptr(),
+            last_page_len: last_page_len.ptr(),
+            page_size,
+            layout: KvLayout::Nhd,
+            _staging: vec![qo_pin, kvp_pin, pi_pin, lpl_pin],
+            _backing: vec![qo_indptr, page_indptr, page_indices, last_page_len],
+        })
+    }
+
+    /// Metadata whose device arrays already exist, as views into a packed step
+    /// buffer (see the runner's `StepMeta`). The host arrays are what the
+    /// scheduler partitions from; the device pointers are what the kernel reads.
+    /// Nothing is staged here, so this costs no copy and holds nothing.
+    pub fn from_parts(
+        host: (Vec<i32>, Vec<i32>, Vec<i32>),
+        device: [DevicePtr; 4],
+        page_size: u32,
+    ) -> Self {
+        let (qo_host, kvp_host, last_host) = host;
+        let [qo_indptr, page_indptr, page_indices, last_page_len] = device;
+        Self {
+            qo_host,
+            kvp_host,
+            last_host,
             qo_indptr,
             page_indptr,
             page_indices,
             last_page_len,
             page_size,
             layout: KvLayout::Nhd,
-            _staging: vec![qo_pin, kvp_pin, pi_pin, lpl_pin],
-        })
+            _staging: Vec::new(),
+            _backing: Vec::new(),
+        }
     }
 
     /// Total query rows (new tokens) across the batch.
@@ -182,10 +215,10 @@ impl<'f> KvMeta<'f> {
             qo_indptr_host: &self.qo_host,
             kv_page_indptr_host: &self.kvp_host,
             kv_last_page_len_host: &self.last_host,
-            qo_indptr: self.qo_indptr.ptr(),
-            page_indptr: self.page_indptr.ptr(),
-            page_indices: self.page_indices.ptr(),
-            last_page_len: self.last_page_len.ptr(),
+            qo_indptr: self.qo_indptr,
+            page_indptr: self.page_indptr,
+            page_indices: self.page_indices,
+            last_page_len: self.last_page_len,
             page_size: self.page_size,
             layout: self.layout,
         }

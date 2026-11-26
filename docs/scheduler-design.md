@@ -1,12 +1,24 @@
 # 简化版 Scheduler 接口设计（Rust 初版）
 
 本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9），
-以及 Engine 的 `KvContextCache` / `RunnerWorker` 适配器、真实模型执行、请求级采样与
-logprobs、混合 KV 前缀复用。
+真实模型执行、请求级采样与 logprobs、混合 KV 前缀复用。
 异步流水线、投机路径仍是后续设计。
+
+> **接口归属（现状）**：调度模块 `src/scheduler/` 不再自带 Cache / Worker 两个 trait 与 Engine 侧适配器，
+> 而是依赖下层模块各自给出的接口，实现也由下层模块自己提供：
+>
+> | 本文中的名字 | 现在是 | 实现 |
+> | --- | --- | --- |
+> | `ContextCacheManager` | `kv_cache::ContextCache`（用 `u64` key、namespace 与 token 切片说话） | `kv_cache::KvContext` |
+> | `WorkerExecutor` | `runner::StepRunner`（一次 `execute(StepBatch)`，同步） | `runner::ModelRunner`；TP 下包一层 `TpRunner` |
+>
+> Core 在 `scheduler_core/execute.rs` 把逻辑批次翻译成 `StepBatch`（页表取自 Cache，token 取自请求历史），
+> 因此不再有 `CacheView`、`InFlight`、`WorkerCapabilities` 与 `launch` / `wait` 两步；§7 里异步与
+> 投机相关的合同仍是目标设计，实现时再回到接口上。下文凡写 `ContextCacheManager` / `WorkerExecutor`
+> 处，按上表对应理解。
+
 KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCacheManager` / `PrefixCache`：
 已计算 token 数由 Scheduler 持有，ContextCacheManager 只是 token 坐标到页表操作的薄转换层。
-调度模块位于 `src/scheduler/`，只依赖标准库，不依赖 `kv_cache`、`nn` 或 HAL。
 
 ## 1. 范围与结构
 
@@ -124,7 +136,7 @@ Scheduler 自己等待命令、选批、执行、收结果、更新历史并发�
 Engine 不接触批次规划、执行视图、执行报告和已计算数。
 
 生产入口由 `server::start_pipeline` 调用 `EngineCore::spawn`，在 `velos-engine` 线程内
-装配 `SchedulerCore(KvContextCache, RunnerWorker, FcfsPolicy)`。当前 Engine 只接受
+装配 `SchedulerCore(KvContext, ModelRunner, FcfsPolicy)`。当前 Engine 只接受
 `tp=1, ep=1, rank=0`；其余布局在加载模型前拒绝，尚未建立跨 rank 调度与通信器。
 
 初版用标准库 `std::sync::mpsc` 通道，命令发送不会等待当前模型执行完成。
@@ -149,7 +161,7 @@ Engine 在同一个 Core 生命周期内不得复用 RequestId。Ready prompt �
 `logprobs: Option<usize>` 为 Some(k) 时要求每个输出附带所选 token 及前 k 个候选的对数概率。
 `Some(0)` 只返回所选 token 的 logprob；候选数为 `min(k, vocab_size)`。
 
-`RunnerWorker` 将请求的 `seed` 与 `SampleRequest.output_index` 传给 runner 的
+Core 的 `execute` 将请求的 `seed` 与 `SampleRequest.output_index` 传给 runner 的
 `SequenceRng`。输出序号由 Scheduler 的已确认输出数决定，中间 prefill、prefix restore
 和抢占后的历史重算都不额外推进随机位置。当前 HAL 的 RNG 是 batch 共享值且包含行号，
 因此 runner 保持整批 forward / softmax，对每个随机采样请求发射单行 sampling，再统一
@@ -554,7 +566,7 @@ lookup 不获取页面引用、只对没有页表的请求调用，不返回错�
 
 ## 6. Scheduler ↔ ContextCacheManager
 
-对应代码：`src/scheduler/cache.rs`。ContextCacheManager 是 `KvCacheManager` + `PrefixCache`
+对应代码：`src/kv_cache/context.rs`（接口 `ContextCache`，实现 `KvContext`）。它是 `KvCacheManager` + `PrefixCache`
 的薄转换层，不增加独立服务，也不持有任何调度事实：已计算数在 Core（§4.2），
 请求页表与前缀树在后端。每个方法都是一次 token 坐标到页表操作的直译：
 
@@ -564,7 +576,7 @@ lookup 不获取页面引用、只对没有页表的请求调用，不返回错�
 | `lookup(id, context, max)` | 只对没有页表的请求调用；返回不超过 max 的可采用前缀；不获取页面引用，允许 split / LRU 更新 | 现有 `find_prefix` + `find_reuse_depth().joint()` | `get_computed_blocks` |
 | `allocate(id, hit, end)` | 页表覆盖到 end；首次分配时采用 hit；放不下返回 NoCapacity / Unsatisfiable，回滚本次页表资源 | `restore_from_match` + `allocate_tokens_page` | `allocate_slots` |
 | `prepare(batch)` | 为本批生成执行视图，不分配 | 读页表组装 block table / slot mapping | 调度输出中的 block ids |
-| `cache_computed(id, context, n)` | 整理 `[0, n)` 的完整 Append 页，并按实际前沿捕获状态 checkpoint | `save_tokens_with_snapshots` / `dedup_segment` | `cache_blocks` |
+| `cache_computed(id, context, n)` | 整理 `[0, n)` 的完整 Append 页，并按实际前沿捕获状态 checkpoint | `save_tokens` / `dedup_segment` | `cache_blocks` |
 | `release(id)` | 解除请求页表持有；无页表时为无操作 | `release_tokens_page` | `free` |
 
 `CacheView = Box<dyn Any>` 是本批的执行视图，只保存同进程拥有所有权的数据，由 prepare
@@ -649,8 +661,8 @@ fn release(&mut self, request_id: RequestId);
 **launch** 的异步实现入队设备工作后返回；同步实现可以在这里执行完成，再由 wait 交付结果。
 `batch` 与 `view` 只在调用期间借用，返回后仍需访问的 token、位置、slot mapping 必须先拷入
 自有缓冲区（pinned / 设备）。返回 Err 表示没有派发任何工作，Core 按 Core 级错误处理。
-一旦开始执行，结果或错误都放入句柄，由 wait 返回；当前 `RunnerWorker` 使用
-`Done(InterfaceResult<ExecutionReport>)`。`InFlight = Box<dyn Any>` 只有同一 Worker
+一旦开始执行，结果或错误都放入句柄，由 wait 返回；当前同步实现没有句柄：Core 直接取得
+`ModelRunner::execute` 的结果。异步设计里的 `InFlight = Box<dyn Any>` 只有同一 Worker
 能解释，按值传给 wait。
 
 **wait** 按 launch 顺序（FIFO）调用。普通完成与执行错误路径都先等待该批 kernel、必要的 prefix adopt /
@@ -733,8 +745,7 @@ loop {
 
 `max_inflight_batches == 1` 时，每次 launch 后流水线即满，下一步必为 wait，行为与逐批
 同步执行完全一致。异步设计允许前一批设备执行与后一批规划 / launch 重叠。
-`wait_time` 小于 `execute_time` 不能单独证明存在重叠：当前同步 `RunnerWorker` 已在 launch
-中完成模型执行，wait 仅交付结果，也会呈现这个差值。评估异步收益还须结合在途批次数、
+同步实现没有单独的 wait 阶段，`wait_time` 恒为 0，不能据此推断重叠。评估异步收益还须结合在途批次数、
 实际设备时间线及吞吐 / 延迟对照。
 
 | 失败位置 | 处理 |
@@ -786,14 +797,14 @@ loop {
 
 ## 9. 本次交付与后续实现
 
-`src/scheduler/` 按参与方分模块，模块根放接口，实现放在子模块。接口模块是 `types`、`cache`、
-`worker`、`policy`、`scheduler_core`；`scheduler_core` 的子模块都是 Core 的私有实现，不对外导出。
+`src/scheduler/` 按参与方分模块，模块根放接口，实现放在子模块。接口模块是 `types`、`execution`、
+`policy`、`scheduler_core`；`scheduler_core` 的子模块都是 Core 的私有实现，不对外导出。
 
 | 文件 | 内容 |
 | --- | --- |
 | `types.rs` | Engine、Scheduler、Cache 与 Worker 共用的逻辑类型 |
-| `cache.rs` | `ContextCacheManager` 接口（§6） |
-| `worker.rs` | `WorkerExecutor` 接口（§7） |
+| `execution.rs` | 一个批次的逻辑描述与结果：`ExecutionBatch`、`ExecutionReport` 等（§7） |
+| `scheduler_core/execute.rs` | 把批次交给 `StepRunner`：核对页表、组装 `StepBatch`、校验并整理结果 |
 | `policy/mod.rs` | `SchedulingPolicy`、`BatchBuilder` 接口与 `Budget`（§5） |
 | `policy/fcfs.rs` | `FcfsPolicy`：running 优先 + admission FCFS + chunked prefill，容量不足时抢占 running 尾部；只产生 Normal |
 | `scheduler_core/mod.rs` | `SchedulerCore`、`SchedulerConfig` 与 Engine 侧命令 / 事件类型（§3） |
@@ -824,7 +835,7 @@ loop {
 投机开关关闭时的降级，以及未实现模式的构造拒绝。假 Cache 在 prepare 时核对 Core 给出的起点与自己观察到的
 已计算数一致。align 测试还覆盖稀疏 checkpoint、尾部切分、预算受限的历史回放、跨步 hint
 保留和非法提示拒绝；假 Cache / Worker 只验证调度逻辑。
-真实链路为 `EngineCore → SchedulerCore → KvContextCache / RunnerWorker → ModelRunner`，
+真实链路为 `EngineCore → SchedulerCore → KvContext / ModelRunner`，
 模型读写持久 Append K/V 与 GDN 状态；适配器在成功执行后登记前缀和去重。后端与 engine
 测试分别验证页面引用、状态隔离、真实续算及容量处理，不能用 fake 测试替代这部分验证。
 真实 Engine 测试还覆盖请求 seed 在 prefix reuse、其他请求采样及抢占重算后重放，真实

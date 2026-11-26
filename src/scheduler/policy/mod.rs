@@ -4,7 +4,7 @@ pub mod fcfs;
 
 use super::{
     types::{PendingTokens, RequestId},
-    worker::DecodeMode,
+    execution::DecodeMode,
 };
 
 /// 每个执行批次的目标模型硬预算；投机按最大验证位置预扣，拒绝草稿也消耗预算。
@@ -78,7 +78,7 @@ pub trait BatchBuilder {
     /// total 预算未用尽且 request 名额未满。
     fn has_room(&self) -> bool;
 
-    /// 来自 `WorkerCapabilities::max_draft_tokens`；投机关闭时为 0。
+    /// 投机关闭时为 0（投机尚未实现，目前恒为 0）。
     fn max_draft_tokens(&self) -> usize;
 
     /// running 队列的下一个请求，保持准入顺序；跳过本步准入的请求。

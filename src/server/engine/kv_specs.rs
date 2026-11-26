@@ -25,6 +25,9 @@ pub(crate) struct KvSizing {
     pub seqs: usize,
     /// Additional whole-sequence states retained as prefix checkpoints.
     pub snapshots: usize,
+    /// Pages (and state slots) the engine takes from every pool for its own life,
+    /// besides what the sequences use: the decode graphs' padding row.
+    pub held: usize,
 }
 
 /// The linear-attention shape for families that have it. `ModelConfig` stays
@@ -72,7 +75,7 @@ pub(crate) fn build(
     if attn > 0 {
         let kv = PartSpec { shape: vec![spec.shard(d.kv_heads as usize), d.head_dim as usize], dtype: act };
         let s = AppendCacheSpec::new(1, page_size, attn, vec![kv.clone(), kv]);
-        specs.push((Arc::new(s), sizing.tokens.div_ceil(page_size)));
+        specs.push((Arc::new(s), sizing.tokens.div_ceil(page_size).saturating_add(sizing.held)));
     }
     let lin_layers = count(LayerKind::LinearAttention);
     if lin_layers > 0 {
@@ -83,7 +86,11 @@ pub(crate) fn build(
             PartSpec { shape: vec![w.value_heads, lin.value_head_dim, lin.key_head_dim], dtype: DType::F32 },
         ];
         // State form: ratio 1, one whole-sequence cell per page.
-        let slots = sizing.seqs.checked_add(sizing.snapshots).ok_or_else(|| EngineError("state cache size overflow".into()))?;
+        let slots = sizing
+            .seqs
+            .checked_add(sizing.snapshots)
+            .and_then(|n| n.checked_add(sizing.held))
+            .ok_or_else(|| EngineError("state cache size overflow".into()))?;
         specs.push((Arc::new(RollingCacheSpec::new(1, 1, lin_layers, parts, page_size)), slots));
     }
     let limits = specs.iter().map(|&(_, pages)| pages.max(1)).collect();

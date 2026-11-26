@@ -365,6 +365,11 @@ impl KvCachePool {
         self.layout.clone()
     }
 
+    /// Bytes of one page, over all of its slices: the unit a capacity is counted in.
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
     /// VA capacity in pages (the hard cap).
     pub fn capacity(&self) -> usize {
         self.capacity

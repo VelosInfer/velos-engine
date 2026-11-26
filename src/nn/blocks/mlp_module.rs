@@ -26,17 +26,21 @@
 //! depends on the batch shape alone; every buffer is sized by `T·K`, so a sizing
 //! dry run allocates exactly what the real pass does.
 
+use core::marker::PhantomData;
+
+use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::Workspace;
 use hal_api::ops::matmul::GroupedForm;
 use hal_api::ops::moe::{MoeLayout, MoePermuteData, MoeUnpermuteData};
-use hal_api::tensor::TensorRef;
+use hal_api::shape::{Layout, MAX_RANK, Shape};
+use hal_api::tensor::{TensorDesc, TensorRef};
 use hal_api::{Capabilities, Executor};
 
-use super::{all_reduce, gemm_workspace, gemma_rms_norm, linear, quantize_activation, scratch, MlpWeights, Weight};
+use super::{all_reduce, gemm_workspace, gemma_rms_norm, linear, quantize_activation, residual_add, scratch, MlpWeights, Weight};
 use crate::config::DecoderConfig;
-use crate::nn::{Ctx, Inputs, Module};
+use crate::nn::{Ctx, Inputs, Module, OUT, Replay};
 use crate::tensor_mem::{Frame, Tensor};
 use crate::weights::components::GatedMlpWeights;
 
@@ -74,12 +78,14 @@ struct Permuted<'f> {
 }
 
 /// Groups the routed slots of `ids` by expert in `layout` and gathers `x`'s
-/// rows into that order.
+/// rows into that order. The slots of a token `token_mask` marks (negative) are
+/// dropped.
 fn permute<'f>(
     exec: &Executor,
     frame: &'f Frame<'_>,
     ids: TensorRef<'_>,
     x: TensorRef<'_>,
+    token_mask: Option<TensorRef<'_>>,
     layout: MoeLayout,
     experts: usize,
     with_experts: bool,
@@ -94,6 +100,7 @@ fn permute<'f>(
     let ws = scratch(frame, exec.moe_permute_workspace_size(tokens, k, experts));
     exec.moe_permute(MoePermuteData {
         ids,
+        token_mask,
         layout,
         expert_offsets: offsets.as_mut(),
         row_tokens: row_tokens.as_mut(),
@@ -126,12 +133,58 @@ fn shared_expert<'f>(
 // @@MLP_HELPERS@@
 
 impl Module for MlpModule<'_> {
-    fn forward<'f, 'a>(
+    /// The whole block is one segment: its router, permutation, grouped GEMMs and
+    /// the shared expert on the second stream are launched with fixed addresses and
+    /// shapes, and the stream fork and join must not straddle a graph boundary.
+    fn segments(&self) -> usize {
+        1
+    }
+
+    fn replay(&self, _segment: usize, _inputs: &Inputs<'_>) -> Replay {
+        Replay::Yes
+    }
+
+    fn run_segment<'f>(&self, _segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let mask = padding_mask(inputs, h.desc().shape.dims[0], h.as_ref().device);
+        let out = self.apply(h, frame, ctx, mask, None)?;
+        frame.put(OUT, out);
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "sparse_moe"
+    }
+}
+
+/// `[tokens]` `i32`, negative for the rows of a graph step that are padding, for
+/// [`MlpModule::apply`]; `None` when the step has none to name.
+///
+/// A graph bucket pads the batch with one-token sequences that own no recurrent
+/// state ([`hal_api::ops::gated_delta::PAD_STATE_SLOT`]), so a decode step's state slots (one per token) say
+/// which rows are padding. Left to route, those rows would activate experts of
+/// their own, and the grouped GEMMs read those experts' weights for nothing
+/// (0.5 ms of a 6 ms step at a batch of 3 in a bucket of 4).
+pub(crate) fn padding_mask<'i>(inputs: &Inputs<'i>, tokens: usize, device: DeviceId) -> Option<TensorRef<'i>> {
+    let linear = inputs.linear.filter(|l| inputs.graph_stable() && l.slots_host.len() == tokens)?;
+    let mut shape = Shape { rank: 1, dims: [0; MAX_RANK] };
+    shape.dims[0] = tokens;
+    let desc = TensorDesc { dtype: DType::I32, shape, layout: Layout::Contiguous };
+    Some(TensorRef { ptr: linear.slots, desc, device, lifetime: PhantomData })
+}
+
+impl MlpModule<'_> {
+    /// The block over `h`, for callers (a decoder layer) whose input is not the
+    /// layer's own. `padding` (see [`padding_mask`]) names the rows that are
+    /// padding: they route to no expert. With a `residual` the result is
+    /// `residual + block(h)`: folded into the combine kernel, or, when the block's
+    /// output is all-reduced first, added after the reduction.
+    pub(crate) fn apply<'f>(
         &self,
         h: &Tensor<'f>,
-        frame: &'f Frame<'a>,
+        frame: &'f Frame<'f>,
         ctx: &Ctx<'_>,
-        _inputs: &Inputs<'_>,
+        padding: Option<TensorRef<'_>>,
+        residual: Option<&Tensor<'_>>,
     ) -> Result<Tensor<'f>> {
         let (moe, k) = (self.weights.moe, self.top_k);
         let exec = ctx.exec;
@@ -150,19 +203,16 @@ impl Module for MlpModule<'_> {
 
         // ── shared expert: a small batch's on the second stream, as vLLM ────
         // The second stream gets its own GEMM scratch whenever there is one, so
-        // what is allocated does not depend on the batch size.
+        // what is allocated does not depend on the batch size. It forks off the
+        // norm here, but its kernels are enqueued after the router's: kernels that
+        // become ready together start in enqueue order, and the shared expert's wide
+        // GEMM would take the SMs the router GEMM is waiting for. The router heads the
+        // critical path (6.8 us on an H20 when it goes first, 11.9 us when it does not).
         let side = ctx.aux.filter(|_| tokens <= SHARED_STREAM_TOKENS && moe.shared_expert.is_some());
-        let shared = match moe.shared_expert {
-            Some(expert) => {
-                let ws = ctx.aux.map_or(gemm_ws, |aux| gemm_workspace(aux, frame));
-                if let Some(aux) = side {
-                    aux.wait_for(exec)?;
-                }
-                let on = side.unwrap_or(exec);
-                Some(shared_expert(on, frame, ws, x.as_ref(), expert, moe.shared_expert_gate, ctx.capabilities)?)
-            }
-            None => None,
-        };
+        let shared_ws = moe.shared_expert.map(|_| ctx.aux.map_or(gemm_ws, |aux| gemm_workspace(aux, frame)));
+        if let Some(aux) = side {
+            aux.wait_for(exec)?;
+        }
 
         // ── route: the router's top-k per token ─────────────────────────────
         let logits = linear(exec, frame, gemm_ws, x.as_ref(), moe.router, ctx.capabilities)?;
@@ -176,10 +226,17 @@ impl Module for MlpModule<'_> {
         let mut ids = frame.tensor(DType::I32, &[tokens, k]);
         let topk_ws = scratch(frame, exec.moe_topk_softmax_workspace_size(tokens, experts));
         exec.moe_topk_softmax(weights.as_mut(), ids.as_mut(), logits.as_ref(), true, topk_ws)?;
+        let shared = match (moe.shared_expert, shared_ws) {
+            (Some(expert), Some(ws)) => {
+                let on = side.unwrap_or(exec);
+                Some(shared_expert(on, frame, ws, x.as_ref(), expert, moe.shared_expert_gate, ctx.capabilities)?)
+            }
+            _ => None,
+        };
         // ── routed experts in permuted order: gate_up, SiLU·up, down ────────
         let (y, slot_rows) = match (gate_up, down) {
             (Weight::Float(gate_up), Weight::Float(down)) => {
-                let p = permute(exec, frame, ids.as_ref(), x.as_ref(), MoeLayout::TIGHT, experts, false)?;
+                let p = permute(exec, frame, ids.as_ref(), x.as_ref(), padding, MoeLayout::TIGHT, experts, false)?;
                 let rows = p.rows.desc().shape.dims[0];
                 let ws = scratch(frame, exec.grouped_gemm_workspace_size(experts));
                 let mut gu = frame.tensor(act, &[rows, 2 * inter]);
@@ -196,7 +253,7 @@ impl Module for MlpModule<'_> {
                 if act != DType::Bf16 {
                     return Err(KernelError::UnsupportedConfig { op: OP, detail: format!("FP8 experts need bf16 activations, got {act:?}") });
                 }
-                let p = permute(exec, frame, ids.as_ref(), x.as_ref(), MoeLayout::DEEPGEMM, experts, true)?;
+                let p = permute(exec, frame, ids.as_ref(), x.as_ref(), padding, MoeLayout::DEEPGEMM, experts, true)?;
                 let rows = p.rows.desc().shape.dims[0];
                 let m_indices = p.row_experts.as_ref().map(|t| t.as_ref()).expect("permute wrote the row experts");
                 let qx = quantize_activation(exec, frame, p.rows.as_ref(), ctx.capabilities, OP)?;
@@ -224,18 +281,19 @@ impl Module for MlpModule<'_> {
             slot_rows: slot_rows.as_ref(),
             shared: shared.as_ref().map(|(s, _)| s.as_ref()),
             shared_gate: shared.as_ref().and_then(|(_, g)| g.as_ref()).map(|g| g.as_ref()),
+            residual: residual.filter(|_| ctx.spec.tp == 1).map(|r| r.as_ref()),
         })?;
 
         let out = if ctx.spec.tp > 1 {
-            all_reduce(exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
+            let reduced = all_reduce(exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?;
+            match residual {
+                Some(r) => residual_add(frame, ctx, r, &reduced)?,
+                None => reduced,
+            }
         } else {
             out
         };
         Ok(out)
-    }
-
-    fn name(&self) -> &str {
-        "sparse_moe"
     }
 }
 
@@ -445,14 +503,13 @@ mod tests {
         // One forward: the block's ops recorded, its output read back on a real run.
         let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<(Vec<&'static str>, Option<Vec<f32>>)> {
             let batch = ForwardBatch::stub_single_request(frame, cx, &decoder(), positions.as_ref(), T)?;
-            batch.with_inputs(cx, |inputs| {
-                let before = ops.0.lock().unwrap().len();
-                let out = module.forward(&hidden, frame, cx, inputs)?;
-                let issued = ops.0.lock().unwrap()[before..].to_vec();
-                assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
-                let got = (!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), T * H));
-                Ok((issued, got))
-            })
+            let inputs = batch.inputs(cx)?;
+            let before = ops.0.lock().unwrap().len();
+            let out = module.forward(&hidden, frame, cx, &inputs)?;
+            let issued = ops.0.lock().unwrap()[before..].to_vec();
+            assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+            let got = (!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), T * H));
+            Ok((issued, got))
         };
         let side = exec.fork(ctx.create_stream(stream.priority()).unwrap());
         for aux in [None, Some(&side)] {
@@ -638,13 +695,12 @@ mod tests {
         let fcfg = DecoderConfig { hidden: FH, ..decoder() };
         let forward = |frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<(Vec<&'static str>, Option<Vec<f32>>)> {
             let batch = ForwardBatch::stub_single_request(frame, cx, &fcfg, positions.as_ref(), T)?;
-            batch.with_inputs(cx, |inputs| {
-                let before = ops.0.lock().unwrap().len();
-                let out = module.forward(&hidden, frame, cx, inputs)?;
-                let issued = ops.0.lock().unwrap()[before..].to_vec();
-                let got = (!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), T * FH));
-                Ok((issued, got))
-            })
+            let inputs = batch.inputs(cx)?;
+            let before = ops.0.lock().unwrap().len();
+            let out = module.forward(&hidden, frame, cx, &inputs)?;
+            let issued = ops.0.lock().unwrap()[before..].to_vec();
+            let got = (!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), T * FH));
+            Ok((issued, got))
         };
         let cx = Ctx { exec: &exec, aux: None, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
         exec.set_sizing(true);

@@ -29,7 +29,6 @@ use hal_api::Registry;
 
 pub mod chat_template;
 pub mod config;
-pub mod engine;
 pub mod kv_cache;
 pub mod models;
 pub mod nn;

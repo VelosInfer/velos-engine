@@ -8,8 +8,9 @@
 
 use hal_api::error::Result;
 
+use crate::nn::blocks::mlp_module::padding_mask;
 use crate::nn::blocks::{residual_add, MlpModule};
-use crate::nn::{Ctx, Inputs, Module};
+use crate::nn::{Ctx, Inputs, Module, OUT, Replay};
 use crate::tensor_mem::{Frame, Tensor};
 
 use super::{GatedAttention, Qwen3GatedDeltaNet};
@@ -25,16 +26,24 @@ pub enum TokenMixer<'w> {
 }
 
 impl Module for TokenMixer<'_> {
-    fn forward<'f, 'a>(
-        &self,
-        h: &Tensor<'f>,
-        frame: &'f Frame<'a>,
-        ctx: &Ctx<'_>,
-        inputs: &Inputs<'_>,
-    ) -> Result<Tensor<'f>> {
+    fn segments(&self) -> usize {
         match self {
-            Self::Full(m) => m.forward(h, frame, ctx, inputs),
-            Self::Linear(m) => m.forward(h, frame, ctx, inputs),
+            Self::Full(m) => m.segments(),
+            Self::Linear(m) => m.segments(),
+        }
+    }
+
+    fn replay(&self, segment: usize, inputs: &Inputs<'_>) -> Replay {
+        match self {
+            Self::Full(m) => m.replay(segment, inputs),
+            Self::Linear(m) => m.replay(segment, inputs),
+        }
+    }
+
+    fn run_segment<'f>(&self, segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        match self {
+            Self::Full(m) => m.run_segment(segment, h, frame, ctx, inputs),
+            Self::Linear(m) => m.run_segment(segment, h, frame, ctx, inputs),
         }
     }
 
@@ -59,25 +68,44 @@ pub struct TransformerLayer<'w> {
     pub mlp: MlpModule<'w>,
 }
 
+impl TransformerLayer<'_> {
+    /// Segments the mixer contributes; the layer's own tail comes after them.
+    fn mixer_segments(&self) -> usize {
+        self.mixer.as_ref().map_or(0, Module::segments)
+    }
+}
+
 impl Module for TransformerLayer<'_> {
-    fn forward<'f, 'a>(
-        &self,
-        h: &Tensor<'f>,
-        frame: &'f Frame<'a>,
-        ctx: &Ctx<'_>,
-        inputs: &Inputs<'_>,
-    ) -> Result<Tensor<'f>> {
+    /// The mixer's segments, then one for the rest of the layer: the mixer's
+    /// residual add, the MLP and its residual add.
+    fn segments(&self) -> usize {
+        self.mixer_segments() + 1
+    }
+
+    fn replay(&self, segment: usize, inputs: &Inputs<'_>) -> Replay {
+        match &self.mixer {
+            Some(mixer) if segment < self.mixer_segments() => mixer.replay(segment, inputs),
+            _ => Replay::Yes,
+        }
+    }
+
+    fn run_segment<'f>(&self, segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        if let Some(mixer) = self.mixer.as_ref().filter(|_| segment < self.mixer_segments()) {
+            return mixer.run_segment(segment, h, frame, ctx, inputs);
+        }
         // The token mixer (with its residual) when the layer has one; otherwise
         // the hidden passes straight to the MLP.
         let after_mixer = match &self.mixer {
-            Some(mixer) => Some(residual_add(frame, ctx, h, &mixer.forward(h, frame, ctx, inputs)?)?),
+            Some(_) => Some(residual_add(frame, ctx, h, &frame.take(OUT)?)?),
             None => None,
         };
         let base = after_mixer.as_ref().unwrap_or(h);
 
-        // MLP, then its residual.
-        let mlp_out = self.mlp.forward(base, frame, ctx, inputs)?;
-        residual_add(frame, ctx, base, &mlp_out)
+        // MLP and its residual (added inside the block).
+        let padding = padding_mask(inputs, base.desc().shape.dims[0], base.as_ref().device);
+        let out = self.mlp.apply(base, frame, ctx, padding, Some(base))?;
+        frame.put(OUT, out);
+        Ok(())
     }
 
     fn name(&self) -> &str {

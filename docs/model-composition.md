@@ -33,7 +33,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
   ```
   命令式:从 `frame` 分配输出、用 `ctx.exec` 发核、返回新 hidden。`h` **借而不耗**——子层读入、产出新 tensor,残差由层块把输出加回它读过的 hidden(类型上杜绝子层原地覆写输入)。残差/通信/分支用普通代码写在 body 里,不建模成 op 列表。
 - **`Model`** = 有序 `Vec<Box<dyn Module>>`,`forward` 穿过整栈。**没有单独的 `Layer` 类型:层就是一个 `Module`**——典型是池子里的层块(如 `TransformerLayer`)。
-- **per-forward 批状态**(`batch.rs` / `kv_meta.rs` / `prefill_plan.rs`):`ForwardBatch` = positions + `KvMeta`(ragged 元数据)+ `PrefillPlan`(调度器句柄 + workspace),`with_inputs` 跑一次调度、把 `Inputs` 借给闭包——每 forward 建一次、所有 attention 层共享。`PreparedAttn` 借用 plan 的 pinned host 暂存,自引用结构不可安全表达,故闭包作用域内借出而非持有。
+- **per-forward 批状态**(`batch.rs` / `kv_meta.rs` / `prefill_plan.rs`):`ForwardBatch` = positions + `KvMeta`(ragged 元数据)+ `PrefillPlan`(调度器句柄 + workspace),`inputs` 跑一次调度并返回借用 batch 的 `Inputs`——每 forward 建一次、所有 attention 层共享。`PreparedAttn` 借用 plan 的 pinned host 暂存,batch 自己同时持有 plan 和句柄会自引用、无法安全表达,故句柄放进借用 batch 的 `Inputs` 里。
 
 ## 3. 块池(`nn::blocks`)
 
@@ -65,7 +65,7 @@ hal_api(外部)Executor → Kernels → 后端 kernel
 - 权重是常驻 slab 上的 `TensorRef<'w>`(经 `WeightLookup` 借出,`'w` 即 lookup 的借用;测试里也可是 arena `Tensor`);module 经 bundle 持有,`Model<'w>` 随之,不能活过 slab。
 - `forward<'f,'a>` 对"激活 frame"生命周期泛型;`frame.tensor(...)` 让 tensor 绑到 `&frame` 借用,同帧多分配共存。
 - trait 只对生命周期泛型 → `Box<dyn Module>` 合法。
-- `PreparedAttn` 借 plan 的 pinned host 暂存 → `ForwardBatch::with_inputs` 在闭包作用域内借出 `Inputs`,借用不逃逸。
+- `PreparedAttn` 借 plan 的 pinned host 暂存 → `ForwardBatch::inputs` 返回借用 batch 的 `Inputs`(句柄在其中),借用不逃逸。
 
 ## 6. 后端中立(硬规则)
 

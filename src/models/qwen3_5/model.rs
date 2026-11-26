@@ -6,7 +6,7 @@ use crate::nn::blocks::{
     AttentionWeights, GatedAttention, GatedDeltaNetConfig, LinearAttentionWeights, MlpModule, MlpWeights,
     Qwen3GatedDeltaNet, TokenMixer, TransformerLayer,
 };
-use crate::nn::{Head, Model, Module};
+use crate::nn::{Model, Module, PostProcess};
 
 use super::weights::{MixerRefs, Qwen35WeightRefs};
 
@@ -73,7 +73,7 @@ pub fn build_model<'w>(
             }) as Box<dyn Module + 'w>
         })
         .collect();
-    Model::new(layers).with_head(Head { embed: w.embed, norm: w.norm, lm_head: w.lm_head, eps: d.eps })
+    Model::new(w.embed, layers, PostProcess { norm: w.norm, lm_head: w.lm_head, eps: d.eps })
 }
 
 /// Single full-attention fixture for activation-sizing tests.

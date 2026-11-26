@@ -9,14 +9,15 @@ use super::{
     FinishReason, SchedulerCore, SchedulerEvent, StepStats,
     builder::{Planned, StepBuilder},
     core_loop::send,
+    execute::run_batch,
     state::RequestRuntime,
 };
 use crate::scheduler::{
-    types::{InterfaceError, InterfaceResult, PendingTokens, RequestId},
-    worker::{
+    execution::{
         DecodeMode, ExecutionBatch, ExecutionReport, RequestExecutionResult, SampleRequest,
         WorkItem,
     },
+    types::{InterfaceError, InterfaceResult, PendingTokens, RequestId},
 };
 
 pub(super) enum StepOutcome {
@@ -42,15 +43,11 @@ impl SchedulerCore<'_> {
                 return Err(format!("policy error: invalid budget {budget:?}").into());
             }
             let constraints = self.cache.constraints();
-            let max_draft_tokens = if self.config.speculative {
-                self.worker.capabilities().max_draft_tokens
-            } else {
-                0
-            };
+            // 投机尚未实现（`new` 拒绝开启），策略看到的草稿深度恒为 0。
+            let max_draft_tokens = 0;
             let mut builder = StepBuilder::new(
                 &mut self.state,
                 self.cache.as_mut(),
-                self.worker.as_mut(),
                 budget,
                 constraints,
                 max_draft_tokens,
@@ -80,7 +77,7 @@ impl SchedulerCore<'_> {
         Err("scheduler made no progress: too many planning rounds in one step".into())
     }
 
-    /// prepare → launch → wait → 校验 → 推进已计算数并登记前缀 → 发布。
+    /// 交给 runner 执行 → 校验 → 推进已计算数并登记前缀 → 发布。
     /// 槽位已在规划时逐个 allocate；任何一步失败都按 Core 级错误处理，
     /// 随后 release 全部请求，无需逐批回滚。
     fn execute(
@@ -97,11 +94,8 @@ impl SchedulerCore<'_> {
                 .map(|p| work_item(&requests[&p.request_id], p))
                 .collect(),
         };
-        let view = self.cache.prepare(&batch)?;
         let executing = Instant::now();
-        let inflight = self.worker.launch(&batch, &view)?;
-        let launched = Instant::now();
-        let report = self.worker.wait(inflight)?;
+        let report = run_batch(self.cache.as_mut(), self.runner.as_mut(), &batch)?;
         let done = Instant::now();
         validate(planned, requests, &report)?;
         // 本批范围的 KV 已写入：推进已计算数，并交给 Cache 登记可复用前缀（§6）。
@@ -115,12 +109,14 @@ impl SchedulerCore<'_> {
             if req.checkpoint_hint.is_some_and(|hint| hint <= p.end) {
                 req.checkpoint_hint = None;
             }
+            let context = req.context();
             self.cache
-                .cache_computed(p.request_id, req.context(), p.end)?;
+                .cache_computed(p.request_id.0, &context.namespace.0, context.token_ids, p.end)?;
         }
         stats.schedule_time = executing - started;
         stats.execute_time = done - executing;
-        stats.wait_time = done - launched;
+        // 同步执行：没有单独的等待阶段。
+        stats.wait_time = Default::default();
         self.publish(planned, report, stats, events)
     }
 

@@ -29,8 +29,8 @@ use hal_api::error::{KernelError, Result};
 use hal_api::memory::Workspace;
 use hal_api::ops::collective::{Communicator, ReduceOp};
 use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
-use hal_api::shape::{Shape, MAX_RANK};
-use hal_api::tensor::TensorRef;
+use hal_api::shape::{Layout, Shape, MAX_RANK};
+use hal_api::tensor::{TensorDesc, TensorRef};
 use hal_api::{Capabilities, Executor};
 
 use crate::tensor_mem::{Frame, Tensor};
@@ -42,8 +42,30 @@ use super::Ctx;
 /// run in order, so one region serves them all.
 pub(crate) fn gemm_workspace<'f>(exec: &Executor, frame: &'f Frame<'_>) -> Workspace<'f> {
     let bytes = exec.gemm_workspace_size();
-    let region = frame.tensor(DType::U8, &[bytes.max(1)]);
+    let region = frame.workspace(bytes);
     Workspace { ptr: region.ptr(), size: bytes, lifetime: core::marker::PhantomData }
+}
+
+/// The name under which a layer files its GEMM scratch in its frame.
+const LAYER_GEMM_WS: &str = "gemm_ws";
+
+/// The layer's float-GEMM scratch, shared by every segment of the layer: carved
+/// from `frame` the first time any segment asks and the same region afterwards
+/// (launches on one stream run in order, so one region serves them all). It is
+/// filed in the frame, so a replay that skipped the segment that carved it finds
+/// it.
+pub(crate) fn layer_gemm_workspace<'f>(exec: &Executor, frame: &'f Frame<'_>) -> Workspace<'f> {
+    let size = exec.gemm_workspace_size();
+    let ptr = match frame.get(LAYER_GEMM_WS) {
+        Some(t) => t.ptr,
+        None => {
+            let region = frame.workspace(size);
+            let ptr = region.ptr();
+            frame.put(LAYER_GEMM_WS, region);
+            ptr
+        }
+    };
+    Workspace { ptr, size, lifetime: core::marker::PhantomData }
 }
 
 /// Materialises a (possibly strided) `view` into a fresh, **contiguous** arena
@@ -75,6 +97,53 @@ pub(crate) fn contiguous<'f, 'a>(
     let mut t = frame.tensor(out.dtype, &out.shape.dims[..rank]);
     exec.materialize(t.as_mut(), view)?;
     Ok(t)
+}
+
+/// Whether `desc` addresses one gap-free, row-major run of memory. Unlike
+/// [`TensorDesc::is_contiguous`] it ignores the stride of a size-1 dimension, which
+/// no element is ever stepped over: a single-row window of a wider matrix is
+/// packed, however wide the matrix.
+fn is_packed(desc: &TensorDesc) -> bool {
+    let Layout::Strided(s) = desc.layout else { return true };
+    let mut expected = 1isize;
+    for d in (0..desc.shape.rank as usize).rev() {
+        let size = desc.shape.dims[d];
+        if size != 1 && s.strides[d] != expected {
+            return false;
+        }
+        expected *= size as isize;
+    }
+    true
+}
+
+/// Bytes a kernel's vector loads may rely on for an operand's start address.
+const OPERAND_ALIGN: usize = 16;
+
+/// A tensor over `view`'s own memory, layout and all: a window of a wider matrix
+/// (a row-strided slice of a projection's output) held as it lies, for a later op
+/// that takes strided operands. Nothing is copied or launched. The caller does not
+/// write through it, and `view` names memory of the frame the tensor is used in.
+pub(crate) fn window<'f>(view: TensorRef<'_>) -> Tensor<'f> {
+    Tensor::from_parts(view.ptr, view.desc, view.device)
+}
+
+/// [`contiguous`], except that a `view` which already is packed and aligned for
+/// the kernels is handed back as it is: the result **shares `view`'s memory**
+/// instead of being a fresh copy, and costs no launch.
+///
+/// That is the usual case for the single-row windows of a decode step (one token
+/// per sequence, so the slices of a fused projection's output are contiguous), and
+/// it spares a copy kernel per slice. Because the memory is shared, use this only
+/// where the source is not read again through another name, or is read only where
+/// the result's in-place writes do not reach, as when splitting a projection's
+/// output into disjoint parts.
+pub(crate) fn packed<'f, 'a>(exec: &Executor, frame: &'f Frame<'a>, view: TensorRef<'_>) -> Result<Tensor<'f>> {
+    if is_packed(&view.desc) && view.ptr.byte_offset % OPERAND_ALIGN == 0 {
+        // SAFETY of the lifetime: `view` names memory of `frame` (the documented
+        // precondition of `contiguous`), which lives as long as `'f`.
+        return Ok(Tensor::from_parts(view.ptr, view.desc.contiguous(), view.device));
+    }
+    contiguous(exec, frame, view)
 }
 
 /// RMSNorm into a fresh output with Qwen3.5's zero-centered `(1 + weight)`
@@ -278,7 +347,7 @@ pub(crate) fn quantize_activation<'f>(
 /// A device scratch region of `bytes` bytes carved from `frame`, for an op that
 /// takes its temporaries as a [`Workspace`].
 pub(crate) fn scratch<'f>(frame: &'f Frame<'_>, bytes: usize) -> Workspace<'f> {
-    let region = frame.tensor(DType::U8, &[bytes.max(1)]);
+    let region = frame.workspace(bytes);
     Workspace { ptr: region.ptr(), size: bytes, lifetime: core::marker::PhantomData }
 }
 
@@ -357,6 +426,49 @@ mod tests {
         for r in 0..ROWS {
             for c in 0..HIDDEN {
                 assert_eq!(got[r * HIDDEN + c], vals[r * WIDE + START + c], "row {r} col {c}");
+            }
+        }
+    }
+
+    /// `packed` hands back a window's own memory when it is one row of a wider
+    /// matrix (a decode step's slice of a fused projection) and a copy otherwise:
+    /// more rows make it strided, and an offset off the kernels' 16 bytes makes it
+    /// unusable in place. The values are the window's either way.
+    #[test]
+    fn packed_uses_a_one_row_window_in_place_and_copies_the_rest() {
+        const WIDE: usize = 12;
+        const HIDDEN: usize = 4;
+
+        let Some((ctx, stream)) = open_ctx() else { return };
+        let exec = Executor::new(ctx.clone(), stream.clone());
+        let arena = DeviceArena::with_capacity(ctx.clone(), 1 << 16).unwrap();
+        let frame = arena.frame();
+
+        let vals: Vec<f32> = (0..3 * WIDE).map(|i| i as f32).collect();
+        let rows3 = frame.tensor(DType::F32, &[3, WIDE]);
+        crate::testutil::upload(&ctx, &*stream, rows3.ptr(), &vals);
+        let row1 = frame.tensor(DType::F32, &[1, WIDE]);
+        crate::testutil::upload(&ctx, &*stream, row1.ptr(), &vals[..WIDE]);
+
+        // (view, expected to alias, first column, row count)
+        let cases = [
+            // One row, 16-byte aligned (4 f32): the memory is used where it is.
+            (row1.as_ref().slice(1, DimRange { start: 4, end: 4 + HIDDEN }), true, 4, 1),
+            // One row, starting 4 bytes past a 16-byte boundary: copied.
+            (row1.as_ref().slice(1, DimRange { start: 1, end: 1 + HIDDEN }), false, 1, 1),
+            // Three rows of a wider matrix: strided, copied.
+            (rows3.as_ref().slice(1, DimRange { start: 4, end: 4 + HIDDEN }), false, 4, 3),
+        ];
+        for (view, in_place, col, rows) in cases {
+            let src = view.ptr;
+            let got = packed(&exec, &frame, view).expect("packs");
+            assert_eq!(got.desc().layout, Layout::Contiguous, "column {col}, {rows} rows");
+            assert_eq!(got.ptr() == src, in_place, "column {col}, {rows} rows: in place or copied");
+            let values = crate::testutil::download(&ctx, &*stream, got.ptr(), rows * HIDDEN);
+            for r in 0..rows {
+                for c in 0..HIDDEN {
+                    assert_eq!(values[r * HIDDEN + c], vals[r * WIDE + col + c], "column {col}, row {r}, col {c}");
+                }
             }
         }
     }

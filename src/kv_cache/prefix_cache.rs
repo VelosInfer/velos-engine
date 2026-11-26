@@ -380,22 +380,12 @@ impl PrefixCache {
     ///
     /// Must run at a step boundary (the dedup frees pages the just-finished
     /// step may still read on another stream — same contract as `reclaim`).
-    pub fn save_tokens(
-        &mut self,
-        mgr: &mut KvCacheManager,
-        namespace: &str,
-        tokens: &[TokenId],
-        state: &mut KvPageTable,
-    ) -> Result<()> {
-        self.save_tokens_with_snapshots(mgr, namespace, tokens, state, true)
-    }
-
-    /// Like [`Self::save_tokens`], with optional rolling snapshot capture.
-    /// When the snapshot budget is exhausted, `false` still deduplicates and
-    /// indexes full append pages. Existing rolling snapshots remain intact.
+    /// With `capture_rolling` false, which a caller uses when the snapshot budget
+    /// is exhausted, it still deduplicates and indexes full append pages. Existing
+    /// rolling snapshots remain intact.
     /// A failed snapshot allocation can be retried with capture disabled;
     /// completed dedup and fills remain valid.
-    pub fn save_tokens_with_snapshots(
+    pub fn save_tokens(
         &mut self,
         mgr: &mut KvCacheManager,
         namespace: &str,
@@ -414,7 +404,7 @@ impl PrefixCache {
             let key = &tokens[depth..depth + align];
             let Some(&child) = tree.node(cur).children.get(key) else {
                 // The uncovered tail: one new node.
-                let seg = mgr.save_segment_with_snapshots(state, depth..end, capture_rolling)?;
+                let seg = mgr.save_segment(state, depth..end, capture_rolling)?;
                 let id = tree.add(Node {
                     tokens: tokens[depth..end].to_vec(),
                     children: HashMap::new(),
@@ -561,7 +551,7 @@ mod tests {
     fn run(m: &mut KvCacheManager, pc: &mut PrefixCache, tokens: &[TokenId]) -> KvPageTable {
         let mut t = m.new_page_table();
         m.allocate_tokens_page(&mut t, tokens.len()).unwrap();
-        pc.save_tokens(m, "ns", tokens, &mut t).unwrap();
+        pc.save_tokens(m, "ns", tokens, &mut t, true).unwrap();
         t
     }
 
@@ -611,7 +601,7 @@ mod tests {
 
         m.allocate_tokens_page(&mut b, 32).unwrap(); // B recomputes [0, 32)
         let before = m.pools()[0].allocated();
-        pc.save_tokens(&mut m, "ns", &b_tokens, &mut b).unwrap();
+        pc.save_tokens(&mut m, "ns", &b_tokens, &mut b, true).unwrap();
         assert_eq!(b.pages(0), &a.pages(0)[..2]); // duplicates swapped out
         assert_eq!(m.pools()[0].allocated(), before - 2);
 
@@ -633,7 +623,7 @@ mod tests {
             let tokens = ids(0, end);
             let mut a = run(&mut m, &mut pc, &tokens[..32]);
             m.allocate_tokens_page(&mut a, 16).unwrap();
-            pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+            pc.save_tokens(&mut m, "ns", &tokens, &mut a, false).unwrap();
 
             let hit = pc.find_prefix(&m, "ns", &tokens, usize::MAX);
             assert_eq!((hit.matched_tokens(), hit.reuse_tokens()), (48, 32));
@@ -644,7 +634,7 @@ mod tests {
             let before: Vec<_> = m.pools().iter().map(|p| p.allocated()).collect();
 
             // The step ends past the matching prefix, possibly mid-page.
-            pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut b, false).unwrap();
+            pc.save_tokens(&mut m, "ns", &tokens, &mut b, false).unwrap();
             assert_eq!(&b.pages(0)[..3], a.pages(0));
             assert_eq!(&b.pages(0)[3..], tail.as_slice());
             assert_eq!(m.pools()[0].allocated(), before[0] - 1);
@@ -682,7 +672,7 @@ mod tests {
         let tokens = ids(0, 48);
         let mut a = m.new_page_table();
         m.allocate_tokens_page(&mut a, 48).unwrap();
-        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+        pc.save_tokens(&mut m, "ns", &tokens, &mut a, false).unwrap();
         let mut b = m.new_page_table();
         m.allocate_tokens_page(&mut b, 32).unwrap();
         let mut fillers = Vec::new();
@@ -693,11 +683,11 @@ mod tests {
         }
         let before = m.pools()[0].allocated();
 
-        let err = pc.save_tokens(&mut m, "ns", &tokens, &mut b).unwrap_err();
+        let err = pc.save_tokens(&mut m, "ns", &tokens, &mut b, true).unwrap_err();
         assert!(matches!(err, hal_api::error::KernelError::OutOfMemory { .. }));
         assert_eq!(b.pages(0), &a.pages(0)[..2]);
         assert_eq!(m.pools()[0].allocated(), before - 2);
-        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut b, false).unwrap();
+        pc.save_tokens(&mut m, "ns", &tokens, &mut b, false).unwrap();
         assert_eq!(pc.find_prefix(&m, "ns", &tokens, 32).reuse_tokens(), 0);
 
         for table in &mut fillers {
@@ -719,10 +709,10 @@ mod tests {
         let tokens = ids(0, 64);
         let mut a = m.new_page_table();
         m.allocate_tokens_page(&mut a, 32).unwrap();
-        pc.save_tokens(&mut m, "ns", &tokens, &mut a).unwrap();
+        pc.save_tokens(&mut m, "ns", &tokens, &mut a, true).unwrap();
         m.allocate_tokens_page(&mut a, 32).unwrap();
         let before = allocated(&m);
-        pc.save_tokens(&mut m, "ns", &tokens, &mut a).unwrap();
+        pc.save_tokens(&mut m, "ns", &tokens, &mut a, true).unwrap();
         assert_eq!(pc.num_nodes(), 2);
         // Only the new node's rolling snapshots were added (2 swa + 1 state).
         assert_eq!(allocated(&m), before + 3);
@@ -772,7 +762,7 @@ mod tests {
         let tokens = ids(0, 48);
         let mut a = run(&mut m, &mut pc, &tokens[..32]);
         m.allocate_tokens_page(&mut a, 16).unwrap();
-        pc.save_tokens_with_snapshots(&mut m, "ns", &tokens, &mut a, false).unwrap();
+        pc.save_tokens(&mut m, "ns", &tokens, &mut a, false).unwrap();
         let mut other = run(&mut m, &mut pc, &ids(1000, 16));
         let hit = pc.find_prefix(&m, "ns", &tokens, usize::MAX);
         assert_eq!((hit.matched_tokens(), hit.reuse_tokens()), (48, 32));

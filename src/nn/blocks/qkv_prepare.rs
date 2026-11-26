@@ -11,7 +11,7 @@ use hal_api::tensor::TensorRef;
 use crate::nn::{Ctx, ParallelSpec};
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::{contiguous, linear, Weight};
+use super::{linear, packed, Weight};
 use crate::config::DecoderConfig;
 
 /// The split projection outputs: `q`/`k`/`v` as `[tokens, heads, head_dim]`
@@ -106,17 +106,18 @@ impl QkvPrepare<'_> {
 
         // split([q_part, kv_size, kv_size], dim=-1): carve each shard out of the
         // fused projection as a strided view and pack it to contiguous memory —
-        // `contiguous` derives the target desc and allocates it. With a gate, a
+        // `packed` copies it, or, when the view already is one run of memory (the
+        // decode step's single row), uses it where it lies. With a gate, a
         // query head is `2 * head_dim` wide and `q` is its first `head_dim` half,
         // `gate` the second — the non-interleaved `torch.chunk` split.
         let base = qkv.as_ref();
         let (mut q, gate) = if cfg.attn_output_gate {
-            let q = contiguous(
+            let q = packed(
                 ctx.exec,
                 frame,
                 base.as_strided(&[tokens, local_qo, hd], &[fused as isize, (2 * hd) as isize, 1]),
             )?;
-            let gate = contiguous(
+            let gate = packed(
                 ctx.exec,
                 frame,
                 base.slice(1, DimRange { start: hd, end: hd + 1 })
@@ -124,20 +125,20 @@ impl QkvPrepare<'_> {
             )?;
             (q, Some(gate))
         } else {
-            let q = contiguous(
+            let q = packed(
                 ctx.exec,
                 frame,
                 base.as_strided(&[tokens, local_qo, hd], &[fused as isize, hd as isize, 1]),
             )?;
             (q, None)
         };
-        let mut k = contiguous(
+        let mut k = packed(
             ctx.exec,
             frame,
             base.slice(1, DimRange { start: q_part, end: q_part + kv_size })
                 .as_strided(&[tokens, local_kv, hd], &[fused as isize, hd as isize, 1]),
         )?;
-        let v = contiguous(
+        let v = packed(
             ctx.exec,
             frame,
             base.slice(1, DimRange { start: q_part + kv_size, end: fused })

@@ -2,25 +2,25 @@
 //! attention layer — the engine's `begin_forward`. It composes the two owners
 //! that already live here, [`KvMeta`] (the ragged KV metadata) and [`PrefillPlan`]
 //! (the scheduler handle + device workspace), plus the token positions, and lends
-//! the [`Inputs`] view. A forward site states the staging once instead of
+//! the [`Inputs`] view. A forward site gets its inputs with one call instead of
 //! re-spelling the `KvMeta` → `ragged` → `PrefillPlan` → `prepared` → `Inputs`
 //! chain inline.
 //!
-//! # Why a scoped `with_inputs`, not an owned `Inputs`
+//! # Why `inputs` builds the `Inputs` per forward, not the batch
 //!
 //! [`PreparedAttn`](hal_api::PreparedAttn) borrows the plan's pinned host staging
 //! buffer (see [`PrefillPlan`]), so a struct owning both the plan and the prepared
 //! handle would be self-referential — not expressible safely. So the batch owns
-//! only the *reusable* backing; the short-lived `ragged` view and `prepared`
-//! handle are built inside [`ForwardBatch::with_inputs`] and lent to the body
-//! while they are alive, which keeps the borrow of the host buffer from escaping.
+//! only the *reusable* backing, and [`ForwardBatch::inputs`] builds the
+//! per-forward [`Inputs`], handle included, as a value that borrows the batch: it
+//! lives as long as the forward that reads it and cannot outlive the batch.
 
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
 use super::{Ctx, Inputs, KvCacheInputs, KvMeta, LinearAttnInputs, PrefillPlan};
 
-// Only the test-gated stub constructor needs these; `with_inputs` and the
+// Only the test-gated stub constructor needs these; `inputs` and the
 // fields do not.
 #[cfg(any(test, feature = "test-stubs"))]
 use crate::config::DecoderConfig;
@@ -29,7 +29,7 @@ use crate::tensor_mem::Frame;
 
 /// One forward's paged-attention batch state: the token positions and the two
 /// per-forward owners ([`KvMeta`], [`PrefillPlan`]). Build it from the frame in
-/// the forward, then call [`Self::with_inputs`] to run the scheduler and get the
+/// the forward, then call [`Self::inputs`] to run the scheduler and get the
 /// [`Inputs`] threaded into the model.
 pub struct ForwardBatch<'f> {
     positions: TensorRef<'f>,
@@ -41,6 +41,8 @@ pub struct ForwardBatch<'f> {
     /// The paged KV-cache binding (see [`Self::with_kv`]); `None` runs
     /// attention over the forward's own `k`/`v` only.
     kv_cache: Option<KvCacheInputs<'f>>,
+    /// See [`Inputs::eager_attention`].
+    eager_attention: bool,
 }
 
 impl<'f> ForwardBatch<'f> {
@@ -69,7 +71,7 @@ impl<'f> ForwardBatch<'f> {
     /// it ([`PrefillPlan::new`]). Neither state binding is attached; add them
     /// with [`Self::with_linear`] / [`Self::with_kv`].
     pub fn new(positions: TensorRef<'f>, kv: KvMeta<'f>, plan: PrefillPlan<'f>) -> Self {
-        Self { positions, kv, plan, linear: None, kv_cache: None }
+        Self { positions, kv, plan, linear: None, kv_cache: None, eager_attention: false }
     }
 
     /// Bind the paged KV cache this forward's full-attention layers append to
@@ -88,20 +90,26 @@ impl<'f> ForwardBatch<'f> {
         self
     }
 
-    /// Run the scheduler once and lend this forward's [`Inputs`] to `run`. The
-    /// `ragged` view and the `prepared` handle live only for the call — which is
-    /// what keeps the plan's borrowed host buffer from escaping (see the module
-    /// docs).
-    pub fn with_inputs<R>(&self, cx: &Ctx<'_>, run: impl FnOnce(&Inputs<'_>) -> Result<R>) -> Result<R> {
+    /// Keep attention out of recorded graphs (see [`Inputs::eager_attention`]).
+    pub fn with_eager_attention(mut self, eager: bool) -> Self {
+        self.eager_attention = eager;
+        self
+    }
+
+    /// Runs the scheduler once for this forward and returns its [`Inputs`], the view
+    /// every layer reads. The prepared plan handle inside borrows this batch's plan
+    /// (see the module docs), so the inputs cannot outlive the batch.
+    pub fn inputs(&self, cx: &Ctx<'_>) -> Result<Inputs<'_>> {
         let ragged = self.kv.ragged();
-        let prepared = self.plan.prepared(cx.exec, &ragged)?;
-        run(&Inputs {
+        let prefill = self.plan.prepared(cx.exec, &ragged)?;
+        Ok(Inputs {
             positions: self.positions,
             ragged,
             prefill_shape: self.plan.shape(),
-            prefill: &prepared,
+            prefill,
             linear: self.linear,
             kv: self.kv_cache,
+            eager_attention: self.eager_attention,
         })
     }
 }

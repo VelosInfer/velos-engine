@@ -16,13 +16,13 @@
 //! synchronized before the frame drops.
 
 use core::marker::PhantomData;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use hal_api::backend::DeviceContext;
 use hal_api::device::DeviceId;
 use hal_api::dtype::DType;
-use hal_api::error::Result;
+use hal_api::error::{KernelError, Result};
 use hal_api::memory::{Allocation, MemoryKind, Workspace};
 use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorMut, QuantizedTensorRef, ScaleLayout};
 use hal_api::shape::{Layout, MAX_RANK, Shape};
@@ -38,6 +38,17 @@ pub struct Tensor<'a> {
     desc: TensorDesc,
     device: DeviceId,
     _frame: PhantomData<&'a ()>,
+}
+
+impl<'a> Tensor<'a> {
+    /// A tensor over memory that is already placed, from its address and
+    /// description: a re-description of a tensor's own bytes, or a window of one.
+    ///
+    /// The caller guarantees `ptr`/`desc` name live memory of the frame `'a`
+    /// stands for, and that no other `&mut` view of those bytes is in use.
+    pub(crate) fn from_parts(ptr: DevicePtr, desc: TensorDesc, device: DeviceId) -> Self {
+        Self { ptr, desc, device, _frame: PhantomData }
+    }
 }
 
 impl Tensor<'_> {
@@ -223,6 +234,10 @@ pub struct DeviceArena {
     pinned_capacity: usize,
     pinned_cursor: Cursor,
     backing: Backing,
+    /// How many times a workspace is charged ([`Frame::workspace`]): 1 on a real
+    /// arena, more on a counting one, so an arena sized from it has room behind
+    /// every workspace.
+    workspace_factor: usize,
     /// Number of open frames; only the youngest may allocate, because dropping
     /// it rewinds the cursors past anything an older frame took meanwhile.
     depth: Cell<usize>,
@@ -263,6 +278,7 @@ impl DeviceArena {
             pinned_capacity: pinned.map_or(0, |p| p.size),
             pinned_cursor: Cursor::new(),
             backing: Backing::Real { ctx, slab, pinned },
+            workspace_factor: 1,
             depth: Cell::new(0),
         })
     }
@@ -272,6 +288,14 @@ impl DeviceArena {
     /// `preferred_alignment` so the measured peak matches a real run. Its pinned
     /// scratch has no host memory behind it: never write through it.
     pub fn counting(device: DeviceId, align: usize) -> Self {
+        Self::counting_with_workspace_factor(device, align, 1)
+    }
+
+    /// A counting arena that charges every workspace `factor` times its size (see
+    /// [`Frame::workspace`]). Activations and staging are counted exactly; the
+    /// scratch an operator asks for is sized by the operator's backend, which is
+    /// what a margin is for.
+    pub fn counting_with_workspace_factor(device: DeviceId, align: usize, factor: usize) -> Self {
         Self {
             device,
             base: DevicePtr { base: 0, byte_offset: 0 },
@@ -282,6 +306,7 @@ impl DeviceArena {
             pinned_capacity: usize::MAX,
             pinned_cursor: Cursor::new(),
             backing: Backing::Counting,
+            workspace_factor: factor.max(1),
             depth: Cell::new(0),
         }
     }
@@ -289,13 +314,33 @@ impl DeviceArena {
     /// Opens a scope; all tensors and pinned scratch allocated from it are freed
     /// when it drops.
     pub fn frame(&self) -> Frame<'_> {
+        self.open(Trace::Off)
+    }
+
+    /// A frame that notes, before each step of its layer, the state a replay will
+    /// need (see [`Frame::checkpoint`]). Take the result with
+    /// [`Frame::take_trace`] before the frame drops.
+    pub(crate) fn frame_recording(&self) -> Frame<'_> {
+        self.open(Trace::Record(RefCell::new(LayerTrace::default())))
+    }
+
+    /// A frame that can bring back what `trace` recorded (see [`Frame::resume`]).
+    pub(crate) fn frame_replaying(&self, trace: Arc<LayerTrace>) -> Frame<'_> {
+        self.open(Trace::Replay(trace))
+    }
+
+    fn open(&self, trace: Trace) -> Frame<'_> {
         let depth = self.depth.get();
         self.depth.set(depth + 1);
+        let (mark, pinned_mark) = (self.cursor.at.get(), self.pinned_cursor.at.get());
         Frame {
             arena: self,
-            mark: self.cursor.at.get(),
-            pinned_mark: self.pinned_cursor.at.get(),
+            mark,
+            pinned_mark,
             depth,
+            slots: RefCell::new(Vec::new()),
+            trace,
+            anchor: Cell::new(FramePos { device: mark, pinned: pinned_mark }),
         }
     }
 
@@ -358,11 +403,64 @@ impl Drop for DeviceArena {
 /// frame started, a bulk free of every tensor and pinned buffer taken from it.
 /// It does not synchronize: work queued against its memory must be complete by
 /// then.
+///
+/// A frame also keeps a table of **named tensors**: [`put`](Frame::put) files a
+/// tensor under a key and [`take`](Frame::take) hands it back, which is how the
+/// pieces of one layer pass tensors to each other without sharing locals. The keys
+/// mean nothing here. What a frame can do with the table is be *traced*: a
+/// recording frame ([`DeviceArena::frame_recording`]) notes, before each step of a
+/// layer, where its cursors stood and which keys were live; a replaying frame
+/// ([`DeviceArena::frame_replaying`]) puts exactly that back on
+/// [`resume`](Frame::resume), so a step that runs after others were skipped finds
+/// the tensors they made, at the addresses they were made at.
 pub struct Frame<'a> {
     arena: &'a DeviceArena,
     mark: usize,
     pinned_mark: usize,
     depth: usize,
+    /// The named tensors currently on offer, as plain addresses.
+    slots: RefCell<Vec<Slot>>,
+    trace: Trace,
+    /// Where the cursors stood at the last [`resume`](Frame::resume), or at the
+    /// start: a cursor still there means nothing was allocated since.
+    anchor: Cell<FramePos>,
+}
+
+/// Where a [`Frame`] has allocated up to, on both regions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FramePos {
+    device: usize,
+    pinned: usize,
+}
+
+/// One named tensor of a frame: its address and description, not a borrow.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    key: &'static str,
+    ptr: DevicePtr,
+    desc: TensorDesc,
+    device: DeviceId,
+}
+
+/// The frame's state when a step of its layer was about to start.
+#[derive(Clone, Debug)]
+struct Checkpoint {
+    pos: FramePos,
+    slots: Vec<Slot>,
+}
+
+/// What a recording frame saw of its layer: one [`Checkpoint`] per step, in order.
+/// A replaying frame is built from it.
+#[derive(Clone, Debug, Default)]
+pub struct LayerTrace {
+    at: Vec<Checkpoint>,
+}
+
+/// Whether, and how, a frame follows a [`LayerTrace`].
+enum Trace {
+    Off,
+    Record(RefCell<LayerTrace>),
+    Replay(Arc<LayerTrace>),
 }
 
 /// A window of the arena's pinned host region. Reading or writing it from the
@@ -382,6 +480,27 @@ impl Staging<'_> {
 }
 
 impl Frame<'_> {
+    /// The frame's current allocation position.
+    fn position(&self) -> FramePos {
+        FramePos { device: self.arena.cursor.at.get(), pinned: self.arena.pinned_cursor.at.get() }
+    }
+
+    /// Moves the allocation position to `pos`, taken earlier from this frame. A
+    /// forward move skips over what a step that was not run would have allocated;
+    /// the frame still rewinds to its own mark when it drops.
+    fn seek(&self, pos: FramePos) {
+        self.assert_innermost();
+        assert!(
+            pos.device >= self.mark && pos.pinned >= self.pinned_mark,
+            "seek to a position before the frame started"
+        );
+        self.arena.cursor.at.set(pos.device);
+        self.arena.pinned_cursor.at.set(pos.pinned);
+        // Keep the high-water marks honest: the skipped allocations were made.
+        self.arena.cursor.high_water.set(self.arena.cursor.high_water.get().max(pos.device));
+        self.arena.pinned_cursor.high_water.set(self.arena.pinned_cursor.high_water.get().max(pos.pinned));
+    }
+
     /// `bytes` of pinned host memory, valid until the frame drops. Copies queued
     /// from or into it must complete (synchronize) before then.
     pub(crate) fn pinned_scratch(&self, bytes: usize) -> Staging<'_> {
@@ -398,8 +517,32 @@ impl Frame<'_> {
         );
     }
 
-    /// Allocates a contiguous tensor of `dtype` and `shape` in the arena.
+    /// Scratch for an operator that takes its temporaries as a workspace: `bytes`
+    /// (at least one) of device memory, as a `U8` tensor. **Every workspace is
+    /// requested here**, not through [`tensor`](Self::tensor), so that whatever
+    /// margin sizing wants behind workspaces is applied in this one place: a
+    /// counting arena charges `workspace_factor` times `bytes` (and hands out the
+    /// same address), the real arena exactly `bytes`.
+    pub fn workspace(&self, bytes: usize) -> Tensor<'_> {
+        self.assert_innermost();
+        let n = bytes.max(1);
+        let ptr = self.arena.bump(n.saturating_mul(self.arena.workspace_factor));
+        Tensor { ptr, desc: TensorDesc { dtype: DType::U8, shape: to_shape(&[n]), layout: Layout::Contiguous }, device: self.arena.device, _frame: PhantomData }
+    }
+
+    /// Pinned host memory used as an operator's workspace (the attention plan stages
+    /// its work lists through it): [`pinned_scratch`](Self::pinned_scratch), charged
+    /// like [`workspace`](Self::workspace).
+    pub(crate) fn pinned_workspace(&self, bytes: usize) -> Staging<'_> {
+        self.assert_innermost();
+        let ptr = self.arena.bump_pinned(bytes.saturating_mul(self.arena.workspace_factor));
+        Staging { workspace: Workspace { ptr, size: bytes, lifetime: PhantomData } }
+    }
+
+    /// Allocates a contiguous tensor of `dtype` and `shape` in the arena: an
+    /// activation, counted exactly. Not for scratch: see [`workspace`](Self::workspace).
     pub fn tensor(&self, dtype: DType, shape: &[usize]) -> Tensor<'_> {
+        debug_assert!(dtype != DType::U8, "scratch is requested with Frame::workspace, so that its margin is applied in one place");
         self.assert_innermost();
         let elems: usize = shape.iter().product();
         let ptr = self.arena.bump(elems * dtype_bytes(dtype));
@@ -433,6 +576,94 @@ impl Frame<'_> {
         let packed = self.tensor(dtype, logical_shape);
         let scales = self.tensor(DType::F32, &[num_scales]);
         QuantTensor { packed, scales, scheme, pack, scale_layout, logical_shape: to_shape(logical_shape) }
+    }
+}
+
+impl Frame<'_> {
+    /// Files `t` under `key`, for a later [`take`](Self::take) or
+    /// [`get`](Self::get) on this frame. The key is only a name: one name, one
+    /// tensor at a time. `t` must have come from this frame.
+    pub fn put(&self, key: &'static str, t: Tensor<'_>) {
+        debug_assert!(self.holds(t.ptr, self.arena.cursor.at.get()), "`{key}` was not allocated from this frame");
+        let mut slots = self.slots.borrow_mut();
+        debug_assert!(slots.iter().all(|s| s.key != key), "`{key}` put twice");
+        slots.push(Slot { key, ptr: t.ptr, desc: t.desc, device: t.device });
+    }
+
+    /// The tensor filed under `key`, removed from the table; an error if none is.
+    pub fn take(&self, key: &'static str) -> Result<Tensor<'_>> {
+        self.take_opt(key).ok_or_else(|| KernelError::Internal(format!("no tensor `{key}` in this frame")))
+    }
+
+    /// The tensor filed under `key`, removed from the table, if there is one.
+    pub fn take_opt(&self, key: &'static str) -> Option<Tensor<'_>> {
+        let mut slots = self.slots.borrow_mut();
+        let at = slots.iter().position(|s| s.key == key)?;
+        let s = slots.swap_remove(at);
+        Some(Tensor { ptr: s.ptr, desc: s.desc, device: s.device, _frame: PhantomData })
+    }
+
+    /// A read-only view of the tensor filed under `key`, which stays filed.
+    pub fn get(&self, key: &'static str) -> Option<TensorRef<'_>> {
+        let slots = self.slots.borrow();
+        let s = slots.iter().find(|s| s.key == key)?;
+        Some(TensorRef { ptr: s.ptr, desc: s.desc, device: s.device, lifetime: PhantomData })
+    }
+
+    /// Whether `ptr` lies in this frame's device bytes, up to the offset `upto`.
+    fn holds(&self, ptr: DevicePtr, upto: usize) -> bool {
+        let base = self.arena.base;
+        ptr.base == base.base
+            && ptr.byte_offset >= base.byte_offset
+            && (self.mark..=upto).contains(&(ptr.byte_offset - base.byte_offset))
+    }
+
+    /// On a recording frame, notes the state before step `step` of its layer:
+    /// where the cursors stand and which tensors are filed. Steps are noted in
+    /// order, from 0. Does nothing on any other frame.
+    pub(crate) fn checkpoint(&self, step: usize) {
+        if let Trace::Record(trace) = &self.trace {
+            let mut trace = trace.borrow_mut();
+            debug_assert_eq!(trace.at.len(), step, "steps are checkpointed in order");
+            trace.at.push(Checkpoint { pos: self.position(), slots: self.slots.borrow().clone() });
+        }
+    }
+
+    /// On a replaying frame, puts back the state the recording noted before step
+    /// `step`: the cursors move there and the filed tensors are the ones filed
+    /// then, so what the steps skipped since would have allocated and filed is in
+    /// place. Does nothing on any other frame.
+    ///
+    /// If steps ran since the last resume, they must have allocated exactly what
+    /// the recorded ones did, or this is an error: the frame has drifted from its
+    /// recording, and the addresses a recorded graph holds no longer line up.
+    pub(crate) fn resume(&self, step: usize) -> Result<()> {
+        let Trace::Replay(trace) = &self.trace else { return Ok(()) };
+        let cp = trace
+            .at
+            .get(step)
+            .ok_or_else(|| KernelError::Internal(format!("the recorded layer has no step {step}")))?;
+        let here = self.position();
+        let behind = here.device <= cp.pos.device && here.pinned <= cp.pos.pinned;
+        if !behind || (here != self.anchor.get() && here != cp.pos) {
+            return Err(KernelError::Internal(format!(
+                "layer frame drifted from its recording before step {step}: at {here:?}, recorded {:?}",
+                cp.pos
+            )));
+        }
+        debug_assert!(cp.slots.iter().all(|s| self.holds(s.ptr, cp.pos.device)), "a recorded tensor lies outside the frame");
+        self.seek(cp.pos);
+        *self.slots.borrow_mut() = cp.slots.clone();
+        self.anchor.set(cp.pos);
+        Ok(())
+    }
+
+    /// What a recording frame noted, leaving it empty; `None` on any other frame.
+    pub(crate) fn take_trace(&self) -> Option<LayerTrace> {
+        match &self.trace {
+            Trace::Record(trace) => Some(trace.take()),
+            _ => None,
+        }
     }
 }
 
@@ -655,5 +886,132 @@ mod tests {
         for i in 0..HID {
             assert!((got[i] - xv[i] * inv).abs() < 1e-5, "{} vs {}", got[i], xv[i] * inv);
         }
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::*;
+
+    use hal_api::device::DeviceKind;
+
+    fn counting() -> DeviceArena {
+        DeviceArena::counting(DeviceId { kind: DeviceKind::Cpu, index: 0 }, 64)
+    }
+
+    #[test]
+    fn a_tensor_is_filed_by_name_and_taken_once() {
+        let arena = counting();
+        let f = arena.frame();
+        let t = f.tensor(DType::F32, &[4]);
+        let ptr = t.ptr();
+        f.put("t", t);
+        assert_eq!(f.get("t").unwrap().ptr, ptr, "a view leaves it filed");
+        assert_eq!(f.take("t").unwrap().ptr(), ptr);
+        assert!(f.take_opt("t").is_none());
+        assert!(f.take("t").is_err());
+    }
+
+    /// What a replay needs from a recording: a fresh frame, told to resume before a
+    /// step, files the tensors that step's predecessors had filed, at their
+    /// addresses, and allocates from where the recorded frame stood.
+    #[test]
+    fn a_replaying_frame_brings_back_what_skipped_steps_filed() {
+        let arena = counting();
+        let (a_ptr, next, trace) = {
+            let f = arena.frame_recording();
+            f.checkpoint(0);
+            let a = f.tensor(DType::F32, &[16]);
+            let a_ptr = a.ptr();
+            f.put("a", a);
+            f.tensor(DType::F32, &[8]); // private to the step, but it moves the cursor
+            f.checkpoint(1);
+            let next = f.tensor(DType::F32, &[2]).ptr();
+            (a_ptr, next, f.take_trace().expect("a recording frame has a trace"))
+        };
+
+        let f = arena.frame_replaying(Arc::new(trace));
+        f.resume(1).unwrap(); // step 0 was skipped
+        assert_eq!(f.take("a").unwrap().ptr(), a_ptr);
+        assert!(f.take_opt("a").is_none(), "a tensor is taken once");
+        assert_eq!(f.tensor(DType::F32, &[2]).ptr(), next, "allocation resumes where the recording left off");
+    }
+
+    #[test]
+    fn a_replaying_frame_notices_when_it_drifts() {
+        let arena = counting();
+        let trace = {
+            let f = arena.frame_recording();
+            f.checkpoint(0);
+            f.tensor(DType::F32, &[16]);
+            f.checkpoint(1);
+            f.take_trace().unwrap()
+        };
+        let f = arena.frame_replaying(Arc::new(trace));
+        f.resume(0).unwrap();
+        f.tensor(DType::F32, &[4]); // step 0 ran, but allocated less than it did when recorded
+        assert!(f.resume(1).is_err());
+    }
+
+    #[test]
+    fn checkpoint_and_resume_do_nothing_on_an_ordinary_frame() {
+        let arena = counting();
+        let f = arena.frame();
+        f.checkpoint(0);
+        f.resume(0).unwrap();
+        assert!(f.take_trace().is_none());
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    use hal_api::device::DeviceKind;
+
+    fn device() -> DeviceId {
+        DeviceId { kind: DeviceKind::Cpu, index: 0 }
+    }
+
+    /// A workspace is the one allocation a sizing arena charges extra for: it hands
+    /// out the same addresses a real arena would, but counts `factor` times the
+    /// bytes, so the arena sized from it has room behind every workspace.
+    #[test]
+    fn a_counting_arena_charges_workspaces_a_factor_and_activations_nothing_extra() {
+        let plain = DeviceArena::counting(device(), 64);
+        let charged = DeviceArena::counting_with_workspace_factor(device(), 64, 3);
+        for arena in [&plain, &charged] {
+            let f = arena.frame();
+            let a = f.tensor(DType::F32, &[16]); // 64 B, an activation
+            let w = f.workspace(100);
+            let b = f.tensor(DType::F32, &[16]);
+            assert_eq!((a.ptr().byte_offset, w.ptr().byte_offset), (0, 64), "addresses of what comes before");
+            assert_eq!(w.desc().dtype, DType::U8);
+            assert_eq!(b.ptr().byte_offset, if std::ptr::eq(arena, &plain) { 192 } else { 384 });
+        }
+        assert_eq!(plain.high_water(), 192 + 64);
+        assert_eq!(charged.high_water(), 384 + 64);
+        // Pinned workspaces are charged the same way; staging is not.
+        let f = charged.frame();
+        f.pinned_scratch(10);
+        assert_eq!(charged.pinned_high_water(), 10);
+        f.pinned_workspace(10);
+        assert_eq!(charged.pinned_high_water(), 64 + 30);
+    }
+
+    #[test]
+    fn a_workspace_is_at_least_one_byte() {
+        let arena = DeviceArena::counting(device(), 1);
+        let f = arena.frame();
+        assert_eq!(f.workspace(0).desc().shape.dims[0], 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "Frame::workspace")]
+    fn scratch_is_not_requested_as_a_u8_activation() {
+        let arena = DeviceArena::counting(device(), 1);
+        let f = arena.frame();
+        let _ = f.tensor(DType::U8, &[16]);
     }
 }

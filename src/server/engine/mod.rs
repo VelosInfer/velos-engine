@@ -5,9 +5,12 @@
 //! ```text
 //! SchedulerCommand ─→ SchedulerCore ─→ SchedulerEvent
 //!                       │ FcfsPolicy
-//!                       ├ KvContextCache ── KvCacheManager ─┐ shared page tables
-//!                       └ RunnerWorker ──── ModelRunner ────┘
+//!                       ├ dyn ContextCache ── KvContext (over KvCacheManager)
+//!                       └ dyn StepRunner ──── ModelRunner (under TP, in a TpRunner)
 //! ```
+//!
+//! The scheduler runs against the two interfaces; this module only builds the
+//! implementations and hands them over.
 //!
 //! Under tensor parallelism (`spec.tp > 1`) the engine runs one such stack per
 //! rank, each on its own thread and device: rank 0 on `velos-engine`, the
@@ -19,17 +22,13 @@
 //! that rank's thread; [`EngineCore::spawn`] returns once every rank's
 //! bring-up has succeeded, or one has failed.
 
-mod context_cache;
+mod budget;
 mod kv_specs;
 pub(crate) mod resident;
 mod tp;
-mod worker;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::JoinHandle;
@@ -39,19 +38,18 @@ use hal_api::dtype::DType;
 use hal_api::{CommId, Communicator, Registry};
 
 use crate::config::ModelConfig;
+use crate::kv_cache::{KvCacheManager, KvContext, KvPageTable};
 use crate::models::{ModelFamily, family_for};
 use crate::nn::ParallelSpec;
 use crate::nn::blocks::GatedDeltaNetConfig;
-use crate::runner::{ModelRunner, RunnerConfig};
+use crate::runner::{GraphConfig, KvBinding, ModelRunner, RunnerConfig, StepLimits};
 use crate::scheduler::policy::Budget;
 use crate::scheduler::{CommandSource, FcfsPolicy, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent};
 use crate::weight_daemon::{device_for, placements};
 use crate::weights::components::Placement;
 
-use context_cache::{KvContextCache, KvState, SharedKv};
 use kv_specs::KvSizing;
-use tp::{FollowerSource, LeaderSource, Peers, Rendezvous};
-use worker::RunnerWorker;
+use tp::{FollowerSource, LeaderSource, Peers, Rendezvous, TpRunner};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineError(pub String);
@@ -76,7 +74,7 @@ pub const DEFAULT_MAX_MODEL_LEN: usize = 4096;
 
 /// What the engine runs, and how big its batches and cache are. Sizes are
 /// per rank: every tensor-parallel rank reserves the same cache for its shard.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EngineConfig {
     /// The model's `config.json`.
     pub config_path: PathBuf,
@@ -95,12 +93,25 @@ pub struct EngineConfig {
     pub max_num_seqs: usize,
     /// Token positions per batch.
     pub max_num_batched_tokens: usize,
-    /// K/V tokens to reserve across all requests; `None` →
-    /// `max_num_seqs * max_model_len`.
+    /// K/V tokens to reserve across all requests; `None` → what the device has
+    /// free once the weights, the activation arena and the decode graphs are in
+    /// place, times `gpu_memory_utilization`, up to `max_num_seqs * max_model_len`.
     pub kv_cache_tokens: Option<usize>,
+    /// The share of the memory still free after the fixed parts that the KV cache
+    /// may map, in `(0, 1]`. Ignored when `kv_cache_tokens` is given.
+    pub gpu_memory_utilization: f64,
+    /// The share of the device's memory mapped ahead in each KV pool (at most the
+    /// pool's cap), so the first requests find physical behind their pages. The
+    /// rest of a pool is mapped when a request needs it.
+    pub kv_premap_fraction: f64,
     /// GDN prefix checkpoint slots in addition to active states. `None` uses
     /// `max_num_seqs`; `Some(0)` disables state snapshots but keeps Append dedup.
     pub prefix_state_slots: Option<usize>,
+    /// Replay recorded CUDA graphs for decode steps instead of launching each
+    /// kernel (see [`crate::runner::GraphConfig`]). Off by default; everything
+    /// else about serving is the same either way. Applies to single-rank runs on a
+    /// backend that records graphs; otherwise decode stays eager.
+    pub decode_graphs: bool,
 }
 
 impl EngineConfig {
@@ -114,7 +125,10 @@ impl EngineConfig {
             max_num_seqs: 1024,
             max_num_batched_tokens: 8192,
             kv_cache_tokens: None,
+            gpu_memory_utilization: 0.9,
+            kv_premap_fraction: 0.02,
             prefix_state_slots: None,
+            decode_graphs: false,
         }
     }
 }
@@ -246,6 +260,50 @@ fn join_all(ranks: Vec<JoinHandle<EngineResult<()>>>) -> EngineResult<()> {
     result
 }
 
+/// Whether this rank records decode graphs: `cfg` asks for it and the rank can run
+/// it. Says why when a request could not be honoured; decode then runs eagerly.
+fn graphs_wanted(cfg: &EngineConfig, ctx: &Arc<dyn DeviceContext>) -> bool {
+    if !cfg.decode_graphs {
+        return false;
+    }
+    if cfg.spec.tp > 1 {
+        tracing::warn!(tp = cfg.spec.tp, "decode graphs are not supported under tensor parallelism; decode runs eagerly");
+        return false;
+    }
+    if !ctx.capabilities().features.graph_capture {
+        tracing::warn!(backend = ctx.backend_name(), "this backend cannot record graphs; decode runs eagerly");
+        return false;
+    }
+    true
+}
+
+/// The decode-graph setup once [`graphs_wanted`]: the padding page, taken from every
+/// pool for the engine's life, and the buckets. `None` leaves decode eager when the
+/// page could not be reserved.
+fn decode_graphs(
+    cfg: &EngineConfig,
+    ctx: &Arc<dyn DeviceContext>,
+    c: &ModelConfig,
+    manager: &mut KvCacheManager,
+    act: DType,
+    max_model_len: usize,
+) -> Option<(GraphConfig, KvPageTable)> {
+    let binding = KvBinding::new(c, manager, cfg.spec, act, ctx.device());
+    match binding.reserve_padding(manager) {
+        Ok((table, page)) => {
+            let buckets = GraphConfig::buckets_up_to(cfg.max_num_seqs.min(MAX_GRAPH_BATCH));
+            Some((GraphConfig { buckets, max_context: max_model_len, padding_page: page, eager_attention: false }, table))
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not reserve the graph padding page; decode runs eagerly");
+            None
+        }
+    }
+}
+
+/// The largest decode batch that gets a graph; a bigger batch runs eagerly.
+const MAX_GRAPH_BATCH: usize = 256;
+
 struct AbortOnExit<'a>(&'a Rendezvous);
 
 impl Drop for AbortOnExit<'_> {
@@ -272,6 +330,9 @@ fn serve(
     let weights = meet.agree(resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err))?;
     let model = meet.agree(family.build_model(&*weights).map_err(err))?;
     let act = DType::Bf16;
+    // The graphs' padding rows take one page (and one state slot) from every pool for
+    // the engine's life; the pools are sized to hold them besides what the requests need.
+    let graphs = graphs_wanted(cfg, &ctx);
     let sizing = KvSizing {
         tokens: match cfg.kv_cache_tokens {
             Some(tokens) => tokens,
@@ -279,7 +340,10 @@ fn serve(
         },
         seqs: cfg.max_num_seqs,
         snapshots: cfg.prefix_state_slots.unwrap_or(cfg.max_num_seqs),
+        held: usize::from(graphs),
     };
+    // The KV pools reserve address space only. What they may map is settled below,
+    // once everything that is allocated up front is in place.
     let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, c, linear, cfg.spec, act, sizing))?;
     let align = manager.segment_alignment();
     meet.agree(if cfg.max_num_batched_tokens < align {
@@ -287,14 +351,61 @@ fn serve(
     } else {
         Ok(())
     })?;
-    let runner = meet.agree(ModelRunner::new(ctx, model, c, &manager, RunnerConfig { spec: cfg.spec, act, comm }).map_err(err))?;
+    let mut manager = manager;
+    let (graph, padding) = match graphs.then(|| decode_graphs(cfg, &ctx, c, &mut manager, act, max_model_len)).flatten() {
+        Some((graph, table)) => (Some(graph), Some(table)),
+        None => (None, None),
+    };
+    // The largest step, which the activation arena is sized for once and a step
+    // beyond which the runner refuses.
+    let step_limits = StepLimits { max_tokens: cfg.max_num_batched_tokens, max_seqs: cfg.max_num_seqs, max_context: max_model_len };
+    let free_before_arena = budget::memory(ctx.allocator().memory_info());
+    let runner = meet.agree(
+        ModelRunner::new(ctx.clone(), model, c, &manager, RunnerConfig { spec: cfg.spec, act, comm, limits: step_limits, graph }).map_err(err),
+    )?;
+    let mut runner = runner;
+    runner.warm_graphs();
 
-    let kv: SharedKv = Rc::new(RefCell::new(KvState {
-        manager,
-        page_limits,
-        entries: HashMap::new(),
-        poisoned: false,
-    }));
+    // What the KV cache may map: the memory still free now, which is what the
+    // weights, the arena and the graphs have left. Every rank takes the smallest
+    // cap any rank can afford, so they all schedule against the same capacity.
+    let free_after_fixed = budget::memory(ctx.allocator().memory_info());
+    let kv_budget = match (cfg.kv_cache_tokens, &free_after_fixed) {
+        (None, Some(m)) => Some((m.available as f64 * cfg.gpu_memory_utilization) as u64),
+        _ => None,
+    };
+    let facts = budget::pool_facts(&manager, &page_limits, max_model_len);
+    let page_limits = meet.agree_min(Ok(budget::derive_limits(&facts, kv_budget)))?;
+    let padding_pages = usize::from(padding.is_some());
+    meet.agree(budget::check(&facts, &page_limits, max_model_len, padding_pages, kv_budget))?;
+    let ahead = budget::premap_bytes(&facts, &page_limits, free_after_fixed.as_ref().map(|m| m.total), cfg.kv_premap_fraction, kv_budget);
+    let premapped: Vec<usize> = ahead
+        .iter()
+        .enumerate()
+        .map(|(pool, &bytes)| {
+            manager.prewarm(pool, bytes).unwrap_or_else(|e| {
+                tracing::warn!(pool, bytes, error = %e, "could not map kv cache memory ahead; it is mapped as requests use it");
+                0
+            })
+        })
+        .collect();
+    tracing::info!(
+        "{}",
+        budget::Report {
+            rank,
+            total: free_after_fixed.as_ref().map(|m| m.total),
+            free_before_arena: free_before_arena.as_ref().map(|m| m.available),
+            free_after_fixed: free_after_fixed.as_ref().map(|m| m.available),
+            free_after_premap: budget::memory(ctx.allocator().memory_info()).map(|m| m.available),
+            utilization: cfg.gpu_memory_utilization,
+            budget: kv_budget,
+            arena: (runner.arena_bytes(), runner.arena_pinned_bytes()),
+            graphs: runner.graph_buffer_bytes(),
+            max_model_len,
+            pools: facts.iter().zip(&page_limits).zip(&premapped).map(|((p, &cap), &mapped)| (*p, cap, mapped)).collect(),
+        }
+    );
+
     let budget = Budget {
         total_tokens: cfg.max_num_batched_tokens,
         prefill_tokens: cfg.max_num_batched_tokens,
@@ -303,12 +414,8 @@ fn serve(
     };
     let core = SchedulerCore::new(
         SchedulerConfig::default(),
-        Box::new(KvContextCache::new(
-            kv.clone(),
-            sizing.seqs,
-            sizing.snapshots,
-        )),
-        Box::new(RunnerWorker::new(runner, kv.clone(), peers)),
+        Box::new(KvContext::new(manager, page_limits, sizing.seqs, sizing.snapshots).with_max_context(max_model_len)),
+        Box::new(TpRunner::new(runner, peers)),
         Box::new(FcfsPolicy::new(budget)),
     );
     let mut core = meet.agree(core.map_err(err))?;
@@ -330,14 +437,14 @@ fn serve(
         let _ = tx.send(Ok(EngineInfo { max_model_len }));
     }
     let result = core.run_from(&mut *commands, events).map_err(err);
-    drop(core);
     // A failed device completion check cannot establish that kernels stopped
-    // reading their weights or cache. Keep those allocations quarantined;
-    // this engine has stopped and must never reuse them.
-    let poisoned = kv.borrow().poisoned;
+    // reading their weights or cache. Keep those allocations quarantined; this
+    // engine has stopped and must never reuse them. (The cache keeps its own pools
+    // when it is dropped poisoned.)
+    let poisoned = core.poisoned();
+    drop(core);
     if poisoned {
         std::mem::forget(weights);
-        std::mem::forget(kv);
     }
     result
 }

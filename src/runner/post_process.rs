@@ -1,0 +1,952 @@
+//! Post-processing and sampling: from the layer stack's output to the step's tokens.
+//!
+//! The model's [`PostProcess`](crate::nn::PostProcess) (final norm and `lm_head`)
+//! projects the **last** row of every sequence that asked for a sample to logits
+//! ([`ModelRunner::logits`]). They are widened to F32 on the device (`cast`), and
+//! [`ModelRunner::pick_tokens`] chooses one token per row: a sequence at
+//! temperature `0` takes a top-k = 1 draw over the logits (a tie at the maximum is
+//! drawn at random) in a [`GreedySampler`]; the others are tempered by a device
+//! softmax and drawn by the backend's sampling kernel (FlashInfer on CUDA) under
+//! their top-k/top-p cut, in a [`TemperedSampler`]. Only the drawn ids come back.
+//!
+//! A request can supply [`SequenceRng`] so batching, reordering and history replay
+//! do not change its random stream. A row without an explicit request RNG uses
+//! [`ModelRunner::set_seed`] and a runner-owned offset. Requested logprobs come
+//! from the raw model logits before these transforms.
+//!
+//! An eager step and a graph step end in the same [`ModelRunner::sample`].
+
+use core::marker::PhantomData;
+
+use hal_api::device::OpGroup;
+use hal_api::dtype::DType;
+use hal_api::element::{Element, bf16, f16};
+use hal_api::error::{KernelError, Result};
+use hal_api::memory::Workspace;
+use hal_api::ops::sampling::{
+    FilterApplyOrder, SamplingArgs, SamplingFilter, SamplingInput, SamplingOp, SamplingParam, SamplingRng,
+    SamplingTemps, SamplingTransform, SamplingTransformArgs,
+};
+use hal_api::shape::Shape;
+use hal_api::tensor::{TensorMut, TensorRef};
+use hal_api::Executor;
+
+use super::{ModelRunner, invalid};
+use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear};
+use crate::nn::{Ctx, stage};
+use crate::tensor_mem::{Frame, Staging, Tensor};
+
+/// How one sequence's next token is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SamplingParams {
+    /// Softmax temperature; `0.0` is greedy.
+    pub temperature: f32,
+    /// Keep only the `top_k` most likely tokens; `0` disables the cut.
+    pub top_k: u32,
+    /// Nucleus mass; `1.0` disables the cut.
+    pub top_p: f32,
+    /// Request-owned random position. `None` uses the runner's standalone RNG.
+    pub rng: Option<SequenceRng>,
+    /// Raw model logprobs: selected token plus the best `k` candidates.
+    pub logprobs: Option<usize>,
+}
+
+/// A request's random stream, independent of batching and prefix replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceRng {
+    pub seed: u64,
+    /// Number of outputs already confirmed by the scheduler. Recomputing
+    /// cached history does not advance this counter.
+    pub output_index: usize,
+}
+
+/// Log-softmax of the unmodified model logits (before temperature/filtering).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprobs {
+    pub logprob: f32,
+    /// Descending probability, with token id breaking ties.
+    pub top: Vec<(u32, f32)>,
+}
+
+#[derive(Clone)]
+pub(super) struct SampleOutput {
+    pub(super) token: u32,
+    pub(super) logprobs: Option<TokenLogprobs>,
+}
+
+impl SamplingParams {
+    /// Argmax decoding.
+    pub const fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            rng: None,
+            logprobs: None,
+        }
+    }
+
+    /// Whether this draw is an argmax (temperature `0`, whatever the cuts).
+    pub fn is_greedy(&self) -> bool {
+        self.temperature == 0.0
+    }
+
+    /// Rejects values the kernels have no meaning for: temperature must be
+    /// finite and `>= 0`, top-p in `(0, 1]`. Any top-k is accepted (clamped to
+    /// the vocabulary).
+    pub(super) fn check(&self) -> core::result::Result<(), String> {
+        if !(self.temperature.is_finite() && self.temperature >= 0.0) {
+            return Err(format!("temperature {} must be finite and >= 0", self.temperature));
+        }
+        if !(self.top_p > 0.0 && self.top_p <= 1.0) {
+            return Err(format!("top_p {} must be in (0, 1]", self.top_p));
+        }
+        Ok(())
+    }
+}
+
+impl<'w> ModelRunner<'w> {
+    /// Final norm and `lm_head` over the `rows` of `h` that sample. Only those
+    /// rows are projected: the logits are `[rows, vocab]`, never
+    /// `[tokens, vocab]`.
+    ///
+    /// Under TP each rank projects its vocab slice to `[rows, V/tp]`; the slices
+    /// are gathered rank-major into `[tp, rows, V/tp]` (each rank writes its own
+    /// slot of a zeroed buffer, then a sum), so every rank draws the same token.
+    fn logits<'f>(
+        &self,
+        frame: &'f Frame<'_>,
+        cx: &Ctx<'_>,
+        h: &Tensor<'_>,
+        rows: &[usize],
+    ) -> Result<Logits<'f>> {
+        let exec = &self.exec;
+        let post = self.model.post();
+        let x = gemma_rms_norm(exec, frame, h, post.norm, post.eps)?;
+        let row = x.desc().shape.dims[1] * x.desc().dtype.size_bytes();
+        let g = frame.tensor(x.desc().dtype, &[rows.len(), x.desc().shape.dims[1]]);
+        for (i, &r) in rows.iter().enumerate() {
+            let (mut dst, mut src) = (g.ptr(), x.ptr());
+            dst.byte_offset += i * row;
+            src.byte_offset += r * row;
+            exec.copy_d2d(dst, src, row)?;
+        }
+        let ws = gemm_workspace(exec, frame);
+        let mut logits = linear(exec, frame, ws, g.as_ref(), post.lm_head, cx.capabilities)?;
+        let (dtype, local) = (logits.desc().dtype, logits.desc().shape.dims[1]);
+        let shard = rows.len() * local * dtype.size_bytes();
+        let mut zeros = None;
+        if self.spec.tp > 1 {
+            let tp = self.spec.tp as usize;
+            let mut all = frame.tensor(dtype, &[tp, rows.len(), local]);
+            zeros = Some(zero_fill(frame, exec, &mut all, tp * shard)?);
+            let mut dst = all.ptr();
+            dst.byte_offset += self.tp_comm()?.rank() as usize * shard;
+            exec.copy_d2d(dst, logits.ptr(), shard)?;
+            logits = all_reduce(exec, self.tp_comm()?, all)?;
+        }
+        Ok(Logits { tensor: logits, local, _zeros: zeros })
+    }
+
+    /// The logits as row-major `[rows, vocab]` F32 written to `wide`, the
+    /// layout the sampling kernels read. The TP gather is `[tp, rows, local]`,
+    /// so each rank's slice is interleaved back into its row first.
+    fn f32_logits(&self, frame: &Frame<'_>, logits: &Logits<'_>, rows: usize, wide: TensorMut<'_>) -> Result<()> {
+        let exec = &self.exec;
+        let tp = self.spec.tp.max(1) as usize;
+        let (local, vocab) = (logits.local, tp * logits.local);
+        let repacked;
+        let src = if tp > 1 {
+            let view = logits.tensor.as_ref().as_strided(&[rows, tp, local], &[local as isize, (rows * local) as isize, 1]);
+            repacked = contiguous(exec, frame, view)?;
+            // The `[rows, tp, local]` bytes are `[rows, vocab]` row-major.
+            let mut flat = repacked.as_ref();
+            flat.desc.shape = Shape { rank: 2, dims: [rows, vocab, 0, 0, 0, 0, 0, 0] };
+            flat
+        } else {
+            logits.tensor.as_ref()
+        };
+        exec.cast(wide, src)?;
+        Ok(())
+    }
+
+    /// One token per row of `rows` as `params` (parallel to `rows`) says.
+    ///
+    /// The final norm and `lm_head` over `rows` of `h`, widened to F32 on the
+    /// device, then [`pick_tokens`](Self::pick_tokens) chooses the tokens. A graph
+    /// step runs this after its replay, like an eager one.
+    pub(super) fn sample<'f>(
+        &self,
+        frame: &'f Frame<'_>,
+        cx: &Ctx<'_>,
+        h: &Tensor<'_>,
+        rows: &[usize],
+        params: &[SamplingParams],
+    ) -> Result<Vec<SampleOutput>> {
+        let has = |g| cx.capabilities.op_groups.contains(&g);
+        if !has(OpGroup::Sampling) || !has(OpGroup::Transform) {
+            return Err(KernelError::UnsupportedConfig {
+                op: "ModelRunner::sample",
+                detail: "sampling needs a backend with the Sampling and Transform op groups".into(),
+            });
+        }
+        let vocab = self.vocab();
+        let mut wide = frame.tensor(DType::F32, &[rows.len(), vocab]);
+        let logits = self.logits(frame, cx, h, rows)?;
+        let projected = self.spec.tp.max(1) as usize * logits.local;
+        if projected != vocab {
+            return Err(invalid("ModelRunner::sample", format!("the lm_head projects over {projected} ids, the embedding table has {vocab}")));
+        }
+        self.f32_logits(frame, &logits, rows.len(), wide.as_mut())?;
+        self.pick_tokens(frame, wide.as_ref(), params, vocab, Some(&logits))
+    }
+
+    /// The vocabulary the embedding table covers, across all ranks.
+    fn vocab(&self) -> usize {
+        self.model.embed().desc.shape.dims[0] * self.spec.tp.max(1) as usize
+    }
+
+    /// Picks one token per row of `wide` (`[params.len(), vocab]` F32 logits).
+    ///
+    /// Rows drawn at a temperature get a tempered softmax and the backend's
+    /// sampling kernel ([`TemperedSampler`]); greedy rows take one top-k = 1 draw
+    /// over the logits ([`GreedySampler`]), which picks among tied maxima at
+    /// random. The raw logits are copied to the host only for rows that ask for
+    /// logprobs, which needs `logits`.
+    fn pick_tokens(
+        &self,
+        frame: &Frame<'_>,
+        wide: TensorRef<'_>,
+        params: &[SamplingParams],
+        vocab: usize,
+        logits: Option<&Logits<'_>>,
+    ) -> Result<Vec<SampleOutput>> {
+        let exec = &self.exec;
+        let tp = self.spec.tp.max(1) as usize;
+        let n = params.len();
+        let wants_logprobs = params.iter().any(|p| p.logprobs.is_some());
+        if wants_logprobs && logits.is_none() {
+            return Err(invalid("ModelRunner::sample", "logprobs need the raw logits".into()));
+        }
+        let tempered_rows: Vec<usize> = (0..n).filter(|&r| !params[r].is_greedy()).collect();
+        let greedy_rows: Vec<usize> = (0..n).filter(|&r| params[r].is_greedy()).collect();
+        // The device operands of both samplers, allocated before the sizing
+        // return so the dry run counts them.
+        let mut greedy = (!greedy_rows.is_empty())
+            .then(|| GreedySampler::new(frame, exec, &greedy_rows, n, vocab))
+            .transpose()?;
+        let tempered = (!tempered_rows.is_empty())
+            .then(|| TemperedSampler::new(frame, exec, &tempered_rows, params, vocab))
+            .transpose()?;
+        // Only rows asking for logprobs need the logits on the host.
+        let raw = logits.filter(|_| wants_logprobs);
+        let pin = raw.map(|l| {
+            let bytes = tp * n * l.local * l.tensor.desc().dtype.size_bytes();
+            (frame.pinned_scratch(bytes), bytes)
+        });
+        if let (Some((pin, bytes)), Some(l)) = (&pin, raw) {
+            exec.copy_d2h(pin.workspace(), l.tensor.ptr(), *bytes)?;
+        }
+        if let Some(greedy) = &mut greedy {
+            greedy.launch(exec, wide, self.seed, self.rng_offset)?;
+        }
+        // Every copy and draw is enqueued on one stream, so the synchronize
+        // inside `run` completes them all. Under sizing nothing was enqueued
+        // and every host read below comes back `None`.
+        let mut tokens = vec![0u32; n];
+        match tempered {
+            Some(sampler) => {
+                if let Some(ids) = sampler.run(exec, wide, self.seed, self.rng_offset)? {
+                    for (&r, id) in tempered_rows.iter().zip(ids) {
+                        tokens[r] = id;
+                    }
+                }
+            }
+            None => exec.synchronize()?,
+        }
+        if let Some(ids) = greedy.as_ref().map(|g| g.ids(exec)).transpose()?.flatten() {
+            for (&r, id) in greedy_rows.iter().zip(ids) {
+                tokens[r] = id;
+            }
+        }
+        let logprobs = match (&pin, raw) {
+            (Some((pin, _)), Some(l)) => exec.read_pinned(pin.workspace(), |host| {
+                host_logprobs(host, l.tensor.desc().dtype, tp, l.local, params, &tokens)
+            })?,
+            _ => None,
+        }
+        .unwrap_or_else(|| vec![None; n]);
+        Ok(tokens.into_iter().zip(logprobs).map(|(token, logprobs)| SampleOutput { token, logprobs }).collect())
+    }
+}
+
+/// The sampled rows' logits as the projection produced them.
+struct Logits<'f> {
+    /// `[rows, local]`, or `[tp, rows, local]` after the TP gather.
+    tensor: Tensor<'f>,
+    /// This rank's vocabulary width.
+    local: usize,
+    /// The zero-filled gather buffer's staging, kept until the stream drains.
+    _zeros: Option<Staging<'f>>,
+}
+
+/// Zeroes `t`'s leading `bytes` through a pinned buffer, returned so the caller
+/// keeps it in scope. The frame reuses its bytes once it drops, so the stream must
+/// be synchronized before then.
+fn zero_fill<'f>(frame: &'f Frame<'_>, exec: &Executor, t: &mut Tensor<'_>, bytes: usize) -> Result<Staging<'f>> {
+    let pin = frame.pinned_scratch(bytes);
+    exec.stage_h2d(t.as_mut(), pin.workspace(), |host| {
+        host[..bytes].fill(0);
+        Ok(())
+    })?;
+    Ok(pin)
+}
+
+/// A sampling threshold: one value for the whole draw, or a device vector when
+/// the rows disagree.
+enum Knob<'f, T> {
+    Uniform(T),
+    PerRow(Tensor<'f>),
+}
+
+impl<'f, T: Copy + PartialEq> Knob<'f, T> {
+    /// Uniform when every value agrees; otherwise staged as `[values]` of
+    /// `dtype`, its pin pushed onto `pins` to outlive the launch.
+    fn new(
+        frame: &'f Frame<'_>,
+        exec: &Executor,
+        dtype: DType,
+        values: &[T],
+        pins: &mut Vec<Staging<'f>>,
+    ) -> Result<Self> {
+        if values.iter().all(|v| *v == values[0]) {
+            return Ok(Self::Uniform(values[0]));
+        }
+        let (dev, pin) = stage(frame, exec, dtype, values)?;
+        pins.push(pin);
+        Ok(Self::PerRow(dev))
+    }
+
+    fn param(&self) -> SamplingParam<'_, T> {
+        match self {
+            Self::Uniform(v) => SamplingParam::Scalar(*v),
+            Self::PerRow(t) => SamplingParam::Tensor(t.as_ref()),
+        }
+    }
+}
+
+/// Per-row kernel thresholds: temperature, top-k clamped into `1..=vocab`
+/// (`0` and anything larger mean the whole vocabulary), top-p.
+fn knobs(params: &[SamplingParams], vocab: usize) -> (Vec<f32>, Vec<i32>, Vec<f32>) {
+    let k = |p: &SamplingParams| match p.top_k as usize {
+        0 => vocab,
+        k => k.min(vocab),
+    } as i32;
+    (
+        params.iter().map(|p| p.temperature).collect(),
+        params.iter().map(k).collect(),
+        params.iter().map(|p| p.top_p).collect(),
+    )
+}
+
+/// Which cuts any row asks for: `(top-k, top-p)`.
+fn cuts(ks: &[i32], ps: &[f32], vocab: usize) -> (bool, bool) {
+    (ks.iter().any(|&k| (k as usize) < vocab), ps.iter().any(|&p| p < 1.0))
+}
+
+/// The probability-sampling kernel for a pair of [`cuts`].
+fn tempered_op(cuts: (bool, bool)) -> SamplingOp {
+    match cuts {
+        (false, false) => SamplingOp::SamplingFromProbs,
+        (true, false) => SamplingOp::TopKSamplingFromProbs,
+        (false, true) => SamplingOp::TopPSamplingFromProbs,
+        (true, true) => SamplingOp::TopKTopPSamplingFromProbs,
+    }
+}
+
+/// The filter for the cuts present. Both: FlashInfer's default top-k first.
+fn filter(params: SamplingParams, vocab: usize) -> SamplingFilter<'static> {
+    let top_k = match params.top_k as usize {
+        0 => None,
+        k if k >= vocab => None,
+        k => Some(SamplingParam::Scalar(k as i32)),
+    };
+    let top_p = (params.top_p < 1.0).then_some(SamplingParam::Scalar(params.top_p));
+    match (top_k, top_p) {
+        (None, None) => SamplingFilter::None,
+        (Some(k), None) => SamplingFilter::TopK(k),
+        (None, Some(p)) => SamplingFilter::TopP(p),
+        (Some(k), Some(p)) => SamplingFilter::TopKTopP {
+            top_k: k,
+            top_p: p,
+            order: FilterApplyOrder::TopKFirst,
+        },
+    }
+}
+
+/// Device operands for one step's tempered rows: a softmax at each row's
+/// temperature over the step's `[rows, vocab]` F32 logits, then one filtered
+/// categorical draw for each of them.
+struct TemperedSampler<'f> {
+    /// Logits rows that draw, in output order.
+    rows: Vec<usize>,
+    /// `[rows, vocab]` tempered probabilities (greedy rows are softmaxed at
+    /// temperature 1 and ignored).
+    probs: Tensor<'f>,
+    /// `[rows]` I32 drawn ids.
+    tokens: Tensor<'f>,
+    /// `[rows]` Bool sampling status.
+    valid: Tensor<'f>,
+    /// Kernel scratch, sized for both launches (they run in stream order).
+    ws: Tensor<'f>,
+    ws_bytes: usize,
+    /// The `[1, vocab]` matrices a one-row draw passes between its stages, for
+    /// the filters whose kernel takes them (top-k and top-p together). Each draw
+    /// is one launch on the stream, so one set serves every row.
+    temps: Vec<Tensor<'f>>,
+    temperature: Knob<'f, f32>,
+    /// Filters and RNG of each of `rows`, selected per request independently of
+    /// the other rows.
+    params: Vec<SamplingParams>,
+    /// Staging for per-row knobs, alive until `run` synchronizes.
+    _pins: Vec<Staging<'f>>,
+    /// The drawn ids and status read back. Reserved here so the sizing pass
+    /// counts them.
+    id_pin: Staging<'f>,
+    ok_pin: Staging<'f>,
+}
+
+impl<'f> TemperedSampler<'f> {
+    /// Allocate and stage everything for drawing `rows` (none greedy) out of the
+    /// step's `[params.len(), vocab]` F32 logits; `params` covers every logits
+    /// row, greedy ones included.
+    fn new(
+        frame: &'f Frame<'_>,
+        exec: &Executor,
+        rows: &[usize],
+        params: &[SamplingParams],
+        vocab: usize,
+    ) -> Result<Self> {
+        let (total, m) = (params.len(), rows.len());
+        let chosen: Vec<SamplingParams> = rows.iter().map(|&r| params[r]).collect();
+        let (_, ks, ps) = knobs(&chosen, vocab);
+        let ts: Vec<f32> = params.iter().map(|p| if p.is_greedy() { 1.0 } else { p.temperature }).collect();
+        let mut ws_bytes = exec.sampling_workspace_size(SamplingOp::Softmax, total, vocab)?;
+        for (&k, &p) in ks.iter().zip(&ps) {
+            let op = tempered_op(cuts(&[k], &[p], vocab));
+            ws_bytes = ws_bytes.max(exec.sampling_workspace_size(op, 1, vocab)?);
+        }
+        let mut temps = 0;
+        for &p in &chosen {
+            temps = temps.max(SamplingTemps::needed(SamplingInput::Probs, &filter(p, vocab))?);
+        }
+        let mut pins = Vec::new();
+        let temperature = Knob::new(frame, exec, DType::F32, &ts, &mut pins)?;
+        Ok(Self {
+            rows: rows.to_vec(),
+            probs: frame.tensor(DType::F32, &[total, vocab]),
+            tokens: frame.tensor(DType::I32, &[m]),
+            valid: frame.tensor(DType::Bool, &[m]),
+            ws: frame.workspace(ws_bytes),
+            ws_bytes,
+            temps: (0..temps).map(|_| frame.tensor(DType::F32, &[1, vocab])).collect(),
+            temperature,
+            params: chosen,
+            _pins: pins,
+            id_pin: frame.pinned_scratch(m * 4),
+            ok_pin: frame.pinned_scratch(m),
+        })
+    }
+
+    /// Draw over `logits` (`[rows, vocab]` F32), and wait for the ids (`None`
+    /// under a sizing dry run).
+    fn run(self, exec: &Executor, logits: TensorRef<'_>, seed: u64, offset: u64) -> Result<Option<Vec<u32>>> {
+        let Self {
+            rows,
+            mut probs,
+            mut tokens,
+            mut valid,
+            ws,
+            ws_bytes,
+            mut temps,
+            temperature,
+            params,
+            _pins,
+            id_pin,
+            ok_pin,
+        } = self;
+        let m = rows.len();
+        let vocab = logits.desc.shape.dims[1];
+        let scratch = || Workspace { ptr: ws.ptr(), size: ws_bytes, lifetime: PhantomData };
+        exec.sampling_transform(
+            SamplingTransformArgs {
+                out: probs.as_mut(),
+                input: logits,
+                transform: SamplingTransform::Softmax { temperature: temperature.param() },
+                deterministic: true,
+            },
+            scratch(),
+        )?;
+        let mut fallback_offset = offset;
+        for (i, (&row, &params)) in rows.iter().zip(&params).enumerate() {
+            // HAL uses the row index as part of its RNG stream. Each call has
+            // one row, so the same request always samples row zero, regardless
+            // of batch compaction, ordering or the other requests' filters.
+            let (seed, offset) = match params.rng {
+                Some(rng) => (rng.seed, (rng.output_index as u64).wrapping_mul(32)),
+                None => {
+                    let position = fallback_offset;
+                    fallback_offset = fallback_offset.wrapping_add(32);
+                    (seed, position)
+                }
+            };
+            let mut input = probs.as_ref();
+            input.ptr.byte_offset += row * vocab * core::mem::size_of::<f32>();
+            input.desc.shape.dims[0] = 1;
+            let mut out = tokens.as_mut();
+            out.ptr.byte_offset += i * core::mem::size_of::<i32>();
+            out.desc.shape.dims[0] = 1;
+            let mut status = valid.as_mut();
+            status.ptr.byte_offset += i;
+            status.desc.shape.dims[0] = 1;
+            let mut args = SamplingArgs {
+                out,
+                valid: status,
+                input,
+                source: SamplingInput::Probs,
+                filter: filter(params, vocab),
+                indices: None,
+                temps: SamplingTemps::default(),
+                rng: SamplingRng { seed: SamplingParam::Scalar(seed), offset: SamplingParam::Scalar(offset) },
+                deterministic: true,
+            };
+            let needed = args.temp_matrices()?;
+            args.temps = sampling_temps(&mut temps[..needed]);
+            exec.sample(args, scratch())?;
+        }
+        exec.copy_d2h(id_pin.workspace(), tokens.ptr(), m * 4)?;
+        exec.copy_d2h(ok_pin.workspace(), valid.ptr(), m)?;
+        exec.synchronize()?;
+        checked_ids(exec, &id_pin, &ok_pin, vocab)
+    }
+}
+
+/// Device operands for one step's greedy rows: a single top-k = 1 draw over
+/// the F32 logits, the rows picked by index. Top-k keeps every tie at the
+/// maximum, so rows with tied maxima draw among them.
+struct GreedySampler<'f> {
+    /// `[rows]` I32 logits-row index of each greedy row.
+    rows: Tensor<'f>,
+    /// `[rows]` I32 drawn ids.
+    tokens: Tensor<'f>,
+    /// `[rows]` Bool sampling status.
+    valid: Tensor<'f>,
+    /// The `[total, vocab]` F32 matrices the kernel's stages hand to one another
+    /// (the logits masked to the top k, then their probabilities): the bulk of
+    /// what a draw needs, allocated as the tensors they are and counted exactly.
+    temps: Vec<Tensor<'f>>,
+    /// The kernel's own small state (radix histograms).
+    ws: Tensor<'f>,
+    ws_bytes: usize,
+    vocab: usize,
+    /// Staging for `rows`, alive until the step synchronizes.
+    _rows_pin: Staging<'f>,
+    id_pin: Staging<'f>,
+    ok_pin: Staging<'f>,
+}
+
+/// The filter of a greedy draw: top-k = 1, top-p off.
+fn greedy_filter() -> SamplingFilter<'static> {
+    SamplingFilter::TopKTopP {
+        top_k: SamplingParam::Scalar(1),
+        top_p: SamplingParam::Scalar(1.0),
+        order: FilterApplyOrder::TopKFirst,
+    }
+}
+
+/// The first two of `temps` as a launch's intermediate matrices.
+fn sampling_temps<'a>(temps: &'a mut [Tensor<'_>]) -> SamplingTemps<'a> {
+    let mut matrices = temps.iter_mut().map(|t| t.as_mut());
+    SamplingTemps { first: matrices.next(), second: matrices.next() }
+}
+
+impl<'f> GreedySampler<'f> {
+    /// Operands for drawing `rows` (indices into `total` logits rows).
+    fn new(frame: &'f Frame<'_>, exec: &Executor, rows: &[usize], total: usize, vocab: usize) -> Result<Self> {
+        let m = rows.len();
+        let ws_bytes = exec.sampling_workspace_size(SamplingOp::TopKTopPSamplingFromLogits, total, vocab)?;
+        let temps = SamplingTemps::needed(SamplingInput::Logits, &greedy_filter())?;
+        let index: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+        let (rows, rows_pin) = stage(frame, exec, DType::I32, &index)?;
+        Ok(Self {
+            rows,
+            tokens: frame.tensor(DType::I32, &[m]),
+            valid: frame.tensor(DType::Bool, &[m]),
+            temps: (0..temps).map(|_| frame.tensor(DType::F32, &[total, vocab])).collect(),
+            ws: frame.workspace(ws_bytes),
+            ws_bytes,
+            vocab,
+            _rows_pin: rows_pin,
+            id_pin: frame.pinned_scratch(m * 4),
+            ok_pin: frame.pinned_scratch(m),
+        })
+    }
+
+    /// Enqueue the draw over `logits` (`[total, vocab]` F32) and the readback
+    /// of its ids; [`GreedySampler::ids`] reads them after the stream synchronizes.
+    fn launch(&mut self, exec: &Executor, logits: TensorRef<'_>, seed: u64, offset: u64) -> Result<()> {
+        let m = self.tokens.desc().shape.dims[0];
+        exec.sample(
+            SamplingArgs {
+                out: self.tokens.as_mut(),
+                valid: self.valid.as_mut(),
+                input: logits,
+                source: SamplingInput::Logits,
+                filter: greedy_filter(),
+                indices: Some(self.rows.as_ref()),
+                temps: sampling_temps(&mut self.temps),
+                rng: SamplingRng { seed: SamplingParam::Scalar(seed), offset: SamplingParam::Scalar(offset) },
+                deterministic: true,
+            },
+            Workspace { ptr: self.ws.ptr(), size: self.ws_bytes, lifetime: PhantomData },
+        )?;
+        exec.copy_d2h(self.id_pin.workspace(), self.tokens.ptr(), m * 4)?;
+        exec.copy_d2h(self.ok_pin.workspace(), self.valid.ptr(), m)
+    }
+
+    /// The drawn ids (`None` under a sizing dry run); the stream must have
+    /// synchronized since [`GreedySampler::launch`].
+    fn ids(&self, exec: &Executor) -> Result<Option<Vec<u32>>> {
+        checked_ids(exec, &self.id_pin, &self.ok_pin, self.vocab)
+    }
+}
+
+/// Reads `m` drawn ids and their status flags back from synchronized pins,
+/// rejecting any the backend marked invalid or put outside the vocabulary.
+/// `None` under a sizing dry run.
+fn checked_ids(
+    exec: &Executor,
+    id_pin: &Staging<'_>,
+    ok_pin: &Staging<'_>,
+    vocab: usize,
+) -> Result<Option<Vec<u32>>> {
+    const OP: &str = "ModelRunner::sample";
+    let ids = exec.read_pinned(id_pin.workspace(), |ids| {
+        exec.read_pinned(ok_pin.workspace(), |ok| {
+            ids.chunks_exact(4)
+                .zip(ok)
+                .enumerate()
+                .map(|(i, (id, &ok))| {
+                    let id = i32::from_ne_bytes([id[0], id[1], id[2], id[3]]);
+                    if ok != 0 && (0..vocab as i64).contains(&(id as i64)) {
+                        Ok(id as u32)
+                    } else {
+                        Err(invalid(OP, format!("sample {i}: backend returned id {id} (valid={ok})")))
+                    }
+                })
+                .collect()
+        })
+    })?;
+    Ok(ids.flatten())
+}
+
+/// Stable log-softmax on the raw logits. Temperature and truncation only
+/// affect the draw; they must not change the probability reported to callers.
+fn token_logprobs(logits: &[f32], token: u32, k: usize) -> Result<TokenLogprobs> {
+    const OP: &str = "ModelRunner::logprobs";
+    if token as usize >= logits.len() || logits.iter().any(|x| x.is_nan() || *x == f32::INFINITY) {
+        return Err(invalid(OP, "invalid token or logits".into()));
+    }
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return Err(invalid(OP, "logits need at least one finite value".into()));
+    }
+    let shifted_sum: f64 = logits
+        .iter()
+        .map(|&x| (f64::from(x) - f64::from(max)).exp())
+        .sum();
+    let log_sum = shifted_sum.ln();
+    let probability = |i: usize| ((f64::from(logits[i]) - f64::from(max)) - log_sum) as f32;
+    let mut top = Vec::new();
+    let k = k.min(logits.len());
+    if k > 0 {
+        let mut indices: Vec<usize> = (0..logits.len()).collect();
+        let order =
+            |&a: &usize, &b: &usize| logits[b].partial_cmp(&logits[a]).unwrap().then(a.cmp(&b));
+        if k < indices.len() {
+            indices.select_nth_unstable_by(k, order);
+            indices.truncate(k);
+        }
+        indices.sort_unstable_by(order);
+        top = indices
+            .into_iter()
+            .map(|i| (i as u32, probability(i)))
+            .collect();
+    }
+    Ok(TokenLogprobs {
+        logprob: probability(token as usize),
+        top,
+    })
+}
+
+/// Logprobs of the rows that ask for them, from the logits in `host`.
+/// Row `r`'s full vocabulary is slice `r` of every rank's block, in rank order,
+/// so a global id is `rank·V/tp + j`. `host` holds the `[tp, params.len(), local]`
+/// logits in `dtype`, copied from the device and synchronized.
+fn host_logprobs(
+    host: &[u8],
+    dtype: DType,
+    tp: usize,
+    local: usize,
+    params: &[SamplingParams],
+    tokens: &[u32],
+) -> Result<Vec<Option<TokenLogprobs>>> {
+    let rows = params.len();
+    debug_assert_eq!(host.len(), tp * rows * local * dtype.size_bytes());
+    // SAFETY: `host` holds `tp * rows * local` elements of `dtype`.
+    let wide = unsafe { widen(dtype, host.as_ptr(), tp * rows * local)? };
+    let block = rows * local;
+    params
+        .iter()
+        .zip(tokens)
+        .enumerate()
+        .map(|(r, (p, &token))| {
+            p.logprobs
+                .map(|k| {
+                    let full: Vec<f32> = (0..tp).flat_map(|t| wide[t * block + r * local..][..local].iter().copied()).collect();
+                    token_logprobs(&full, token, k)
+                })
+                .transpose()
+        })
+        .collect()
+}
+
+/// Widens `n` host elements of `dtype` at `p` to f32.
+///
+/// # Safety
+/// `p` must point at `n` initialized elements of `dtype`.
+unsafe fn widen(dtype: DType, p: *const u8, n: usize) -> Result<Vec<f32>> {
+    unsafe fn read<E: Element>(p: *const u8, n: usize) -> Vec<f32> {
+        unsafe { (0..n).map(|i| (*(p as *const E).add(i)).to_f32()).collect() }
+    }
+    unsafe {
+        Ok(match dtype {
+            DType::F32 => read::<f32>(p, n),
+            DType::Bf16 => read::<bf16>(p, n),
+            DType::F16 => read::<f16>(p, n),
+            other => return Err(invalid("ModelRunner::sample", format!("logits in {other:?}"))),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        GreedySampler, SamplingOp, SamplingParams, SequenceRng, TemperedSampler, cuts, tempered_op, knobs, token_logprobs,
+    };
+
+    #[test]
+    fn knobs_clamp_top_k_into_the_vocabulary() {
+        let p = |top_k, top_p| SamplingParams {
+            temperature: 0.7,
+            top_k,
+            top_p,
+            ..SamplingParams::greedy()
+        };
+        let (ts, ks, ps) = knobs(&[p(0, 1.0), p(5, 0.9), p(1000, 1.0)], 100);
+        assert_eq!(ts, [0.7; 3]);
+        assert_eq!(ks, [100, 5, 100]);
+        assert_eq!(ps, [1.0, 0.9, 1.0]);
+    }
+
+    #[test]
+    fn cuts_pick_the_narrowest_kernel() {
+        let op = |ks: &[i32], ps: &[f32]| tempered_op(cuts(ks, ps, 100));
+        assert_eq!(op(&[100], &[1.0]), SamplingOp::SamplingFromProbs);
+        assert_eq!(op(&[100, 7], &[1.0, 1.0]), SamplingOp::TopKSamplingFromProbs);
+        assert_eq!(op(&[100], &[0.5]), SamplingOp::TopPSamplingFromProbs);
+        assert_eq!(op(&[7, 100], &[1.0, 0.5]), SamplingOp::TopKTopPSamplingFromProbs);
+    }
+
+    #[test]
+    fn params_reject_meaningless_values() {
+        let ok = SamplingParams {
+            temperature: 0.8,
+            top_k: 50,
+            top_p: 0.9,
+            ..SamplingParams::greedy()
+        };
+        assert!(ok.check().is_ok() && SamplingParams::greedy().check().is_ok());
+        for bad in [
+            SamplingParams { temperature: -1.0, ..ok },
+            SamplingParams { temperature: f32::NAN, ..ok },
+            SamplingParams { temperature: f32::INFINITY, ..ok },
+            SamplingParams { top_p: 0.0, ..ok },
+            SamplingParams { top_p: 1.5, ..ok },
+            SamplingParams { top_p: f32::NAN, ..ok },
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn logprobs_are_normalized_raw_logits_and_sort_ties_by_token() {
+        let logits = [1000.0, 1001.0, 1001.0, f32::NEG_INFINITY];
+        let report = token_logprobs(&logits, 0, 10).unwrap();
+        let normalizer = (1.0f64 + 2.0 * std::f64::consts::E).ln();
+        assert!((f64::from(report.logprob) + normalizer).abs() < 1e-6);
+        assert_eq!(
+            report.top.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [1, 2, 0, 3]
+        );
+        assert!((report.top.iter().map(|x| x.1.exp()).sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(report.top[3].1, f32::NEG_INFINITY);
+        let selected = token_logprobs(&logits, 0, 0).unwrap();
+        assert_eq!(selected.logprob, report.logprob);
+        assert!(selected.top.is_empty());
+        // Subtract the maximum before the log normalizer even at huge values.
+        let huge = token_logprobs(&[1e30, 1e30], 1, 1).unwrap();
+        assert!((huge.logprob + 2.0f32.ln()).abs() < 1e-6);
+        assert_eq!(huge.top[0].0, 0);
+        for invalid in [&[f32::NAN][..], &[f32::INFINITY], &[f32::NEG_INFINITY]] {
+            assert!(token_logprobs(invalid, 0, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn request_rng_is_independent_of_batch_order_and_other_filters() {
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::device::OpGroup;
+        use hal_api::dtype::DType;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        if !ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+            return;
+        }
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        let arena = DeviceArena::with_pinned(ctx.clone(), 64 * 1024, 64 * 1024).unwrap();
+        let logits = [0.1, 0.5, -0.2, 0.7, 0.0, 0.3];
+        let stream = ctx.default_stream().clone();
+        let sample = |params: &[SamplingParams]| {
+            let frame = arena.frame();
+            let input = frame.tensor(DType::F32, &[params.len(), logits.len()]);
+            crate::testutil::upload(&ctx, &*stream, input.ptr(), &logits.repeat(params.len()));
+            let rows: Vec<usize> = (0..params.len()).collect();
+            let sampler = TemperedSampler::new(&frame, &exec, &rows, params, logits.len()).unwrap();
+            sampler.run(&exec, input.as_ref(), 999, 123).unwrap().unwrap()
+        };
+        let mut observed = std::collections::HashSet::new();
+        for output_index in 0..32 {
+            let target = SamplingParams {
+                temperature: 0.8,
+                top_p: 0.95,
+                rng: Some(SequenceRng {
+                    seed: 42,
+                    output_index,
+                }),
+                ..SamplingParams::greedy()
+            };
+            let other = SamplingParams {
+                temperature: 1.2,
+                top_k: 2,
+                rng: Some(SequenceRng {
+                    seed: 7,
+                    output_index: output_index + 3,
+                }),
+                ..SamplingParams::greedy()
+            };
+            let standalone = sample(&[target])[0];
+            assert_eq!(standalone, sample(&[other, target])[1]);
+            assert_eq!(standalone, sample(&[target, other])[0]);
+            // Replay at the same output index does not consume RNG state.
+            assert_eq!(standalone, sample(&[target])[0]);
+            let changed_seed = SamplingParams {
+                rng: Some(SequenceRng {
+                    seed: output_index as u64,
+                    output_index: 0,
+                }),
+                ..target
+            };
+            observed.insert(sample(&[changed_seed])[0]);
+        }
+        assert!(
+            observed.len() > 1,
+            "different seeds should select different tokens on these logits"
+        );
+    }
+
+    /// A row asking for top-k and top-p together runs the combined kernel, which
+    /// takes the matrix between its stages as an operand: the draw stays inside
+    /// the top k, whatever the seed.
+    #[test]
+    fn a_tempered_row_with_both_cuts_stays_inside_the_top_k() {
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::device::OpGroup;
+        use hal_api::dtype::DType;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        if !ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+            return;
+        }
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        let arena = DeviceArena::with_pinned(ctx.clone(), 64 * 1024, 64 * 1024).unwrap();
+        let stream = ctx.default_stream().clone();
+        // The two largest are tokens 3 and 1.
+        let logits = [0.1, 0.5, -0.2, 0.7, 0.0, 0.3];
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..48 {
+            let params = SamplingParams {
+                temperature: 1.0,
+                top_k: 2,
+                top_p: 0.95,
+                rng: Some(SequenceRng { seed, output_index: 0 }),
+                ..SamplingParams::greedy()
+            };
+            let frame = arena.frame();
+            let input = frame.tensor(DType::F32, &[1, logits.len()]);
+            crate::testutil::upload(&ctx, &*stream, input.ptr(), &logits);
+            let sampler = TemperedSampler::new(&frame, &exec, &[0], &[params], logits.len()).unwrap();
+            let token = sampler.run(&exec, input.as_ref(), 0, 0).unwrap().unwrap()[0];
+            assert!(token == 1 || token == 3, "seed {seed} drew {token}");
+            seen.insert(token);
+        }
+        assert_eq!(seen.len(), 2, "both candidates are drawn over 48 seeds");
+    }
+
+    /// The greedy draw's two `[rows, vocab]` matrices are tensors: sizing counts
+    /// each once. Only the kernel's small workspace is charged the factor.
+    #[test]
+    fn greedy_sizing_counts_its_matrices_once() {
+        use crate::runner::sizing::WORKSPACE_FACTOR;
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::device::OpGroup;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        if !ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+            return;
+        }
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        exec.set_sizing(true);
+        let counting = DeviceArena::counting_with_workspace_factor(
+            ctx.device(),
+            ctx.allocator().preferred_alignment(),
+            WORKSPACE_FACTOR,
+        );
+        let frame = counting.frame();
+        let (total, vocab) = (8, 1000);
+        let _greedy = GreedySampler::new(&frame, &exec, &[0, 1, 2, 3], total, vocab).unwrap();
+        let ws = exec.sampling_workspace_size(SamplingOp::TopKTopPSamplingFromLogits, total, vocab).unwrap();
+        let matrices = 2 * total * vocab * 4;
+        // What is left over is the row index, token and status tensors, each
+        // rounded up to the arena's alignment.
+        let (low, high) = (matrices + WORKSPACE_FACTOR * ws, matrices + WORKSPACE_FACTOR * ws + 8192);
+        let used = counting.high_water();
+        assert!((low..=high).contains(&used), "{used} bytes counted, expected {low}..={high}");
+    }
+}

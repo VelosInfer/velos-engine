@@ -9,11 +9,12 @@ use core::marker::PhantomData;
 use hal_api::Executor;
 use hal_api::error::Result;
 use hal_api::ops::attention::PagedPrefillData;
+use hal_api::ops::transform::PagedKvAppend;
 use hal_api::tensor::TensorRef;
 
 use crate::config::DecoderConfig;
-use crate::nn::blocks::{all_reduce, gemm_workspace, gemma_rms_norm, linear, AttentionWeights, QkvPrepare};
-use crate::nn::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, Module};
+use crate::nn::blocks::{all_reduce, gemma_rms_norm, layer_gemm_workspace, linear, AttentionWeights, QkvPrepare};
+use crate::nn::{Ctx, Inputs, KvCacheInputs, LayerKv, Module, OUT, Replay};
 use crate::tensor_mem::{Frame, Tensor};
 
 /// The gated full-attention sub-layer: `input_layernorm` → [`QkvPrepare`]
@@ -42,41 +43,87 @@ pub struct GatedAttention<'w> {
     pub attn_index: usize,
 }
 
-impl Module for GatedAttention<'_> {
-    fn forward<'f, 'a>(
-        &self,
-        h: &Tensor<'f>,
-        frame: &'f Frame<'a>,
-        ctx: &Ctx<'_>,
-        inputs: &Inputs<'_>,
-    ) -> Result<Tensor<'f>> {
-        let (cfg, w) = (self.cfg, self.weights);
-        let gemm_ws = gemm_workspace(ctx.exec, frame);
-        let dims = h.desc().shape;
-        let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
-        let hd = cfg.head_dim as usize;
+// Ports between the segments.
+const Q: &str = "attn.q";
+const GATE: &str = "attn.gate";
+const K: &str = "attn.k";
+const V: &str = "attn.v";
+const ATTN: &str = "attn.out";
 
-        // input_layernorm, then SGLang's forward_prepare_native: one fused QKV
-        // projection → split → per-head QK-norm → RoPE, yielding q/k/v (+ gate).
+impl Module for GatedAttention<'_> {
+    /// `prepare` (norm, QKV projection, QK-norm, RoPE, KV append), `attend` (the
+    /// paged-prefill launch) and `project` (output gate, out-projection, TP
+    /// reduce). Attention is its own segment because it is the launch whose plan
+    /// depends on the step's batch.
+    fn segments(&self) -> usize {
+        3
+    }
+
+    fn replay(&self, segment: usize, inputs: &Inputs<'_>) -> Replay {
+        match segment {
+            // Replayable only when the plan is graph-stable (decode), and not held
+            // out on purpose.
+            1 if !inputs.graph_stable() || inputs.eager_attention => Replay::No,
+            _ => Replay::Yes,
+        }
+    }
+
+    fn run_segment<'f>(&self, segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        match segment {
+            0 => self.prepare(h, frame, ctx, inputs),
+            1 => self.attend(h, frame, ctx, inputs),
+            _ => self.project(h, frame, ctx),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "gated_attention"
+    }
+}
+
+impl GatedAttention<'_> {
+    /// input_layernorm, then SGLang's forward_prepare_native: one fused QKV
+    /// projection → split → per-head QK-norm → RoPE, yielding q/k/v (+ gate); then
+    /// the new k/v rows go to the paged cache.
+    fn prepare<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let (cfg, w) = (self.cfg, self.weights);
+        let gemm_ws = layer_gemm_workspace(ctx.exec, frame);
         let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
         let prep = QkvPrepare { qkv_proj: w.qkv_proj, q_norm_w: w.q_norm, k_norm_w: w.k_norm, cfg };
         let g = prep.forward(inputs.positions, &n, frame, gemm_ws, ctx)?;
+        match inputs.kv {
+            Some(kv) => {
+                let layer = kv.layers[self.attn_index];
+                append_kv(ctx.exec, &kv, &layer, &g.k, &g.v)?;
+            }
+            // Without a KV cache bound, attention runs over the forward's own k/v.
+            None => {
+                frame.put(K, g.k);
+                frame.put(V, g.v);
+            }
+        }
+        frame.put(Q, g.q);
+        if let Some(gate) = g.gate {
+            frame.put(GATE, gate);
+        }
+        Ok(())
+    }
 
-        // Tensor-parallel: this rank owns a slice of the heads.
+    /// The paged-prefill launch over the prepared `q` and the cache.
+    ///
+    /// The plan — the scheduler handle plus the batch shape it was planned for — is
+    /// built once per forward by the engine and threaded in through `inputs` (see
+    /// `PrefillPlan`): both the ragged batch state and the per-rank attention shape
+    /// are identical for every attention layer in a homogeneous model, so there is
+    /// nothing per-layer to prepare here. The backend's `ShapeFingerprint` guards
+    /// row/page counts but not head counts, so the assert catches a plan prepared
+    /// for a different attention shape than this layer's.
+    fn attend<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let cfg = self.cfg;
+        let hd = cfg.head_dim as usize;
+        let tokens = h.desc().shape.dims[0];
         let local_qo = ctx.spec.shard(cfg.qo_heads as usize);
         let local_kv = ctx.spec.shard(cfg.kv_heads as usize);
-
-        // The paged-prefill plan — the scheduler handle plus the batch shape it
-        // was planned for — is built once per forward by the engine and threaded
-        // in through `inputs` (see `PrefillPlan`): both the ragged batch state and
-        // the per-rank attention shape are identical for every attention layer in
-        // a homogeneous model, so there is nothing per-layer to prepare here. This
-        // sub-layer only reads the plan and launches against it.
-        //
-        // The backend's `ShapeFingerprint` guards row/page counts but not head
-        // counts, so this assert catches a plan prepared for a different attention
-        // shape than this layer's — i.e. a model that should have one plan per
-        // distinct shape handing a layer the wrong one.
         let ragged = &inputs.ragged;
         let shape = &inputs.prefill_shape;
         debug_assert_eq!(
@@ -85,25 +132,29 @@ impl Module for GatedAttention<'_> {
             "prefill plan prepared for a different attention shape than this layer's",
         );
 
+        let q = frame.take(Q)?;
         // Attention writes this rank's head shard `[tokens, local_qo * head_dim]`;
         // the fused projection's output width is independent of `hidden`.
         let local_q_size = local_qo * hd;
         let mut attn = frame.tensor(h.desc().dtype, &[tokens, local_q_size]);
-        // With a KV cache bound, this forward's k/v rows are appended to it and
-        // attention reads the cache — history included — through its paged
-        // strides. Without one, attention runs over the forward's own k/v as a
-        // single page (page stride 0), which is only valid for the stub ragged.
+        // With a KV cache bound, attention reads the cache — history included —
+        // through its paged strides. Without one, it runs over the forward's own
+        // k/v as a single page (page stride 0), valid only for the stub ragged.
         let row_strides = [0, (local_kv * hd) as i64, hd as i64];
-        let (k, v, k_strides, v_strides) = match inputs.kv {
-            Some(kv) => {
+        let own = match inputs.kv {
+            Some(_) => None,
+            None => Some((frame.take(K)?, frame.take(V)?)),
+        };
+        let (k, v, k_strides, v_strides) = match (&own, inputs.kv) {
+            (None, Some(kv)) => {
                 let layer = kv.layers[self.attn_index];
-                append_kv(ctx.exec, &kv, &layer, &g.k, &g.v, local_kv * hd)?;
                 (layer.k, layer.v, layer.k_strides, layer.v_strides)
             }
-            None => (g.k.as_ref(), g.v.as_ref(), row_strides, row_strides),
+            (Some((k, v)), _) => (k.as_ref(), v.as_ref(), row_strides, row_strides),
+            (None, None) => unreachable!("no cache and no own k/v"),
         };
         let data = PagedPrefillData {
-            q: g.q.as_ref(),
+            q: q.as_ref(),
             q_stride_row: local_q_size as i64,
             q_stride_head: hd as i64,
             k,
@@ -114,91 +165,73 @@ impl Module for GatedAttention<'_> {
             lse: None,
             sm_scale: 0.0,
         };
-        ctx.exec.paged_prefill(shape, ragged, &data, inputs.prefill)?;
+        ctx.exec.paged_prefill(shape, ragged, &data, &inputs.prefill)?;
         drop(data); // release the &mut borrow of `attn`
+        frame.put(ATTN, attn);
+        Ok(())
+    }
 
-        // Gated attention (Qwen3-Next): `attn_out ⊙ σ(gate)`, at the head-shard
-        // width. SGLang reshapes the gate to `[tokens, q_size]`; the packed
-        // `[tokens, local_qo, head_dim]` memory is exactly that, so the
-        // descriptor is re-spelled rather than the bytes repacked.
-        if let Some(gate) = g.gate {
+    /// Gated attention (Qwen3-Next): `attn_out ⊙ σ(gate)`, then `o_proj` back to
+    /// `[tokens, hidden]`. Row-parallel under TP, so the ranks' partials are summed
+    /// by the all-reduce epilogue.
+    fn project<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>) -> Result<()> {
+        let (cfg, w) = (self.cfg, self.weights);
+        let gemm_ws = layer_gemm_workspace(ctx.exec, frame);
+        let dims = h.desc().shape;
+        let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
+        let local_q_size = ctx.spec.shard(cfg.qo_heads as usize) * cfg.head_dim as usize;
+        let mut attn = frame.take(ATTN)?;
+
+        // SGLang reshapes the gate to `[tokens, q_size]`; the packed
+        // `[tokens, local_qo, head_dim]` memory is exactly that, so the descriptor
+        // is re-spelled rather than the bytes repacked.
+        if let Some(gate) = frame.take_opt(GATE) {
             let gate_desc = gate
                 .desc()
                 .as_strided(&[tokens, local_q_size], &[local_q_size as isize, 1])
                 .contiguous();
-            let gate = TensorRef {
-                ptr: gate.ptr(),
-                desc: gate_desc,
-                device: gate.device(),
-                lifetime: PhantomData,
-            };
+            let gate = TensorRef { ptr: gate.ptr(), desc: gate_desc, device: gate.device(), lifetime: PhantomData };
             let (o, x) = attn.as_inout();
             ctx.exec.sigmoid_and_mul(o, gate, x)?;
         }
 
-        // o_proj: the head shard back to `[tokens, hidden]`. Row-parallel, so the
-        // ranks' partials are summed by the all-reduce below — this is what lets
-        // `hidden` differ from `qo_heads * head_dim`.
         let out = linear(ctx.exec, frame, gemm_ws, attn.as_ref(), w.o_proj, ctx.capabilities)?;
         debug_assert_eq!(
             out.desc().shape.dims[1],
             hidden,
             "o_proj must map the head shard back to the residual width `hidden`",
         );
-
-        // Row-parallel epilogue: all-reduce across the tp group.
         let out = if ctx.spec.tp > 1 {
             all_reduce(ctx.exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
         } else {
             out
         };
-        Ok(out)
-    }
-
-    fn name(&self) -> &str {
-        "gated_attention"
+        frame.put(OUT, out);
+        Ok(())
     }
 }
 
 /// Appends this forward's `[tokens, local_kv, head_dim]` key and value rows to
-/// the layer's paged cache, at the slots the runner assigned
-/// ([`KvCacheInputs::slots`]).
+/// the layer's paged cache, at the `(page, slot)` pairs the runner staged for the
+/// step ([`KvCacheInputs::slots`]).
 ///
-/// There is no paged-append op in the kernel interface yet, so this is a run
-/// of stream-ordered device-to-device copies on the executor's stream — ordered
-/// ahead of the attention launch that reads the rows back. Consecutive tokens
-/// landing in consecutive slots of one page are contiguous on both sides, so
-/// they are coalesced into one copy: a prefill chunk costs one copy per page
-/// touched, a decode step one per sequence.
+/// One launch writes every token's K and V row, ordered ahead of the attention
+/// launch that reads them back. The slots are read from the device, so the
+/// launch is the same for every step and can be recorded in a CUDA graph.
 ///
 /// A cache row is `row` elements wide and must be dense within a slot — the
-/// slot stride equals the row and the head stride `head_dim` — which is the
-/// NHD layout [`KvBinding`](crate::runner) builds. The copy moves bytes and
-/// never casts, so the cache dtype must equal the activation dtype.
-fn append_kv(exec: &Executor, kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Tensor<'_>, row: usize) -> Result<()> {
-    let tokens = k.desc().shape.dims[0];
-    assert_eq!(kv.slots.len(), tokens, "one cache slot per new token");
-    for (src, dst, strides) in [(k, layer.k, layer.k_strides), (v, layer.v, layer.v_strides)] {
-        assert_eq!(src.desc().dtype, dst.desc.dtype, "KV cache dtype must match the activations (no cast on append)");
-        assert_eq!(strides[1] as usize, row, "cache slot stride must equal the k/v row");
-        let elem = dst.desc.dtype.size_bytes();
-        let row_bytes = row * elem;
-        let mut t = 0;
-        while t < tokens {
-            // Extend the run while the next token lands in the next slot of the
-            // same page.
-            let CacheSlot { page, slot } = kv.slots[t];
-            let mut n = 1;
-            while t + n < tokens && kv.slots[t + n] == (CacheSlot { page, slot: slot + n as u32 }) {
-                n += 1;
-            }
-            let mut s = src.ptr();
-            s.byte_offset += t * row_bytes;
-            let mut d = dst.ptr;
-            d.byte_offset += (page as usize * strides[0] as usize + slot as usize * strides[1] as usize) * elem;
-            exec.copy_d2d(d, s, n * row_bytes)?;
-            t += n;
-        }
-    }
+/// slot stride equals the row — which is the NHD layout
+/// [`KvBinding`](crate::runner) builds. The op moves bytes and never casts, so
+/// the cache dtype must equal the activation dtype.
+fn append_kv(exec: &Executor, kv: &KvCacheInputs<'_>, layer: &LayerKv<'_>, k: &Tensor<'_>, v: &Tensor<'_>) -> Result<()> {
+    exec.paged_kv_append(PagedKvAppend {
+        k: k.as_ref(),
+        v: v.as_ref(),
+        slots: kv.slots,
+        k_cache: layer.k,
+        v_cache: layer.v,
+        k_strides: layer.k_strides,
+        v_strides: layer.v_strides,
+    })?;
     Ok(())
 }

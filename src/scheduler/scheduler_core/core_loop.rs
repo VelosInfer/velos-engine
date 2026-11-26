@@ -142,8 +142,7 @@ impl SchedulerCore<'_> {
         reason: FinishReason,
         events: &Sender<SchedulerEvent>,
     ) -> InterfaceResult<()> {
-        self.cache.release(id)?;
-        self.worker.release(id);
+        self.cache.release(id.0)?;
         self.state.unqueue(id);
         self.state.requests.remove(&id);
         send(
@@ -166,8 +165,7 @@ impl SchedulerCore<'_> {
     /// Core 级失败后尽力清理：能 release 的请求发送 Failed；事件通道断开时只清理。
     pub(super) fn fail_all(&mut self, events: &Sender<SchedulerEvent>, message: &str) {
         for id in self.active_ids() {
-            let released = self.cache.release(id).is_ok();
-            self.worker.release(id);
+            let released = self.cache.release(id.0).is_ok();
             self.state.unqueue(id);
             self.state.requests.remove(&id);
             if released {

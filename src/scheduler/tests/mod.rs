@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use fakes::{CacheState, FakeCache, FakeWorker, WorkerState, token_for};
+use fakes::{CacheState, FakeCache, FakeRunner, WorkerState, token_for};
 
 use super::{
     BatchBuilder, FcfsPolicy, FinishReason, SchedulerCommand, SchedulerConfig, SchedulerCore,
@@ -22,7 +22,7 @@ use super::{
         CacheNamespace, GenerationRequest, InterfaceResult, PromptInput, RequestId, SamplingParams,
         TokenId,
     },
-    worker::DecodeMode,
+    execution::DecodeMode,
 };
 
 type CmdHook = Box<dyn FnMut(usize, &Sender<SchedulerCommand>) + Send>;
@@ -152,7 +152,7 @@ fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Ou
         ..CacheState::default()
     }));
     let worker = Arc::new(Mutex::new(WorkerState {
-        fail_wait_at: setup.fail_wait_at,
+        fail_at: setup.fail_wait_at,
         ..WorkerState::default()
     }));
     let hook = setup.hook.take().map(|mut h| {
@@ -173,8 +173,8 @@ fn run(mut setup: Setup, commands: Vec<SchedulerCommand>, finished: usize) -> Ou
         };
         let mut core = SchedulerCore::new(
             config,
-            Box::new(FakeCache(c)),
-            Box::new(FakeWorker { state: w, hook }),
+            Box::new(FakeCache::new(c.clone())),
+            Box::new(FakeRunner { state: w, cache: c, hook }),
             policy,
         )?;
         core.run(cmd_rx, ev_tx)
@@ -269,7 +269,6 @@ fn generates_until_length() {
     );
     // 结束时 Cache 与 Worker 都被 release。
     assert!(o.cache.lock().unwrap().releases.contains(&RequestId(1)));
-    assert!(o.worker.lock().unwrap().releases.contains(&RequestId(1)));
 }
 
 #[test]
@@ -951,9 +950,10 @@ fn unimplemented_modes_are_rejected_at_construction() {
         }));
         SchedulerCore::new(
             config,
-            Box::new(FakeCache(cache)),
-            Box::new(FakeWorker {
+            Box::new(FakeCache::new(cache.clone())),
+            Box::new(FakeRunner {
                 state: Arc::default(),
+                cache,
                 hook: None,
             }),
             Box::new(FcfsPolicy::new(Setup::default().budget)),

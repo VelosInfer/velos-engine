@@ -41,7 +41,7 @@ mod tests {
     use crate::config::{DecoderConfig, LayerKind, ModelConfig};
     use crate::models::qwen3_5::model::layer;
     use crate::nn::blocks::{AttentionWeights, MlpWeights, QkvPrepare};
-    use crate::nn::{Ctx, ForwardBatch, Model, ParallelSpec};
+    use crate::nn::{Ctx, ForwardBatch, Model, ParallelSpec, PostProcess};
     use crate::tensor_mem::{DeviceArena, Frame};
 
     const T: usize = 4;
@@ -93,7 +93,15 @@ mod tests {
             };
             layers.push(layer(&c.decoder, attention, mlp));
         }
-        Model::new(layers)
+        // The stack is all this test runs; the embedding and post-processing are
+        // placeholders of the right shapes.
+        let vocab = 16;
+        let post = PostProcess {
+            norm: crate::testutil::view(&frame.tensor(DType::Bf16, &[H])),
+            lm_head: crate::testutil::placeholder_fp8_weight(frame, vocab, H),
+            eps: c.decoder.eps,
+        };
+        Model::new(crate::testutil::view(&frame.tensor(DType::Bf16, &[vocab, H])), layers, post)
     }
 
     #[test]
@@ -138,11 +146,10 @@ mod tests {
         let forward = |arena: &DeviceArena, frame: &Frame<'_>, cx: &Ctx<'_>| -> Result<()> {
             let hidden = frame.tensor(DType::Bf16, &[T, H]);
             let batch = ForwardBatch::stub_single_request(frame, cx, &cfg().decoder, positions.as_ref(), T)?;
-            batch.with_inputs(cx, |inputs| {
-                let out = model.forward(hidden, arena, cx, inputs)?;
-                assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
-                Ok(())
-            })
+            let inputs = batch.inputs(cx)?;
+            let out = model.forward(hidden, arena, cx, &inputs)?;
+            assert_eq!(&out.desc().shape.dims[..2], &[T, H], "hidden shape preserved");
+            Ok(())
         };
 
         // One executor, flipped between the two passes.

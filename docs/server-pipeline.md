@@ -10,7 +10,7 @@ OpenAI 兼容的 HTTP 服务 (`src/server/`) 把一次请求横跨"异步"和"�
   每个请求一个 async 任务。
 - **velos-prompt(同步)**:`PromptStage::run` —— 校验、渲染 chat 模板、分词、提交。
 - **velos-engine(同步)**:`EngineCore::spawn` 在线程内加载权重、构建模型、KV cache 和
-  `ModelRunner`,随后运行 `SchedulerCore(KvContextCache, RunnerWorker, FcfsPolicy)`。
+  `ModelRunner`,随后运行 `SchedulerCore(KvContext, ModelRunner, FcfsPolicy)`。
 - **velos-output(同步)**:`OutputStage::run` —— 增量解码,按步回传文本。
 
 三个同步线程用 `std::thread` 起(`start_pipeline`)。启动先等待 Engine 初始化成功,
@@ -77,7 +77,7 @@ HTTP handler ──jobs(std)──▶ prompt线程 ──commands(std)──▶ 
 1. handler 建 `sink`/`outputs`,把 `sink` 装进 `Job`,`jobs.send` 投出。
 2. prompt 线程取出 → 查特殊 token、渲染模板、编码 → 登记 `Route` → 用 `sink`
    回 `Accepted` → `commands.send(Submit)`。
-3. SchedulerCore 规划并分配 KV,RunnerWorker 调 ModelRunner 执行真实 forward 与采样;
+3. SchedulerCore 规划并分配 KV,并调 ModelRunner 执行真实 forward 与采样;
    wait 后确认完成,登记可复用前缀、去重,再逐步产出 `events`。
 4. output 线程消费 `events`:`Token` 累积解码文本,`StepStats` 一步一次
    `sink.send(Text)`,`Finished` 发 `Finished`。
@@ -93,7 +93,7 @@ HTTP handler ──jobs(std)──▶ prompt线程 ──commands(std)──▶ 
 
 ## 采样与输出
 
-HTTP 请求的 `seed` 传到 Scheduler,再由 RunnerWorker 连同已确认的 `output_index` 交给
+HTTP 请求的 `seed` 传到 Scheduler,再由 SchedulerCore 连同已确认的 `output_index` 交给
 runner。中间 prefill、前缀复用和历史重算不额外消耗请求随机位置。temperature 为 0 时
 greedy;其余请求保持 batch forward / softmax,逐请求发射 sampling,统一取回结果。
 Engine token 接口可返回原始 logits 的真实 logprobs;HTTP `logprobs` 选项目前仍明确拒绝,

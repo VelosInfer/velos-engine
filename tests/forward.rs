@@ -343,15 +343,14 @@ fn forward(
         pool_size: 1,
         layers: &states,
     });
-    batch.with_inputs(&cx, |inputs| {
-        let out = model.forward(hidden, arena, &cx, inputs)?;
-        assert_eq!(&out.desc().shape.dims[..2], &[T, d.hidden], "hidden shape preserved");
-        if input.is_none() {
-            return Ok(Vec::new());
-        }
-        let bytes = download(&r.ctx, &*r.stream, out.ptr(), T * d.hidden * 2);
-        Ok(from_bf16(&bytes))
-    })
+    let inputs = batch.inputs(&cx)?;
+    let out = model.forward(hidden, arena, &cx, &inputs)?;
+    assert_eq!(&out.desc().shape.dims[..2], &[T, d.hidden], "hidden shape preserved");
+    if input.is_none() {
+        return Ok(Vec::new());
+    }
+    let bytes = download(&r.ctx, &*r.stream, out.ptr(), T * d.hidden * 2);
+    Ok(from_bf16(&bytes))
 }
 
 // ---- checks -------------------------------------------------------------------

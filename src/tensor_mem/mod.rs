@@ -7,6 +7,6 @@ mod dtype;
 mod ring;
 
 pub(crate) use arena::Staging;
-pub use arena::{AnyTensor, DeviceArena, Frame, QuantTensor, Tensor};
+pub use arena::{AnyTensor, DeviceArena, Frame, LayerTrace, QuantTensor, Tensor};
 pub use dtype::dtype_bytes;
 pub use ring::ScratchRing;

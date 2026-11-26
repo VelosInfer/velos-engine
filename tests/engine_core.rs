@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use hal_api::Registry;
 use hal_api::device::OpGroup;
-use velos_infer::engine::{EngineConfig, EngineCore};
+use velos_infer::server::{EngineConfig, EngineCore};
 use velos_infer::nn::ParallelSpec;
 use velos_infer::scheduler::types::{CacheNamespace, GenerationRequest, PromptInput, RequestId, SamplingParams};
 use velos_infer::scheduler::{FinishReason, SchedulerCommand, SchedulerEvent};
@@ -51,7 +51,9 @@ struct Rig {
     engine: EngineCore,
 }
 
-fn rig(cfg: EngineConfig) -> Rig {
+fn rig(mut cfg: EngineConfig) -> Rig {
+    // These tests start many engines on a shared device: map nothing ahead.
+    cfg.kv_premap_fraction = 0.0;
     let (commands, commands_rx) = mpsc::channel();
     let (events_tx, events) = mpsc::channel();
     let engine = EngineCore::spawn(cfg, commands_rx, events_tx).unwrap();
@@ -162,6 +164,7 @@ fn a_full_cache_preempts_and_an_oversized_context_fails() {
     // together; decoding past 16 tokens needs a second page each, so one is
     // preempted and recomputed after the other. The 40-token prompt never fits.
     cfg.kv_cache_tokens = Some(32);
+    cfg.max_model_len = Some(32); // the cache must hold one request of the longest context
     let rig = rig(cfg);
     submit(&rig, 1, 10, 10, &[]);
     submit(&rig, 2, 10, 10, &[]);
@@ -175,6 +178,29 @@ fn a_full_cache_preempts_and_an_oversized_context_fails() {
     assert!(matches!(&done[&3], (t, FinishReason::Failed(_)) if t.is_empty()), "{:?}", done[&3]);
 
     // The cache is whole again afterwards: a new request runs.
+    submit(&rig, 4, 9, 2, &[]);
+    assert_length(&collect(&rig, 1).0, 4, 2);
+    shutdown(rig);
+}
+
+/// The runner executes at most `max_model_len` tokens of context. The cache here is
+/// far larger, so only the limit refuses a longer one, and it does so for that
+/// request alone: the others, and the engine, carry on.
+#[test]
+fn a_context_past_max_model_len_fails_alone() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_model_len = Some(32); // 1024 sequences of this length fit the default cache
+    let rig = rig(cfg);
+    submit(&rig, 1, 40, 2, &[]); // the prompt alone is past the limit
+    submit(&rig, 2, 30, 10, &[]); // decoding crosses it
+    submit(&rig, 3, 10, 4, &[]);
+    let (done, _) = collect(&rig, 3);
+    assert!(matches!(&done[&1], (t, FinishReason::Failed(_)) if t.is_empty()), "{:?}", done[&1]);
+    assert!(matches!(&done[&2], (t, FinishReason::Failed(_)) if !t.is_empty()), "{:?}", done[&2]);
+    assert_length(&done, 3, 4);
     submit(&rig, 4, 9, 2, &[]);
     assert_length(&collect(&rig, 1).0, 4, 2);
     shutdown(rig);
@@ -214,6 +240,22 @@ fn bring_up_errors_are_reported() {
     cfg.max_num_batched_tokens = 8; // below the 16-token page
     let e = EngineCore::spawn(cfg, commands_rx, events_tx).err().expect("bring-up must fail");
     assert!(e.0.contains("alignment"), "{e}");
+}
+
+/// A cache that cannot hold one request of the longest context is refused when the
+/// engine starts, with the numbers, not when that request arrives.
+#[test]
+fn a_cache_too_small_for_the_longest_request_is_refused_at_start() {
+    if !runnable() {
+        return;
+    }
+    let (_commands, commands_rx) = mpsc::channel();
+    let (events_tx, _events) = mpsc::channel();
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.kv_cache_tokens = Some(32); // two pages, against a 4096-token context
+    cfg.kv_premap_fraction = 0.0;
+    let e = EngineCore::spawn(cfg, commands_rx, events_tx).err().expect("bring-up must fail");
+    assert!(e.0.contains("max_model_len=4096") && e.0.contains("256"), "{e}");
 }
 
 #[test]
@@ -259,7 +301,7 @@ fn sampling_supported() -> bool {
 }
 
 #[test]
-fn request_seed_replays_after_prefix_reuse_and_other_draws() {
+fn request_seed_replays_after_prefix_reuse_and_other_sampling() {
     if !runnable() || !sampling_supported() {
         return;
     }
@@ -285,6 +327,7 @@ fn request_seed_survives_preemption_and_history_replay() {
     }
     let mut cfg = EngineConfig::new(fixture());
     cfg.kv_cache_tokens = Some(32);
+    cfg.max_model_len = Some(32); // the cache must hold one request of the longest context
     // Queue both before starting the engine, so they compete for two pages.
     let (commands, commands_rx) = mpsc::channel();
     let (events_tx, events) = mpsc::channel();
@@ -459,6 +502,7 @@ fn tensor_parallel_engine_schedules_like_a_single_rank() {
     // recomputed, and must land on the same tokens as the other.
     let mut cfg = tp_config(2);
     cfg.kv_cache_tokens = Some(32);
+    cfg.max_model_len = Some(32); // the cache must hold one request of the longest context
     let rig = self::rig(cfg);
     submit(&rig, 1, 10, 10, &[]);
     submit(&rig, 2, 10, 10, &[]);

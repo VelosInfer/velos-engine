@@ -36,6 +36,12 @@ pub struct KvPageTable {
 }
 
 impl KvPageTable {
+    /// A table that claims `tokens` and owns no pages, for doubles of the cache.
+    #[cfg(test)]
+    pub(crate) fn detached(tokens: usize) -> Self {
+        Self { tokens, owned: Vec::new() }
+    }
+
     /// Allocated token coverage; callers may publish it as a cached prefix only
     /// after execution completes. Also determines the rolling write cursor.
     pub fn tokens(&self) -> usize {
@@ -77,6 +83,22 @@ impl KvCacheManager {
     /// and pages — reserved extension point.)
     pub fn new_page_table(&self) -> KvPageTable {
         KvPageTable { tokens: 0, owned: vec![Vec::new(); self.pools.len()] }
+    }
+
+    /// A table that names the pages a sequence of `tokens` would hold, without
+    /// any pool having handed them out (every page id is 0). It carries the
+    /// *shape* of such a sequence for a dry run that reads no cache; handing it to
+    /// anything that writes the cache corrupts page 0.
+    pub fn sizing_table(&self, tokens: usize) -> KvPageTable {
+        KvPageTable { tokens, owned: self.pools.iter().map(|p| vec![0; p.pages_for(tokens)]).collect() }
+    }
+
+    /// Maps physical for about `physical_budget` bytes of pool `pool`'s first pages,
+    /// ahead of use (see [`KvCachePool::prewarm`]); returns the bytes warmed.
+    /// The mapping is not undone by reclaim until a page there has been used and
+    /// released.
+    pub fn prewarm(&mut self, pool: usize, physical_budget: usize) -> Result<usize> {
+        self.pools[pool].prewarm(physical_budget)
     }
 
     /// Reserves cache capacity for `n` more tokens of the sequence:
@@ -185,17 +207,11 @@ impl KvCacheManager {
     /// [`find_reuse_depth`](Self::find_reuse_depth) sees it.
     ///
     /// The live sequence keeps its own holds — saving never disturbs it.
+    ///
+    /// With `capture_rolling` false the node still saves append history, for a
+    /// caller that cannot afford rolling snapshots: the skipped rolling payloads
+    /// stay invalid and can be filled at a later frontier.
     pub fn save_segment(
-        &mut self,
-        state: &KvPageTable,
-        span: Range<usize>,
-    ) -> Result<PrefixSegment> {
-        self.save_segment_with_snapshots(state, span, true)
-    }
-
-    /// Saves append history even when the caller cannot afford rolling snapshots.
-    /// Skipped rolling payloads remain invalid and can be filled at a later frontier.
-    pub fn save_segment_with_snapshots(
         &mut self,
         state: &KvPageTable,
         span: Range<usize>,
@@ -646,7 +662,7 @@ mod tests {
         let mut table = m.new_page_table();
         m.allocate_tokens_page(&mut table, 32).unwrap();
         let before = allocated(&m);
-        let mut segment = m.save_segment_with_snapshots(&table, 0..32, false).unwrap();
+        let mut segment = m.save_segment(&table, 0..32, false).unwrap();
         assert_eq!(allocated(&m), before);
         assert_eq!(m.find_reuse_depth(&[&segment]).per_pool(), [32, 0, 0]);
 
@@ -665,7 +681,7 @@ mod tests {
         let mut m = manager(&ctx, 0, 0);
         let mut seq = m.new_page_table();
         m.allocate_tokens_page(&mut seq, 32).unwrap();
-        let seg = m.save_segment(&seq, 0..32).unwrap();
+        let seg = m.save_segment(&seq, 0..32, true).unwrap();
         assert_eq!(seg.span(), 0..32);
 
         let f = m.find_reuse_depth(&[&seg]);
@@ -694,7 +710,7 @@ mod tests {
         let mut m = manager(&ctx, 64, 64);
         let mut seq = m.new_page_table();
         m.allocate_tokens_page(&mut seq, 32).unwrap();
-        let seg = m.save_segment(&seq, 0..32).unwrap();
+        let seg = m.save_segment(&seq, 0..32, true).unwrap();
         assert_eq!(m.find_reuse_depth(&[&seg]).per_pool(), [32, 0, 0]);
         let cold = m.restore_from_segments(&[&seg]).unwrap();
         assert_eq!(cold.tokens(), 0);
@@ -716,7 +732,7 @@ mod tests {
         // Segment ends: 32 (swa), 48 (state), 64 (swa), 96 (both), 112 (none).
         for end in [32, 48, 64, 96, 112] {
             m.allocate_tokens_page(&mut seq, end - start).unwrap();
-            path.push(m.save_segment(&seq, start..end).unwrap());
+            path.push(m.save_segment(&seq, start..end, true).unwrap());
             start = end;
         }
         let mut refs = Vec::new();
@@ -755,9 +771,9 @@ mod tests {
         let mut m = manager(&ctx, 0, 0);
         let mut seq = m.new_page_table();
         m.allocate_tokens_page(&mut seq, 20).unwrap();
-        let a = m.save_segment(&seq, 0..20).unwrap(); // page 0 full, page 1 not yet
+        let a = m.save_segment(&seq, 0..20, true).unwrap(); // page 0 full, page 1 not yet
         m.allocate_tokens_page(&mut seq, 28).unwrap();
-        let b = m.save_segment(&seq, 20..48).unwrap(); // pages 1 and 2 fill here
+        let b = m.save_segment(&seq, 20..48, true).unwrap(); // pages 1 and 2 fill here
 
         let f = m.find_reuse_depth(&[&a]);
         assert_eq!(f.per_pool(), [0, 20, 20]); // append not restorable at 20
@@ -795,7 +811,7 @@ mod tests {
         let mut m = manager(&ctx, 0, 0);
         let mut a = m.new_page_table();
         m.allocate_tokens_page(&mut a, 64).unwrap();
-        let seg = m.save_segment(&a, 0..64).unwrap();
+        let seg = m.save_segment(&a, 0..64, true).unwrap();
         let held = allocated(&m);
 
         // Split: pages only move, nothing is (re)counted.

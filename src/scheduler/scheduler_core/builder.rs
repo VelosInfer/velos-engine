@@ -7,11 +7,10 @@ use super::{
     budget::{BudgetLeft, checkpoint_end},
     state::{CoreState, QueueState, RequestRuntime},
 };
+use crate::kv_cache::{AllocateOutcome, CacheConstraints, ContextCache, PrefixHit};
 use crate::scheduler::{
-    cache::{AllocateOutcome, CacheConstraints, ContextCacheManager, PrefixHit},
     policy::{BatchBuilder, Budget, Candidate, ScheduleOutcome, WorkSelection},
     types::{InterfaceError, PendingTokens, RequestId},
-    worker::WorkerExecutor,
 };
 
 /// 一个已截短、已扣账、已分配槽位的工作项。
@@ -44,8 +43,7 @@ pub(super) struct BuildOutcome {
 /// 选入；刚准入的请求不会再从 `next_running` 返回。
 pub(super) struct StepBuilder<'a> {
     state: &'a mut CoreState,
-    cache: &'a mut dyn ContextCacheManager,
-    worker: &'a mut dyn WorkerExecutor,
+    cache: &'a mut dyn ContextCache,
     left: BudgetLeft,
     align: usize,
     checkpoint_align: Option<usize>,
@@ -62,8 +60,7 @@ pub(super) struct StepBuilder<'a> {
 impl<'a> StepBuilder<'a> {
     pub(super) fn new(
         state: &'a mut CoreState,
-        cache: &'a mut dyn ContextCacheManager,
-        worker: &'a mut dyn WorkerExecutor,
+        cache: &'a mut dyn ContextCache,
         budget: Budget,
         constraints: CacheConstraints,
         max_draft_tokens: usize,
@@ -71,7 +68,6 @@ impl<'a> StepBuilder<'a> {
         Self {
             state,
             cache,
-            worker,
             left: BudgetLeft::new(budget),
             align: constraints.prefill_chunk_alignment,
             checkpoint_align: constraints.state_checkpoint_alignment,
@@ -114,7 +110,8 @@ impl<'a> StepBuilder<'a> {
         let req = self.state.requests.get(&id)?;
         let limit = req.tokens.len() - 1;
         self.out.lookups += 1;
-        let hit = self.cache.lookup(id, req.context(), limit);
+        let context = req.context();
+        let hit = self.cache.lookup(id.0, &context.namespace.0, context.token_ids, limit);
         if hit.tokens > limit {
             let tokens = hit.tokens;
             self.fail(format!(
@@ -262,7 +259,7 @@ impl BatchBuilder for StepBuilder<'_> {
             Some(align) => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
             None => end,
         };
-        match self.cache.allocate(id, hit, end) {
+        match self.cache.allocate(id.0, hit, end) {
             Err(e) => {
                 self.fail(e);
                 ScheduleOutcome::Failed
@@ -327,11 +324,10 @@ impl BatchBuilder for StepBuilder<'_> {
             ));
             return false;
         }
-        if let Err(e) = self.cache.release(id) {
+        if let Err(e) = self.cache.release(id.0) {
             self.fail(e);
             return false;
         }
-        self.worker.release(id);
         self.remove_running(id);
         // 放回 admission 队首（§2），遍历位置随之后移，本次规划不再取出它。
         self.state.admission.push_front(id);

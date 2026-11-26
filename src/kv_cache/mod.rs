@@ -21,6 +21,7 @@
 //!   reuse depth stay in the manager).
 
 mod cache_spec;
+mod context;
 mod kv_cache_manager;
 mod kv_cache_pool;
 mod prefix_cache;
@@ -28,6 +29,9 @@ mod vmm;
 
 pub use cache_spec::{
     AppendCacheSpec, CacheSpec, CacheSpecCore, Family, LayoutKind, PartSpec, RollingCacheSpec, Page,
+};
+pub use context::{
+    AllocateOutcome, CacheConstraints, CacheError, CacheResult, ContextCache, KvContext, PrefixHit, Span,
 };
 pub use kv_cache_manager::{KvCacheManager, KvPageTable, PrefixSegment, ReuseFrontier};
 pub use kv_cache_pool::{

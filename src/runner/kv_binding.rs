@@ -115,6 +115,18 @@ impl KvBinding {
     }
 
     /// Index of the state pool, when the model has linear-attention layers.
+    /// Reserves what graph padding rows need: a one-token page table, of which
+    /// the append page is what they write their K/V to. Returns the table, which
+    /// the caller keeps for as long as the runner lives (releasing it would hand
+    /// the page to a real sequence), and the page's id for
+    /// [`GraphConfig::padding_page`](crate::runner::GraphConfig).
+    pub fn reserve_padding(&self, kv: &mut KvCacheManager) -> hal_api::error::Result<(crate::kv_cache::KvPageTable, u32)> {
+        let mut table = kv.new_page_table();
+        kv.allocate_tokens_page(&mut table, 1)?;
+        let page = table.pages(self.append_pool)[0];
+        Ok((table, page))
+    }
+
     pub fn state_pool(&self) -> Option<usize> {
         self.state.as_ref().map(|s| s.pool)
     }

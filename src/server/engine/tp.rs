@@ -21,7 +21,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use hal_api::CommId;
 
-use crate::scheduler::worker::ExecutionReport;
+use crate::runner::{StepBatch, StepError, StepOutput, StepRunner};
 use crate::scheduler::{CommandSource, SchedulerCommand, SchedulerEvent};
 
 use super::{EngineError, EngineResult};
@@ -34,7 +34,7 @@ pub(crate) enum Poll {
 }
 
 /// The leader's outcome for one step, as followers receive it.
-pub(crate) type Report = Result<ExecutionReport, String>;
+pub(crate) type Report = Result<StepOutput, StepError>;
 
 /// The leader's command source: the real channel, with every poll's result
 /// forwarded to the followers.
@@ -123,6 +123,44 @@ pub(crate) enum Peers {
     Follower(Receiver<Report>),
 }
 
+/// A rank's runner, with the step's outcome agreed across the ranks: the leader
+/// hands its own to the followers, a follower swaps its own for the leader's. The
+/// scheduler above it sees one ordinary [`StepRunner`].
+pub(crate) struct TpRunner<R> {
+    inner: R,
+    peers: Peers,
+}
+
+impl<R: StepRunner> TpRunner<R> {
+    pub fn new(inner: R, peers: Peers) -> Self {
+        Self { inner, peers }
+    }
+}
+
+impl<R: StepRunner> StepRunner for TpRunner<R> {
+    fn execute(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput, StepError> {
+        let own = self.inner.execute(batch);
+        match &self.peers {
+            Peers::Leader(followers) => {
+                for f in followers {
+                    let _ = f.send(own.clone());
+                }
+                own
+            }
+            Peers::Follower(leader) => {
+                let leader = leader.recv().map_err(|_| StepError::new("tp leader is gone"))?;
+                // This rank's own failure stands: its cache may be unusable.
+                let own = own?;
+                let leader = leader.map_err(|e| StepError::new(format!("tp leader: {e}")))?;
+                if own.sampled != leader.sampled {
+                    tracing::warn!(own = ?own.sampled, leader = ?leader.sampled, "tp follower drew other tokens than the leader; using the leader's");
+                }
+                Ok(leader)
+            }
+        }
+    }
+}
+
 /// The bring-up meeting point of an engine's ranks. Each phase ends in
 /// [`agree`](Self::agree), so a rank that fails makes every rank stop at the
 /// same point instead of leaving the others blocked in a collective. A rank
@@ -145,6 +183,10 @@ struct Meeting {
     /// The failure of the last completed phase. A waiter reads it before the
     /// next phase can complete, since that one needs the waiter to arrive.
     outcome: Option<EngineError>,
+    /// The smallest proposal of each value the ranks offered in the current phase,
+    /// and of the last completed one ([`Rendezvous::agree_min`]).
+    proposed: Option<Vec<usize>>,
+    agreed: Option<Vec<usize>>,
     /// A rank thread has exited; no phase can complete any more.
     aborted: bool,
     /// The communicator id rank 0 minted, read by the others after a phase.
@@ -184,6 +226,47 @@ impl Rendezvous {
             return match &s.outcome {
                 Some(e) => Err(e.clone()),
                 None => result,
+            };
+        }
+        let exited = EngineError("a tensor-parallel rank exited during bring-up".into());
+        Err(s.pending.clone().unwrap_or(exited))
+    }
+
+    /// Ends a bring-up phase in which every rank proposes numbers (a size it can
+    /// afford): all ranks return the smallest proposal of each, so they go on with
+    /// the same value. A rank whose proposal failed fails them all, as in
+    /// [`agree`](Self::agree).
+    pub fn agree_min(&self, proposal: EngineResult<Vec<usize>>) -> EngineResult<Vec<usize>> {
+        let mut s = self.lock();
+        match &proposal {
+            Err(e) => {
+                s.pending.get_or_insert_with(|| e.clone());
+            }
+            Ok(own) => {
+                s.proposed = Some(match s.proposed.take() {
+                    Some(m) => m.iter().zip(own).map(|(a, b)| *a.min(b)).collect(),
+                    None => own.clone(),
+                });
+            }
+        }
+        let phase = s.phase;
+        if !s.aborted {
+            s.waiting += 1;
+            if s.waiting == self.ranks {
+                s.waiting = 0;
+                s.phase += 1;
+                s.outcome = s.pending.take();
+                s.agreed = s.proposed.take();
+                self.arrived.notify_all();
+            }
+            while s.phase == phase && !s.aborted {
+                s = self.arrived.wait(s).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        if s.phase != phase {
+            return match &s.outcome {
+                Some(e) => Err(e.clone()),
+                None => Ok(s.agreed.clone().unwrap_or_default()),
             };
         }
         let exited = EngineError("a tensor-parallel rank exited during bring-up".into());
@@ -269,6 +352,23 @@ mod tests {
         for (rank, (first, second)) in outcomes.into_iter().enumerate() {
             assert_eq!(first, Ok(rank));
             assert_eq!(second, Err(EngineError("rank 2 broke".into())));
+        }
+    }
+
+    #[test]
+    fn ranks_agree_on_the_smallest_proposal() {
+        let meet = Arc::new(Rendezvous::new(3));
+        let agreed: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..3usize)
+                .map(|rank| {
+                    let meet = meet.clone();
+                    s.spawn(move || meet.agree_min(Ok(vec![100 - rank * 10, 5 + rank * 5])))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for a in agreed {
+            assert_eq!(a, Ok(vec![80, 5]));
         }
     }
 

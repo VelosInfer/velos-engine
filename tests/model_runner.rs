@@ -12,12 +12,15 @@ use hal_api::device::OpGroup;
 use hal_api::dtype::DType;
 use hal_api::trace::{OpCall, OpTrace};
 
-use common::{Rng, bf16, cache_manager, download, linear_config, real_checkpoint_dir};
+use common::{cache_manager, download, linear_config, real_checkpoint_dir};
 use velos_infer::chat_template::ChatTemplate;
 use velos_infer::config::LayerKind;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch};
+use velos_infer::runner::{KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits};
+
+/// Large enough for every step these tests take (the longest prefill is 20 tokens).
+const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 128 };
 use velos_infer::tokenizer::Tokenizer;
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::Checkpoint;
@@ -30,11 +33,6 @@ impl OpTrace for Ops {
     fn on_launch(&self, call: &OpCall<'_>) {
         self.0.lock().unwrap().push(call.op);
     }
-}
-
-fn hidden(rows: usize, width: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng::new(seed);
-    (0..rows * width).flat_map(|_| bf16(rng.uniform(-1.0, 1.0))).collect()
 }
 
 fn count(ops: &Ops, name: &str) -> usize {
@@ -95,24 +93,24 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     assert_eq!(binding.linear_layers().len(), n_lin);
     assert_eq!(binding.attn_layers().len(), n_full);
     let mut runner =
-        ModelRunner::new(ctx.clone(), model, c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None }).unwrap();
+        ModelRunner::new(ctx.clone(), model, c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph: None }).unwrap();
     let ops = Arc::new(Ops::default());
     let _hook = runner.add_post_hook(ops.clone());
     let sample = Some(SamplingParams { logprobs: Some(3), ..SamplingParams::greedy() });
 
-    // Validate before launching anything, including explicit hidden length.
+    // Validate before launching anything, including a token the vocabulary lacks.
     assert!(runner.execute(&StepBatch { seqs: &[] }).is_err());
     let mut a = kv.new_page_table();
     kv.allocate_tokens_page(&mut a, 4).unwrap();
     for tokens in [&[][..], &[1, 2, 3, 4, 5][..]] {
         assert!(runner.execute(&StepBatch { seqs: &[SeqStep { table: &a, tokens, sample: None }] }).is_err());
     }
-    let seqs = [SeqStep { table: &a, tokens: &[1, 2, 3, 4], sample }];
-    assert!(runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &[0]).is_err());
+    let outside = [c.vocab_size as u32, 1, 2, 3];
+    assert!(runner.execute(&StepBatch { seqs: &[SeqStep { table: &a, tokens: &outside, sample: None }] }).is_err());
     assert!(ops.0.lock().unwrap().is_empty());
 
-    let prompt_hidden = hidden(4, c.decoder.hidden, 7);
-    let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &prompt_hidden).unwrap();
+    let seqs = [SeqStep { table: &a, tokens: &[1, 2, 3, 4], sample }];
+    let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
     assert!(out.sampled.iter().all(in_vocab), "sampled {:?}", out.sampled);
     let probabilities = out.logprobs[0].as_ref().unwrap();
     assert_eq!(probabilities.top.len(), 3);
@@ -142,8 +140,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     ops.0.lock().unwrap().clear();
     kv.allocate_tokens_page(&mut a, 1).unwrap();
     let seqs = [SeqStep { table: &a, tokens: &[5], sample }];
-    let decode_hidden = hidden(1, c.decoder.hidden, 11);
-    runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &decode_hidden).unwrap();
+    runner.execute(&StepBatch { seqs: &seqs }).unwrap();
     assert_eq!(a.pages(binding.state_pool().unwrap()), [slot]);
     assert_eq!(runner.arena_bytes(), first_arena, "decode reuses the activation arena");
     assert_eq!(count(&ops, "gated_delta_decode"), n_lin);
@@ -156,7 +153,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let mut replay = kv.new_page_table();
     kv.allocate_tokens_page(&mut replay, 5).unwrap();
     let seqs = [SeqStep { table: &replay, tokens: &[1, 2, 3, 4, 5], sample: None }];
-    runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &[prompt_hidden, decode_hidden].concat()).unwrap();
+    runner.execute(&StepBatch { seqs: &seqs }).unwrap();
     let replay_slot = replay.pages(binding.state_pool().unwrap())[0];
     for (index, ((ptr, bytes), split)) in binding.state_slabs(replay_slot).zip(&after).enumerate() {
         let whole = download(&ctx, &**ctx.default_stream(), ptr, bytes);
@@ -182,7 +179,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     kv.allocate_tokens_page(&mut b, 20).unwrap();
     let prompt: Vec<_> = (0..20).collect();
     let seqs = [SeqStep { table: &a, tokens: &[6], sample }, SeqStep { table: &b, tokens: &prompt, sample: None }];
-    let out = runner.execute_with_hidden(&StepBatch { seqs: &seqs }, &hidden(21, c.decoder.hidden, 13)).unwrap();
+    let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
     assert!(in_vocab(&out.sampled[0]) && out.sampled[1].is_none(), "sampled {:?}", out.sampled);
     assert!(out.logprobs[0].is_some() && out.logprobs[1].is_none());
     assert_eq!(count(&ops, "gated_delta_prefill"), n_lin);
@@ -369,7 +366,7 @@ fn tensor_parallel_greedy_matches_across_ranks() {
                         family.check_weight_meta(&at, &weights).unwrap();
                         let c = family.config();
                         let mut kv = cache_manager(&ctx, c, linear_config(path, &c.decoder), spec, 8);
-                        let cfg = RunnerConfig { spec, act: DType::Bf16, comm };
+                        let cfg = RunnerConfig { spec, act: DType::Bf16, comm, limits: LIMITS, graph: None };
                         let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, cfg).unwrap();
                         let ops = Arc::new(Ops::default());
                         let _hook = runner.add_post_hook(ops.clone());

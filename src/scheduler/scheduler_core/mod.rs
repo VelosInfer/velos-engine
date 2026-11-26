@@ -4,6 +4,7 @@
 //! - `state`：请求表与三个队列；
 //! - `core_loop`：命令处理、请求结束与失败清理；
 //! - `step`：一个批次的规划、执行与提交；
+//! - `execute`：把批次交给 `StepRunner`：核对页表、组装、执行、整理结果；
 //! - `builder`：交给策略的 `BatchBuilder` 实现，选入时 lookup、截短、allocate；
 //! - `budget`：本批剩余预算与已知范围截短。
 //!
@@ -12,6 +13,7 @@
 mod budget;
 mod builder;
 mod core_loop;
+mod execute;
 mod state;
 mod step;
 
@@ -22,11 +24,11 @@ use std::{
 };
 
 use super::{
-    cache::ContextCacheManager,
     policy::SchedulingPolicy,
     types::{GenerationRequest, InterfaceResult, RequestId, TokenId, TokenLogprobs},
-    worker::WorkerExecutor,
 };
+use crate::kv_cache::ContextCache;
+use crate::runner::StepRunner;
 use state::CoreState;
 
 /// Core 的运行模式配置。默认同步。
@@ -35,14 +37,12 @@ pub struct SchedulerConfig {
     /// 同时在途（已 launch、未 wait）的批次上限。
     /// - 1：同步。launch 后立即 wait，行为与逐批执行完全一致，所有在途相关字段为空。
     /// - ≥ 2：异步流水线。wait 前一批时已规划并 launch 下一批，用 CPU 调度开销
-    ///   覆盖 GPU 执行时间；要求 `WorkerCapabilities::chained_inputs`。
-    ///   尚未实现，`new` 对 ≥ 2 返回 Err。
+    ///   覆盖 GPU 执行时间。尚未实现，`new` 对 ≥ 2 返回 Err。
     pub max_inflight_batches: NonZeroUsize,
     /// 投机解码开关，默认关闭。
     /// - 关闭：Core 交给策略的 `max_draft_tokens` 恒为 0，策略返回的 `Speculative`
-    ///   一律降为 Normal，Worker 只收到 Normal 项；与 Worker 是否支持投机无关。
-    /// - 开启：Core 把 `WorkerCapabilities::max_draft_tokens` 交给策略并下发投机项。
-    ///   投机路径尚未实现，`new` 对开启返回 Err。
+    ///   一律降为 Normal，只有 Normal 项交给 runner。
+    /// - 开启：投机路径尚未实现，`new` 对开启返回 Err。
     pub speculative: bool,
 }
 
@@ -142,16 +142,15 @@ pub enum SchedulerEvent {
     StepStats(StepStats),
 }
 
-/// 单进程、单 Worker、同步 Cache；在途批次数由 [`SchedulerConfig`] 决定（默认 1，即同步）。
+/// 单进程、单 runner、同步 Cache；在途批次数由 [`SchedulerConfig`] 决定（默认 1，即同步）。
 /// 依赖在执行线程创建；不要求 Engine 的 Model / Module 实现 Send。
-/// runtime 生命周期允许 Worker 持有 Model<'runtime> 的权重借用。
+/// runtime 生命周期允许 runner 持有 Model<'runtime> 的权重借用。
 ///
 /// 只有这一个实现，因此是具体类型而非 trait。请求表与三个队列为私有状态
 /// （见 `docs/scheduler-design.md` §2、§8）；当前只实现同步、关投机的循环。
 pub struct SchedulerCore<'runtime> {
-    config: SchedulerConfig,
-    cache: Box<dyn ContextCacheManager + 'runtime>,
-    worker: Box<dyn WorkerExecutor + 'runtime>,
+    cache: Box<dyn ContextCache + 'runtime>,
+    runner: Box<dyn StepRunner + 'runtime>,
     policy: Box<dyn SchedulingPolicy + 'runtime>,
     state: CoreState,
 }
@@ -159,12 +158,11 @@ pub struct SchedulerCore<'runtime> {
 impl<'runtime> SchedulerCore<'runtime> {
     /// 校验依赖给出的静态约束，不合法时返回 Err：
     /// - prefill 对齐大于零；
-    /// - 异步模式要求 Worker 支持 `chained_inputs`；
     /// - 尚未实现的模式（异步流水线、投机开关打开）直接拒绝。
     pub fn new(
         config: SchedulerConfig,
-        cache: Box<dyn ContextCacheManager + 'runtime>,
-        worker: Box<dyn WorkerExecutor + 'runtime>,
+        cache: Box<dyn ContextCache + 'runtime>,
+        runner: Box<dyn StepRunner + 'runtime>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
     ) -> InterfaceResult<Self> {
         let constraints = cache.constraints();
@@ -176,11 +174,6 @@ impl<'runtime> SchedulerCore<'runtime> {
                 return Err("CacheConstraints.state_checkpoint_alignment must be a positive multiple of prefill_chunk_alignment".into());
             }
         }
-        if config.is_async() && !worker.capabilities().chained_inputs {
-            return Err(
-                "max_inflight_batches > 1 requires WorkerCapabilities::chained_inputs".into(),
-            );
-        }
         if config.is_async() {
             return Err("async pipeline (max_inflight_batches > 1) is not implemented yet".into());
         }
@@ -188,12 +181,17 @@ impl<'runtime> SchedulerCore<'runtime> {
             return Err("speculative decoding is not implemented yet; keep SchedulerConfig::speculative = false".into());
         }
         Ok(Self {
-            config,
             cache,
-            worker,
+            runner,
             policy,
             state: CoreState::default(),
         })
+    }
+
+    /// Cache 的设备完成状态已无法确认：其存储必须保留，不得复用。
+    /// 引擎停止后据此决定是否同样保留权重。
+    pub fn poisoned(&self) -> bool {
+        self.cache.poisoned()
     }
 
     /// Engine 通常在专用线程调用一次 run，通过标准库通道发送命令、接收事件。
