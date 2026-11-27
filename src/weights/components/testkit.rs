@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use hal_api::dtype::DType;
 
 use super::linear::block;
-use super::{Component, Conv1d, Embedding, Linear, MergedLinear, Norm, PerHead, Placement};
+use super::{Component, Conv1d, Embedding, Linear, MergedLinear, Norm, PerHead};
+use crate::nn::Placement;
 use crate::nn::ParallelSpec;
 use crate::weights::{write_safetensors, Checkpoint, HostTensor, TensorMeta};
 

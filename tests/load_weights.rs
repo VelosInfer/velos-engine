@@ -30,7 +30,7 @@ use common::real_checkpoint_dir;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
 use velos_infer::weight_daemon::{ManifestEntry, WeightSlab};
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::Placement;
 use velos_infer::weights::{Checkpoint, WeightError, WeightLookup, WeightResult};
 
 #[test]

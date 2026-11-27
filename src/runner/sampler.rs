@@ -1,20 +1,23 @@
 //! Post-processing and sampling: from the layer stack's output to the step's tokens.
 //!
-//! The model's [`PostProcess`](crate::nn::PostProcess) (final norm and `lm_head`)
-//! projects the **last** row of every sequence that asked for a sample to logits
-//! ([`ModelRunner::logits`]). They are widened to F32 on the device (`cast`), and
-//! [`ModelRunner::pick_tokens`] chooses one token per row: a sequence at
+//! A [`Sampler`] owns this rank's end of a step. The model's
+//! [`PostProcess`](crate::nn::PostProcess) (final norm and `lm_head`) projects the
+//! **last** row of every sequence that asked for a sample to logits
+//! ([`Sampler::logits`]). They are widened to F32 on the device (`cast`), and
+//! [`Sampler::pick_tokens`] chooses one token per row: a sequence at
 //! temperature `0` takes a top-k = 1 draw over the logits (a tie at the maximum is
 //! drawn at random) in a [`GreedySampler`]; the others are tempered by a device
 //! softmax and drawn by the backend's sampling kernel (FlashInfer on CUDA) under
 //! their top-k/top-p cut, in a [`TemperedSampler`]. Only the drawn ids come back.
 //!
 //! A request can supply [`SequenceRng`] so batching, reordering and history replay
-//! do not change its random stream. A row without an explicit request RNG uses
-//! [`ModelRunner::set_seed`] and a runner-owned offset. Requested logprobs come
-//! from the raw model logits before these transforms.
+//! do not change its random stream. A row without an explicit request RNG draws
+//! from the standalone stream (a fixed seed) at an offset the sampler keeps.
+//! Requested logprobs come from the raw model logits before these transforms.
 //!
-//! An eager step and a graph step end in the same [`ModelRunner::sample`].
+//! An eager step and a graph step end in the same [`Sampler::sample`]. The sampler
+//! knows nothing of the runner: it takes the executor, the step's frame and the
+//! stack's output, and returns the tokens.
 
 use core::marker::PhantomData;
 
@@ -29,11 +32,12 @@ use hal_api::ops::sampling::{
 };
 use hal_api::shape::Shape;
 use hal_api::tensor::{TensorMut, TensorRef};
+use hal_api::ops::collective::Communicator;
 use hal_api::Executor;
 
-use super::{ModelRunner, invalid};
+use super::invalid;
 use crate::nn::blocks::{all_reduce, contiguous, gemm_workspace, gemma_rms_norm, linear};
-use crate::nn::{Ctx, stage};
+use crate::nn::{Ctx, ParallelSpec, PostProcess, stage};
 use crate::tensor_mem::{Frame, Staging, Tensor};
 
 /// How one sequence's next token is drawn.
@@ -105,7 +109,38 @@ impl SamplingParams {
     }
 }
 
-impl<'w> ModelRunner<'w> {
+/// The seed of the standalone random stream, the one that draws without a request
+/// RNG ([`SamplingParams::rng`] `None`) use, advanced by the sampler's offset.
+const STANDALONE_SEED: u64 = 0;
+
+/// Turns the layer stack's output into the step's tokens on one rank: the final
+/// norm, the vocabulary projection and the choice of a token per sampling row.
+pub(super) struct Sampler<'w> {
+    /// The final norm and `lm_head`.
+    post: PostProcess<'w>,
+    /// Tensor-parallel degree: each rank projects its slice of the vocabulary.
+    tp: usize,
+    /// The vocabulary across all ranks.
+    vocab: usize,
+    /// Position in the standalone random stream, advanced past its draws.
+    rng_offset: u64,
+}
+
+impl<'w> Sampler<'w> {
+    /// A sampler over `post`, for a model whose vocabulary has `vocab` ids across
+    /// the ranks of `spec`.
+    pub(super) fn new(post: PostProcess<'w>, spec: ParallelSpec, vocab: usize) -> Self {
+        Self { post, tp: spec.tp.max(1) as usize, vocab, rng_offset: 0 }
+    }
+
+    /// Moves the standalone stream past the draws of a step whose sampling rows are
+    /// `params`. The stride is FlashInfer's conservative `rows * 32` convention: it
+    /// covers the draws' rejection rounds, so consecutive steps never share numbers.
+    pub(super) fn advance(&mut self, params: &[SamplingParams]) {
+        let standalone = params.iter().filter(|p| !p.is_greedy() && p.rng.is_none()).count() as u64;
+        self.rng_offset = self.rng_offset.wrapping_add(standalone * 32);
+    }
+
     /// Final norm and `lm_head` over the `rows` of `h` that sample. Only those
     /// rows are projected: the logits are `[rows, vocab]`, never
     /// `[tokens, vocab]`.
@@ -120,8 +155,8 @@ impl<'w> ModelRunner<'w> {
         h: &Tensor<'_>,
         rows: &[usize],
     ) -> Result<Logits<'f>> {
-        let exec = &self.exec;
-        let post = self.model.post();
+        let exec = cx.exec;
+        let post = &self.post;
         let x = gemma_rms_norm(exec, frame, h, post.norm, post.eps)?;
         let row = x.desc().shape.dims[1] * x.desc().dtype.size_bytes();
         let g = frame.tensor(x.desc().dtype, &[rows.len(), x.desc().shape.dims[1]]);
@@ -136,14 +171,14 @@ impl<'w> ModelRunner<'w> {
         let (dtype, local) = (logits.desc().dtype, logits.desc().shape.dims[1]);
         let shard = rows.len() * local * dtype.size_bytes();
         let mut zeros = None;
-        if self.spec.tp > 1 {
-            let tp = self.spec.tp as usize;
+        if self.tp > 1 {
+            let tp = self.tp;
             let mut all = frame.tensor(dtype, &[tp, rows.len(), local]);
             zeros = Some(zero_fill(frame, exec, &mut all, tp * shard)?);
             let mut dst = all.ptr();
-            dst.byte_offset += self.tp_comm()?.rank() as usize * shard;
+            dst.byte_offset += tp_comm(cx)?.rank() as usize * shard;
             exec.copy_d2d(dst, logits.ptr(), shard)?;
-            logits = all_reduce(exec, self.tp_comm()?, all)?;
+            logits = all_reduce(exec, tp_comm(cx)?, all)?;
         }
         Ok(Logits { tensor: logits, local, _zeros: zeros })
     }
@@ -151,9 +186,8 @@ impl<'w> ModelRunner<'w> {
     /// The logits as row-major `[rows, vocab]` F32 written to `wide`, the
     /// layout the sampling kernels read. The TP gather is `[tp, rows, local]`,
     /// so each rank's slice is interleaved back into its row first.
-    fn f32_logits(&self, frame: &Frame<'_>, logits: &Logits<'_>, rows: usize, wide: TensorMut<'_>) -> Result<()> {
-        let exec = &self.exec;
-        let tp = self.spec.tp.max(1) as usize;
+    fn f32_logits(&self, exec: &Executor, frame: &Frame<'_>, logits: &Logits<'_>, rows: usize, wide: TensorMut<'_>) -> Result<()> {
+        let tp = self.tp;
         let (local, vocab) = (logits.local, tp * logits.local);
         let repacked;
         let src = if tp > 1 {
@@ -186,24 +220,19 @@ impl<'w> ModelRunner<'w> {
         let has = |g| cx.capabilities.op_groups.contains(&g);
         if !has(OpGroup::Sampling) || !has(OpGroup::Transform) {
             return Err(KernelError::UnsupportedConfig {
-                op: "ModelRunner::sample",
+                op: "Sampler::sample",
                 detail: "sampling needs a backend with the Sampling and Transform op groups".into(),
             });
         }
-        let vocab = self.vocab();
+        let vocab = self.vocab;
         let mut wide = frame.tensor(DType::F32, &[rows.len(), vocab]);
         let logits = self.logits(frame, cx, h, rows)?;
-        let projected = self.spec.tp.max(1) as usize * logits.local;
+        let projected = self.tp * logits.local;
         if projected != vocab {
-            return Err(invalid("ModelRunner::sample", format!("the lm_head projects over {projected} ids, the embedding table has {vocab}")));
+            return Err(invalid("Sampler::sample", format!("the lm_head projects over {projected} ids, the embedding table has {vocab}")));
         }
-        self.f32_logits(frame, &logits, rows.len(), wide.as_mut())?;
-        self.pick_tokens(frame, wide.as_ref(), params, vocab, Some(&logits))
-    }
-
-    /// The vocabulary the embedding table covers, across all ranks.
-    fn vocab(&self) -> usize {
-        self.model.embed().desc.shape.dims[0] * self.spec.tp.max(1) as usize
+        self.f32_logits(cx.exec, frame, &logits, rows.len(), wide.as_mut())?;
+        self.pick_tokens(cx.exec, frame, wide.as_ref(), params, Some(&logits))
     }
 
     /// Picks one token per row of `wide` (`[params.len(), vocab]` F32 logits).
@@ -215,18 +244,18 @@ impl<'w> ModelRunner<'w> {
     /// logprobs, which needs `logits`.
     fn pick_tokens(
         &self,
+        exec: &Executor,
         frame: &Frame<'_>,
         wide: TensorRef<'_>,
         params: &[SamplingParams],
-        vocab: usize,
         logits: Option<&Logits<'_>>,
     ) -> Result<Vec<SampleOutput>> {
-        let exec = &self.exec;
-        let tp = self.spec.tp.max(1) as usize;
+        let vocab = self.vocab;
+        let tp = self.tp;
         let n = params.len();
         let wants_logprobs = params.iter().any(|p| p.logprobs.is_some());
         if wants_logprobs && logits.is_none() {
-            return Err(invalid("ModelRunner::sample", "logprobs need the raw logits".into()));
+            return Err(invalid("Sampler::sample", "logprobs need the raw logits".into()));
         }
         let tempered_rows: Vec<usize> = (0..n).filter(|&r| !params[r].is_greedy()).collect();
         let greedy_rows: Vec<usize> = (0..n).filter(|&r| params[r].is_greedy()).collect();
@@ -248,7 +277,7 @@ impl<'w> ModelRunner<'w> {
             exec.copy_d2h(pin.workspace(), l.tensor.ptr(), *bytes)?;
         }
         if let Some(greedy) = &mut greedy {
-            greedy.launch(exec, wide, self.seed, self.rng_offset)?;
+            greedy.launch(exec, wide, STANDALONE_SEED, self.rng_offset)?;
         }
         // Every copy and draw is enqueued on one stream, so the synchronize
         // inside `run` completes them all. Under sizing nothing was enqueued
@@ -256,7 +285,7 @@ impl<'w> ModelRunner<'w> {
         let mut tokens = vec![0u32; n];
         match tempered {
             Some(sampler) => {
-                if let Some(ids) = sampler.run(exec, wide, self.seed, self.rng_offset)? {
+                if let Some(ids) = sampler.run(exec, wide, STANDALONE_SEED, self.rng_offset)? {
                     for (&r, id) in tempered_rows.iter().zip(ids) {
                         tokens[r] = id;
                     }
@@ -278,6 +307,12 @@ impl<'w> ModelRunner<'w> {
         .unwrap_or_else(|| vec![None; n]);
         Ok(tokens.into_iter().zip(logprobs).map(|(token, logprobs)| SampleOutput { token, logprobs }).collect())
     }
+}
+
+/// The TP group's communicator, which a rank projecting a slice of the vocabulary
+/// gathers over.
+fn tp_comm<'c>(cx: &Ctx<'c>) -> Result<&'c dyn Communicator> {
+    cx.groups.tp.ok_or_else(|| invalid("Sampler::sample", "tp > 1 without a communicator".into()))
 }
 
 /// The sampled rows' logits as the projection produced them.
@@ -630,7 +665,7 @@ fn checked_ids(
     ok_pin: &Staging<'_>,
     vocab: usize,
 ) -> Result<Option<Vec<u32>>> {
-    const OP: &str = "ModelRunner::sample";
+    const OP: &str = "Sampler::sample";
     let ids = exec.read_pinned(id_pin.workspace(), |ids| {
         exec.read_pinned(ok_pin.workspace(), |ok| {
             ids.chunks_exact(4)
@@ -653,7 +688,7 @@ fn checked_ids(
 /// Stable log-softmax on the raw logits. Temperature and truncation only
 /// affect the draw; they must not change the probability reported to callers.
 fn token_logprobs(logits: &[f32], token: u32, k: usize) -> Result<TokenLogprobs> {
-    const OP: &str = "ModelRunner::logprobs";
+    const OP: &str = "Sampler::logprobs";
     if token as usize >= logits.len() || logits.iter().any(|x| x.is_nan() || *x == f32::INFINITY) {
         return Err(invalid(OP, "invalid token or logits".into()));
     }
@@ -734,7 +769,7 @@ unsafe fn widen(dtype: DType, p: *const u8, n: usize) -> Result<Vec<f32>> {
             DType::F32 => read::<f32>(p, n),
             DType::Bf16 => read::<bf16>(p, n),
             DType::F16 => read::<f16>(p, n),
-            other => return Err(invalid("ModelRunner::sample", format!("logits in {other:?}"))),
+            other => return Err(invalid("Sampler::sample", format!("logits in {other:?}"))),
         })
     }
 }

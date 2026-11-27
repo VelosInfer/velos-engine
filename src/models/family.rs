@@ -6,7 +6,7 @@
 
 use crate::config::ModelConfig;
 use crate::nn::Model;
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
 /// One model family, already parsed from its `config.json`.

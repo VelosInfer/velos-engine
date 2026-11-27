@@ -11,19 +11,26 @@
 
 pub mod blocks;
 mod batch;
+mod kv_binding;
 mod kv_meta;
 mod model;
+mod model_instance;
 mod module;
 mod parallel;
 mod prefill_plan;
 mod segment;
 mod stage;
+mod step_meta;
 
 pub use batch::ForwardBatch;
+pub use kv_binding::KvBinding;
 pub use kv_meta::KvMeta;
 pub use model::{Model, PostProcess};
+pub use model_instance::{InstanceConfig, ModelInstance, PlanSource, StepInput, StepViews};
+pub use step_meta::CacheRows;
+pub(crate) use step_meta::{Padding, StepLayout, StepMeta};
 pub use module::{CacheSlot, Ctx, Inputs, KvCacheInputs, LayerKv, LinearAttnInputs, LinearLayerState, Module};
-pub use parallel::ParallelSpec;
-pub use prefill_plan::PrefillPlan;
+pub use parallel::{GroupRefs, Groups, ParallelSpec, Placement};
+pub use prefill_plan::{PlanSizes, PrefillPlan, StablePlan};
 pub use segment::{Eager, Enter, ExecuteType, OUT, Replay, run_segments};
 pub(crate) use stage::stage;

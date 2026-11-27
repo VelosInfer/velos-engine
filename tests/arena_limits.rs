@@ -14,9 +14,9 @@ use common::{Rng, cache_manager, linear_config};
 use velos_infer::kv_cache::KvPageTable;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{GraphConfig, KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits};
+use velos_infer::runner::{GraphConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits, StepRunner};
 use velos_infer::weight_daemon::WeightSlab;
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::{Groups, Placement};
 use velos_infer::weights::store_random;
 
 const LIMITS: StepLimits = StepLimits { max_tokens: 40, max_seqs: 4, max_context: 96 };
@@ -52,19 +52,10 @@ fn run(graphs: bool) {
     weights.finish_loading();
 
     let mut kv = cache_manager(&ctx, c, lin, spec, 64);
-    let binding = KvBinding::new(c, &kv, spec, DType::Bf16, device);
-    let mut pad = kv.new_page_table();
-    kv.allocate_tokens_page(&mut pad, 1).unwrap();
-    let graph = graphs.then(|| GraphConfig {
-        buckets: GraphConfig::buckets_up_to(LIMITS.max_seqs),
-        max_context: LIMITS.max_context,
-        padding_page: pad.pages(binding.append_pool())[0],
-        eager_attention: false,
-    });
+    let graph = graphs.then(|| GraphConfig { buckets: GraphConfig::buckets_up_to(LIMITS.max_seqs), warm: true, eager_attention: false });
     let mut runner =
-        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph }).unwrap();
-    runner.warm_graphs();
-    let arena = runner.arena_bytes();
+        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph }).unwrap();
+    let arena = runner.footprint().arena.0;
     assert!(arena > 0);
 
     // A step beyond the limits is refused before it launches anything.
@@ -150,7 +141,7 @@ fn run(graphs: bool) {
             }
         }
     }
-    assert_eq!(runner.arena_bytes(), arena, "the arena is never regrown");
+    assert_eq!(runner.footprint().arena.0, arena, "the arena is never regrown");
 }
 
 #[test]

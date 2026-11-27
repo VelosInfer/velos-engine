@@ -23,7 +23,8 @@ use hal_api::dtype::DType;
 use hal_api::quant::{PackFormat, QuantGranularity, QuantScheme, QuantizedTensorRef, ScaleLayout};
 use hal_api::tensor::TensorRef;
 
-use super::{join, Component, Placement};
+use super::{join, Component};
+use crate::nn::Placement;
 use crate::config::QuantConfig;
 use crate::nn::blocks::Weight;
 use crate::tensor_mem::dtype_bytes;

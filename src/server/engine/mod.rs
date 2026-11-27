@@ -38,15 +38,15 @@ use hal_api::dtype::DType;
 use hal_api::{CommId, Communicator, Registry};
 
 use crate::config::ModelConfig;
-use crate::kv_cache::{KvCacheManager, KvContext, KvPageTable};
+use crate::kv_cache::KvContext;
 use crate::models::{ModelFamily, family_for};
-use crate::nn::ParallelSpec;
+use crate::nn::{Groups, ParallelSpec};
 use crate::nn::blocks::GatedDeltaNetConfig;
-use crate::runner::{GraphConfig, KvBinding, ModelRunner, RunnerConfig, StepLimits};
+use crate::runner::{GraphConfig, ModelRunner, RunnerConfig, StepLimits};
 use crate::scheduler::policy::Budget;
 use crate::scheduler::{CommandSource, FcfsPolicy, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent};
 use crate::weight_daemon::{device_for, placements};
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 
 use kv_specs::KvSizing;
 use tp::{FollowerSource, LeaderSource, Peers, Rendezvous, TpRunner};
@@ -277,30 +277,6 @@ fn graphs_wanted(cfg: &EngineConfig, ctx: &Arc<dyn DeviceContext>) -> bool {
     true
 }
 
-/// The decode-graph setup once [`graphs_wanted`]: the padding page, taken from every
-/// pool for the engine's life, and the buckets. `None` leaves decode eager when the
-/// page could not be reserved.
-fn decode_graphs(
-    cfg: &EngineConfig,
-    ctx: &Arc<dyn DeviceContext>,
-    c: &ModelConfig,
-    manager: &mut KvCacheManager,
-    act: DType,
-    max_model_len: usize,
-) -> Option<(GraphConfig, KvPageTable)> {
-    let binding = KvBinding::new(c, manager, cfg.spec, act, ctx.device());
-    match binding.reserve_padding(manager) {
-        Ok((table, page)) => {
-            let buckets = GraphConfig::buckets_up_to(cfg.max_num_seqs.min(MAX_GRAPH_BATCH));
-            Some((GraphConfig { buckets, max_context: max_model_len, padding_page: page, eager_attention: false }, table))
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "could not reserve the graph padding page; decode runs eagerly");
-            None
-        }
-    }
-}
-
 /// The largest decode batch that gets a graph; a bigger batch runs eagerly.
 const MAX_GRAPH_BATCH: usize = 256;
 
@@ -352,19 +328,14 @@ fn serve(
         Ok(())
     })?;
     let mut manager = manager;
-    let (graph, padding) = match graphs.then(|| decode_graphs(cfg, &ctx, c, &mut manager, act, max_model_len)).flatten() {
-        Some((graph, table)) => (Some(graph), Some(table)),
-        None => (None, None),
-    };
+    let graph = graphs.then(|| GraphConfig { buckets: GraphConfig::buckets_up_to(cfg.max_num_seqs.min(MAX_GRAPH_BATCH)), warm: true, eager_attention: false });
     // The largest step, which the activation arena is sized for once and a step
     // beyond which the runner refuses.
     let step_limits = StepLimits { max_tokens: cfg.max_num_batched_tokens, max_seqs: cfg.max_num_seqs, max_context: max_model_len };
     let free_before_arena = budget::memory(ctx.allocator().memory_info());
     let runner = meet.agree(
-        ModelRunner::new(ctx.clone(), model, c, &manager, RunnerConfig { spec: cfg.spec, act, comm, limits: step_limits, graph }).map_err(err),
+        ModelRunner::new(ctx.clone(), model, c, &mut manager, RunnerConfig { placement: at, act, groups: Groups { tp: comm }, limits: step_limits, graph }).map_err(err),
     )?;
-    let mut runner = runner;
-    runner.warm_graphs();
 
     // What the KV cache may map: the memory still free now, which is what the
     // weights, the arena and the graphs have left. Every rank takes the smallest
@@ -376,7 +347,8 @@ fn serve(
     };
     let facts = budget::pool_facts(&manager, &page_limits, max_model_len);
     let page_limits = meet.agree_min(Ok(budget::derive_limits(&facts, kv_budget)))?;
-    let padding_pages = usize::from(padding.is_some());
+    let footprint = runner.footprint();
+    let padding_pages = footprint.padding_pages;
     meet.agree(budget::check(&facts, &page_limits, max_model_len, padding_pages, kv_budget))?;
     let ahead = budget::premap_bytes(&facts, &page_limits, free_after_fixed.as_ref().map(|m| m.total), cfg.kv_premap_fraction, kv_budget);
     let premapped: Vec<usize> = ahead
@@ -399,8 +371,8 @@ fn serve(
             free_after_premap: budget::memory(ctx.allocator().memory_info()).map(|m| m.available),
             utilization: cfg.gpu_memory_utilization,
             budget: kv_budget,
-            arena: (runner.arena_bytes(), runner.arena_pinned_bytes()),
-            graphs: runner.graph_buffer_bytes(),
+            arena: footprint.arena,
+            graphs: footprint.graphs,
             max_model_len,
             pools: facts.iter().zip(&page_limits).zip(&premapped).map(|((p, &cap), &mapped)| (*p, cap, mapped)).collect(),
         }

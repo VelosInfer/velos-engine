@@ -203,6 +203,12 @@ impl<'f> KvMeta<'f> {
         }
     }
 
+    /// Metadata with the host arrays alone, its device pointers null: enough to
+    /// size a plan's scratch, which reads only the lengths, and never to launch.
+    pub fn host_only(host: (Vec<i32>, Vec<i32>, Vec<i32>), page_size: u32) -> Self {
+        Self::from_parts(host, [DevicePtr { base: 0, byte_offset: 0 }; 4], page_size)
+    }
+
     /// Total query rows (new tokens) across the batch.
     pub fn total_rows(&self) -> usize {
         *self.qo_host.last().unwrap_or(&0) as usize

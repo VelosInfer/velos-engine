@@ -37,24 +37,8 @@ pub use gdn_weight::{GatedDeltaNet, GatedDeltaNetWeights};
 pub use linear::{Conv1d, Embedding, Linear, LinearPart, MergedLinear, Norm, PerHead, Split};
 pub use mlp_weight::{Experts, ExpertsWeights, GatedMlp, GatedMlpWeights, MoeWeights, SparseMoe};
 
-use crate::nn::ParallelSpec;
+use crate::nn::Placement;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
-
-/// Where this rank sits in the parallel group: the degrees of every axis (the
-/// same [`ParallelSpec`] the forward runs under, identical on all ranks) and
-/// this rank's index along each. A component reads only the axes that split
-/// its weights — projections `tp`, routed experts `ep` (and `tp` inside an
-/// expert) — and ignores the rest; an axis that only splits activations (data,
-/// context, sequence parallel) never reaches here. Adding an axis adds a field,
-/// not a parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Placement {
-    pub spec: ParallelSpec,
-    /// Index in the tensor-parallel group, `0..spec.tp`.
-    pub tp_rank: usize,
-    /// Index in the expert-parallel group, `0..spec.ep`.
-    pub ep_rank: usize,
-}
 
 /// The contract every component implements.
 pub trait Component {

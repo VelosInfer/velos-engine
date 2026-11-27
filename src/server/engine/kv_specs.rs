@@ -1,7 +1,7 @@
 //! The KV cache a model needs, built from its config: one append pool for the
 //! full-attention layers' K/V, and one state pool (a slot per sequence) for
 //! the linear-attention layers' conv + recurrent state. The shapes are the
-//! ones [`KvBinding`](crate::runner::KvBinding) checks.
+//! ones the runner checks when it binds the cache.
 
 use std::sync::Arc;
 

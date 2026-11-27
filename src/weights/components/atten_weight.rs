@@ -12,7 +12,8 @@
 
 use hal_api::tensor::TensorRef;
 
-use super::{Component, Linear, LinearPart, MergedLinear, Norm, Placement, Split};
+use super::{Component, Linear, LinearPart, MergedLinear, Norm, Split};
+use crate::nn::Placement;
 use crate::config::{DecoderConfig, QuantConfig};
 use crate::nn::blocks::Weight;
 use crate::weights::{Checkpoint, TensorMeta, WeightError, WeightLookup, WeightResult, WeightStore};

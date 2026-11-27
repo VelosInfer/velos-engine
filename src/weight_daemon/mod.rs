@@ -38,7 +38,7 @@ use hal_api::Registry;
 
 use crate::models::{family_from_file, ModelFamily};
 use crate::nn::ParallelSpec;
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 use crate::weights::{Checkpoint, WeightError, WeightResult};
 
 /// What `vllm-weightd` is asked to do.

@@ -16,7 +16,7 @@ use common::real_checkpoint_dir;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
 use velos_infer::weight_daemon::{attach, Manifest};
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::Placement;
 
 /// A context on the first device, or `None` (with a note) when there is none.
 fn open_ctx() -> Option<Arc<dyn hal_api::backend::DeviceContext>> {

@@ -12,7 +12,8 @@
 //!    and positions, zeroes the recurrent state of sequences starting fresh,
 //!    runs the forward and samples;
 //! 3. the scheduler `release_tokens_page`s finished sequences, and may `reclaim` their
-//!    physical memory once [`ModelRunner::sync`] has returned.
+//!    physical memory: `execute` returns only once the step has drained from the
+//!    stream, so nothing still reads or writes the cache.
 //!
 //! # Memory
 //!
@@ -27,38 +28,34 @@
 //! # Embedding and sampling
 //!
 //! The runner embeds the step's token ids (a row gather from the model's
-//! embedding table, [`ModelRunner::embed_input`]), runs the layer stack, then
-//! hands its output to the post-processing: final norm, `lm_head` and the choice of
-//! one token per sequence that asked for a sample ([`post_process`]).
+//! embedding table, done inside [`ModelInstance::forward`](crate::nn::ModelInstance::forward)
+//! before the layer stack runs), then hands its output to the [`Sampler`]:
+//! final norm, `lm_head` and the choice of one token per sequence that asked
+//! for a sample ([`sampler`]).
 
 mod graph;
-mod kv_binding;
-mod post_process;
+mod sampler;
 mod sizing;
-mod step_meta;
 
 pub use graph::GraphConfig;
-pub use kv_binding::KvBinding;
-pub use post_process::{SamplingParams, SequenceRng, TokenLogprobs};
-use post_process::SampleOutput;
-use step_meta::{StepLayout, StepMeta, StepViews};
+pub use sampler::{SamplingParams, SequenceRng, TokenLogprobs};
+use sampler::{SampleOutput, Sampler};
 
 use std::sync::Arc;
 
 use hal_api::backend::DeviceContext;
 use hal_api::dtype::DType;
 use hal_api::error::{KernelError, Result};
-use hal_api::ops::collective::Communicator;
 use hal_api::stream::Stream;
+#[cfg(any(test, feature = "test-stubs"))]
 use hal_api::trace::OpTrace;
-use hal_api::{Executor, HookGate, PinnedScratch};
+#[cfg(any(test, feature = "test-stubs"))]
+use hal_api::HookGate;
+use hal_api::Executor;
 
-use crate::config::{DecoderConfig, ModelConfig};
+use crate::config::ModelConfig;
 use crate::kv_cache::{KvCacheManager, KvPageTable};
-use crate::nn::blocks::all_reduce;
-use crate::nn::{
-    CacheSlot, Ctx, ForwardBatch, KvCacheInputs, KvMeta, LinearAttnInputs, Model, ParallelSpec, PrefillPlan, stage,
-};
+use crate::nn::{CacheRows, Ctx, Eager, ExecuteType, Groups, InstanceConfig, Model, ModelInstance, Placement, PlanSource, StepLayout, StepMeta, stage};
 use crate::tensor_mem::{DeviceArena, Frame, Tensor};
 
 /// The largest step a runner will be asked to run: the activation arena is sized
@@ -73,17 +70,20 @@ pub struct StepLimits {
     pub max_context: usize,
 }
 
-/// How a runner is placed: this rank's slice of the parallel layout and the
+/// How a runner is placed: where this rank sits in the parallel layout and the
 /// dtype its activations (and therefore its KV cache) are kept in.
 #[derive(Clone)]
 pub struct RunnerConfig {
-    /// Tensor/expert parallel layout this rank runs under.
-    pub spec: ParallelSpec,
+    /// The parallel layout this rank runs under and its place in it: the same
+    /// value its weights were loaded and its model built from.
+    pub placement: Placement,
     /// Activation dtype — also the KV cache's, since the cache append copies
     /// bytes and never casts.
     pub act: DType,
-    /// TP-group communicator; required when `spec.tp > 1`.
-    pub comm: Option<Arc<dyn Communicator>>,
+    /// The rank's data-plane communicators. The TP group is required when the
+    /// placement's `tp > 1`, and this rank must be its member at the placement's
+    /// `tp_rank`.
+    pub groups: Groups,
     /// The largest step; the activation arena is sized for it up front.
     pub limits: StepLimits,
     /// Replay recorded CUDA graphs for decode steps, or `None` to run every step
@@ -155,6 +155,20 @@ impl From<KernelError> for StepError {
     }
 }
 
+/// What a runner holds on its device (see [`ModelRunner::footprint`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// Device and pinned bytes of the activation arena, sized for [`StepLimits`]
+    /// when the runner was built.
+    pub arena: (usize, usize),
+    /// Device and pinned bytes of the decode graphs' fixed buffers (nothing without
+    /// graphs).
+    pub graphs: (usize, usize),
+    /// Pages the graphs' padding rows hold in every pool: one with graphs, none
+    /// without. The KV budget has to leave them.
+    pub padding_pages: usize,
+}
+
 /// What drives a model one step at a time: the interface a scheduler runs against.
 /// [`ModelRunner`] implements it; wrappers (the tensor-parallel agreement, test
 /// doubles) implement it by delegating or by pretending.
@@ -167,7 +181,7 @@ pub trait StepRunner {
 
 impl StepRunner for ModelRunner<'_> {
     fn execute(&mut self, batch: &StepBatch<'_>) -> core::result::Result<StepOutput, StepError> {
-        ModelRunner::execute(self, batch).map_err(StepError::from)
+        self.run(batch).map_err(StepError::from)
     }
 }
 
@@ -186,30 +200,28 @@ pub struct ModelRunner<'w> {
     /// A second stream for work a module overlaps with `stream` (the MoE shared
     /// expert); each step forks `exec` onto it, events order the two.
     aux_stream: Arc<dyn Stream>,
-    spec: ParallelSpec,
-    comm: Option<Arc<dyn Communicator>>,
-    act: DType,
-    decoder: DecoderConfig,
-    model: Model<'w>,
-    binding: KvBinding,
-    /// The activation arena, sized once for `limits` when the runner is built (see
-    /// [`sizing`]) and never regrown: a step beyond the limits is refused. `None`
-    /// only while the runner is being built.
+    placement: Placement,
+    groups: Groups,
+    /// The model bound to this rank: its cache binding, step inputs, embedding and
+    /// layer stack (see [`ModelInstance`]).
+    instance: ModelInstance<'w>,
+    /// The activation arena, sized once for `limits` right after construction (see
+    /// [`sizing`]) and never regrown: a step beyond the limits is refused. Kept as
+    /// an `Option` only because [`size_arena`](Self::size_arena) needs `&mut self`
+    /// to run its measurement forward passes (which read `instance`/`graphs`,
+    /// already on `self`) before it has a value to give back; every method reachable
+    /// after [`new`](Self::new) returns finds it `Some` and may `.expect()` so.
     arena: Option<DeviceArena>,
     /// The largest step this runner accepts.
     limits: StepLimits,
-    /// A zero-filled host-pinned buffer as large as the largest state slab: the
-    /// source a fresh sequence's state is cleared from (there is no memset op).
-    /// Never written after construction, so it is safe to keep reusing while
-    /// earlier copies from it are still in flight. `None` without linear
-    /// attention.
-    zeros: Option<PinnedScratch>,
-    /// Seed of the device draws; see [`Self::set_seed`].
-    seed: u64,
-    /// Position in the standalone random stream, advanced past its draws.
-    rng_offset: u64,
-    /// Recorded decode graphs; `None` when [`RunnerConfig::graph`] is.
-    graphs: Option<graph::Graphs>,
+    /// Final norm, `lm_head` and token choice, over the stack's output.
+    sampler: Sampler<'w>,
+    /// Recorded decode graphs; `None` when [`RunnerConfig::graph`] is, or when the
+    /// padding page could not be reserved.
+    graphs: Option<graph::GraphExecutor>,
+    /// The one-token table whose page the graphs' padding rows write to, kept for
+    /// the runner's life: releasing it would hand the page to a real sequence.
+    padding: Option<KvPageTable>,
 }
 
 impl<'w> ModelRunner<'w> {
@@ -217,108 +229,103 @@ impl<'w> ModelRunner<'w> {
     /// `ctx`'s default stream.
     ///
     /// Composes the cache binding (see [`KvBinding::new`] for the wiring checks,
-    /// which panic) and the zero source for fresh state, then sizes and allocates
-    /// the activation arena for `cfg.limits` (see [`sizing`]).
+    /// which panic) and the zero source for fresh state, takes the graphs' padding
+    /// page from `kv` when graphs are on, then sizes and allocates the activation
+    /// arena for `cfg.limits` (see [`sizing`]).
     pub fn new(
         ctx: Arc<dyn DeviceContext>,
         model: Model<'w>,
         model_cfg: &ModelConfig,
-        kv: &KvCacheManager,
+        kv: &mut KvCacheManager,
         cfg: RunnerConfig,
     ) -> Result<Self> {
-        if cfg.spec.tp > 1 && cfg.comm.is_none() {
-            return Err(invalid("ModelRunner::new", format!("tp={} needs a communicator", cfg.spec.tp)));
+        let spec = cfg.placement.spec;
+        let warm = cfg.graph.as_ref().is_some_and(|g| g.warm);
+        if spec.tp > 1 && cfg.groups.tp.is_none() {
+            return Err(invalid("ModelRunner::new", format!("tp={} needs a communicator", spec.tp)));
         }
-        if let Some(comm) = cfg.comm.as_deref().filter(|c| c.world_size() != cfg.spec.tp as i32) {
-            let detail = format!("tp={} with a {}-rank communicator", cfg.spec.tp, comm.world_size());
+        if let Some(comm) = cfg.groups.tp.as_deref().filter(|c| c.world_size() != spec.tp as i32) {
+            let detail = format!("tp={} with a {}-rank communicator", spec.tp, comm.world_size());
+            return Err(invalid("ModelRunner::new", detail));
+        }
+        if let Some(comm) = cfg.groups.tp.as_deref().filter(|c| c.rank() as usize != cfg.placement.tp_rank) {
+            let detail = format!("tp rank {} is rank {} of its communicator", cfg.placement.tp_rank, comm.rank());
             return Err(invalid("ModelRunner::new", detail));
         }
         let stream = ctx.default_stream().clone();
         let exec = Executor::new(ctx.clone(), stream.clone());
         let aux_stream = ctx.create_stream(stream.priority())?;
-        let binding = KvBinding::new(model_cfg, kv, cfg.spec, cfg.act, ctx.device());
-
-        // Every slot's slabs have the same sizes, so slot 0 tells the largest.
-        let zeros = match binding.state_slabs(0).map(|(_, bytes)| bytes).max() {
-            Some(bytes) => {
-                let pin = exec.pinned_scratch(bytes)?;
-                let ws = pin.workspace();
-                // SAFETY: HostPinned memory is host-addressable (its contract),
-                // `ws.size` bytes long, and nothing has been enqueued against it
-                // yet.
-                unsafe { core::ptr::write_bytes(ws.ptr.base as *mut u8, 0, ws.size) };
-                Some(pin)
-            }
-            None => None,
+        let l = cfg.limits;
+        let ic = InstanceConfig {
+            cfg: model_cfg,
+            placement: cfg.placement,
+            act: cfg.act,
+            max_tokens: l.max_tokens,
+            max_seqs: l.max_seqs,
+            max_context: l.max_context,
         };
+        let instance = ModelInstance::bind(&ctx, &exec, model, kv, &ic)?;
+        let binding = instance.cache();
 
         // Graphs record a single rank's step; under tensor parallelism the ranks'
         // recordings would have to be coordinated, so those steps stay eager.
-        let graphs = cfg.graph.filter(|_| cfg.spec.tp <= 1).map(|g| graph::Graphs::new(g, binding.page_size() as usize));
+        // The padding rows take a page (and a state slot) from every pool, which the
+        // caller sized the pools to hold besides what the requests need.
+        let (graphs, padding) = match cfg.graph.filter(|_| spec.tp <= 1) {
+            Some(g) => match binding.reserve_padding(kv) {
+                Ok((table, page)) => (Some(graph::GraphExecutor::new(g, binding.page_size() as usize, l.max_context, page)), Some(table)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not reserve the graph padding page; decode runs eagerly");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        let vocab = instance.vocab(spec);
+        let sampler = Sampler::new(*instance.post(), spec, vocab);
         let mut runner = Self {
             ctx,
             stream,
             exec,
             aux_stream,
-            spec: cfg.spec,
-            comm: cfg.comm,
-            act: cfg.act,
-            decoder: model_cfg.decoder,
-            model,
-            binding,
+            placement: cfg.placement,
+            groups: cfg.groups,
+            instance,
             arena: None,
             limits: cfg.limits,
-            zeros,
-            seed: 0,
-            rng_offset: 0,
+            sampler,
             graphs,
+            padding,
         };
         runner.size_arena(kv)?;
+        if warm {
+            runner.warm_graphs();
+        }
         Ok(runner)
-    }
-
-    /// Restarts the standalone random stream (seed `0` until set). It is used
-    /// only by draws whose [`SamplingParams::rng`] is `None`; the order of
-    /// these draws determines their offset. Explicit request RNG is independent
-    /// of this state. Repeatability is per backend/algorithm, not CPU/CUDA
-    /// equivalence, and still depends on the model producing the same logits.
-    pub fn set_seed(&mut self, seed: u64) {
-        self.seed = seed;
-        self.rng_offset = 0;
     }
 
     /// Registers a post hook on the runner's executor (see
     /// [`Executor::add_post_hook`]). The sizing dry run vetoes every op before
-    /// the post chain, so the hook observes only the real pass of each step.
+    /// the post chain, so the hook observes only the real pass of each step. For
+    /// the integration tests, which count the ops a step launches.
+    #[cfg(any(test, feature = "test-stubs"))]
     pub fn add_post_hook(&mut self, hook: Arc<dyn OpTrace>) -> HookGate {
         self.exec.add_post_hook(hook)
     }
 
-    /// Device bytes of the activation arena, sized for [`StepLimits`] when the
-    /// runner was built.
-    pub fn arena_bytes(&self) -> usize {
-        self.arena.as_ref().map_or(0, DeviceArena::capacity)
+    /// What this runner holds on its device, for the caller's memory budget: the
+    /// activation arena, the decode graphs' fixed buffers, and the pages the graphs'
+    /// padding rows take from every KV pool.
+    pub fn footprint(&self) -> Footprint {
+        Footprint {
+            arena: self.arena.as_ref().map_or((0, 0), |a| (a.capacity(), a.pinned_capacity())),
+            graphs: self.graphs.as_ref().map_or((0, 0), graph::GraphExecutor::resident_bytes),
+            padding_pages: usize::from(self.padding.is_some()),
+        }
     }
 
-    /// Device and pinned bytes of the decode graphs' fixed buffers (nothing before
-    /// they are recorded, nothing without graphs).
-    pub fn graph_buffer_bytes(&self) -> (usize, usize) {
-        self.graphs.as_ref().map_or((0, 0), graph::Graphs::buffer_bytes)
-    }
-
-    /// Pinned host bytes of the activation arena.
-    pub fn arena_pinned_bytes(&self) -> usize {
-        self.arena.as_ref().map_or(0, DeviceArena::pinned_capacity)
-    }
-
-    /// Blocks until every launch and cache write enqueued so far has finished.
-    /// Pages released after a step may only be `reclaim`ed once this returns.
-    pub fn sync(&self) -> Result<()> {
-        self.stream.synchronize()
-    }
-
-    /// Runs one scheduler step: every sequence of `batch` advances by its new
-    /// tokens, and those that asked for one get a sampled token.
+    /// Runs one scheduler step ([`StepRunner::execute`]): every sequence of `batch`
+    /// advances by its new tokens, and those that asked for one get a sampled token.
     ///
     /// The tables must already be reserved for the step (see the module docs).
     /// A batch the tables cannot describe — empty, a sequence with no new
@@ -331,9 +338,8 @@ impl<'w> ModelRunner<'w> {
     ///
     /// Returns once the step has drained from the stream: the host staging the
     /// forward uploads through is released at its end, and sampling will read
-    /// the logits back anyway. [`Self::sync`] is still the documented gate for
-    /// `reclaim`, so a later asynchronous step keeps the same protocol.
-    pub fn execute(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput> {
+    /// the logits back anyway.
+    fn run(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput> {
         // Short sequences (decode rows, short chunks) go ahead of long ones, so an
         // attention backend can run the two groups as two contiguous launches. The
         // sort is stable and internal: the output is in the caller's order.
@@ -354,20 +360,16 @@ impl<'w> ModelRunner<'w> {
     }
 
     fn execute_inner(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput> {
-        let rows = StepRows::build(batch, &self.binding)?;
+        let rows = StepRows::build(batch, self.instance.cache())?;
         self.check_limits(batch)?;
-        self.check_tokens(&rows)?;
+        self.instance.check_tokens(rows.cache.token_ids(), self.placement.spec)?;
 
         // A pure decode step replays a recorded graph when graphs are on; any
         // other step, or a graph that cannot be recorded, runs eagerly. Both
         // produce the same `SampleOutput`s from the same forward code.
-        let graphed = match self.graph_bucket(&rows) {
-            Some(bucket) if self.ensure_graph(bucket).is_ok() => Some(self.run_graph(bucket, &rows)),
-            _ => None,
-        };
-        let ran = match graphed {
-            Some(ran) => ran,
-            None => self.run_eager(batch, &rows),
+        let ran = match self.graph_bucket(&rows) {
+            Some(bucket) if self.ensure_graph(bucket).is_ok() => self.run_graph(bucket, &rows),
+            _ => self.run_eager(batch, &rows),
         };
 
         // One drawn token per sampling sequence, in batch order.
@@ -380,37 +382,41 @@ impl<'w> ModelRunner<'w> {
                 None => (None, None),
             })
             .unzip();
-        // Move the next step's draws past this one's random numbers. The
-        // stride is FlashInfer's conservative `rows * 32` convention: it covers
-        // the draws' rejection rounds, so consecutive steps never share numbers.
-        let standalone = rows
-            .params
-            .iter()
-            .filter(|p| !p.is_greedy() && p.rng.is_none())
-            .count() as u64;
-        self.rng_offset = self.rng_offset.wrapping_add(standalone * 32);
+        // Move the next step's draws past this one's random numbers.
+        self.sampler.advance(&rows.sample.params);
         Ok(StepOutput { sampled, logprobs })
     }
 
     /// The eager step: run the forward in the arena, which was sized for the
     /// largest step allowed, and wait for the stream to drain.
     fn run_eager(&mut self, batch: &StepBatch<'_>, rows: &StepRows<'_>) -> Result<Vec<SampleOutput>> {
-        // The frame's pinned staging is rewound when it drops, so the stream
-        // is synchronized before that, on the error path as well.
-        let arena = self.arena.take().expect("sized when the runner was built");
-        let ran = {
-            let frame = arena.frame();
-            let result = self
-                .clear_fresh_state(batch)
-                .and_then(|()| self.eager_step(&arena, &frame, rows));
-            let synced = self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
-                device: self.ctx.device(),
-                detail: format!("step synchronization failed: {e}"),
-            });
-            synced.and(result)
-        };
-        self.arena = Some(arena);
-        ran
+        let arena = self.arena.as_ref().expect("sized when the runner was built");
+        // A sequence starts fresh when its new tokens are all it holds.
+        let fresh: Vec<&KvPageTable> = batch.seqs.iter().filter(|s| s.table.tokens() == s.tokens.len()).map(|s| s.table).collect();
+        match self.instance.clear_fresh_state(&*self.stream, &fresh) {
+            Ok(()) => self.drive_step(arena, rows, ForwardMode::Eager),
+            // Some of the zeroing may be in flight: finish it before KV is reused.
+            Err(e) => {
+                let _ = self.stream.synchronize();
+                Err(e)
+            }
+        }
+    }
+
+    /// One step, start to finish, over a fresh frame of `arena`: `stack`, then the
+    /// tokens picked from its output ([`forward_and_sample`](Self::forward_and_sample)),
+    /// and the stream drained. The frame's pinned staging is rewound when it drops, so
+    /// the stream is synchronized before that, on the error path as well. Eager and
+    /// graph steps both run through here.
+    fn drive_step(&self, arena: &DeviceArena, rows: &StepRows<'_>, mode: ForwardMode<'_>) -> Result<Vec<SampleOutput>> {
+        let frame = arena.frame();
+        let ran = self.forward_and_sample(arena, &frame, rows, mode);
+        let synced = self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
+            device: self.ctx.device(),
+            detail: format!("step synchronization failed: {e}"),
+        });
+        drop(frame);
+        synced.and(ran)
     }
 
     /// Refuses a step beyond [`StepLimits`]: the arena would not hold it.
@@ -433,174 +439,73 @@ impl<'w> ModelRunner<'w> {
         Ok(())
     }
 
-    /// Zeroes every state slab of each sequence that starts fresh this step —
-    /// one whose new tokens are all it holds. No-op without linear attention.
+    /// One step over `rows`, against `frame`: the layer stack `stack` runs, and the
+    /// tokens are picked from its output. The one description of what follows the
+    /// stack, so an eager step, a replayed one and the sizing walks over either all
+    /// end the same way.
     ///
-    /// There is no memset op, so each slab is a host-to-device copy from the
-    /// pinned zero buffer; `zeros` is never written again, so the copies may
-    /// all be in flight at once.
-    fn clear_fresh_state(&self, batch: &StepBatch<'_>) -> Result<()> {
-        let (Some(pool), Some(zeros)) = (self.binding.state_pool(), self.zeros.as_ref()) else {
-            return Ok(());
+    /// Everything the step allocates (the staged metadata, the plan's workspace, the
+    /// activations, the logits) comes from `frame`, so the sizing walk counts it.
+    /// Walked in sizing mode over synthetic steps, it sizes the arena
+    /// ([`sizing`]); run for real, it returns one picked token per row of
+    /// `rows.sample_rows` (zeros in sizing, which reads nothing back). The stream
+    /// is the caller's to drain before `frame` drops.
+    fn forward_and_sample(&self, arena: &DeviceArena, frame: &Frame<'_>, rows: &StepRows<'_>, mode: ForwardMode<'_>) -> Result<Vec<SampleOutput>> {
+        let aux = self.fork_aux_exec();
+        let cx = self.build_runner_ctx(&aux);
+        let h = match mode {
+            ForwardMode::Eager => self.forward_in_eager(arena, frame, &cx, rows)?,
+            ForwardMode::Graph { slot, meta, execute } => self.forward_in_graph(arena, frame, &cx, slot, meta, execute)?,
         };
-        let src = zeros.workspace().ptr;
-        for s in batch.seqs.iter().filter(|s| s.table.tokens() == s.tokens.len()) {
-            let slot = s.table.pages(pool)[0];
-            for (dst, bytes) in self.binding.state_slabs(slot) {
-                self.stream.copy_h2d(dst, src, bytes)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// One eager step over `rows`, against `frame`: the step's metadata, the layer
-    /// stack, and the tokens picked from its output. The single description of an
-    /// eager step's device work: walked in sizing mode, over synthetic steps, to
-    /// size the arena ([`sizing`]), and run for real at every eager step. A graph
-    /// step's counterpart is `replay_step`.
-    ///
-    /// Everything the step allocates — the staged metadata, the plan's
-    /// workspace, the activations, the logits — comes from `frame`, so the
-    /// sizing walk counts it. The real pass returns only once the stream has
-    /// drained, with one drawn token per row of `rows.sample_rows` (zeros in
-    /// sizing, which reads nothing back).
-    ///
-    /// The step's metadata is staged as one packed buffer ([`StepMeta`]), and the
-    /// device work reads it through [`StepViews`]; a graph step runs the same
-    /// [`embed_input`](Self::embed_input) and layer stack over a buffer that keeps
-    /// its address.
-    fn eager_step(
-        &self,
-        arena: &DeviceArena,
-        frame: &Frame<'_>,
-        rows: &StepRows<'_>,
-    ) -> Result<Vec<SampleOutput>> {
-        let exec = &self.exec;
-        let aux = self.step_aux();
-        let cx = self.step_ctx(&aux);
-        let b = &self.binding;
-
-        let ps = b.page_size() as usize;
-        let pages = rows.tables.iter().map(|(t, _)| t.tokens().div_ceil(ps)).sum();
-        let layout = StepLayout { rows: rows.token_ids.len(), seqs: rows.tables.len(), pages, state: rows.state_slots.is_some() };
-        let meta = StepMeta::build(layout, rows, ps, None)?;
-        let (staged, _meta_pin) = stage(frame, exec, DType::I32, meta.ints())?;
-        let views = meta.views(staged.ptr(), self.ctx.device());
-        let kvm = self.kv_meta(&meta, &views);
-        let plan = PrefillPlan::new(frame, exec, &self.decoder, self.spec, &kvm.ragged(), kvm.total_rows())?;
-        let fb = self.forward_batch(&meta, &views, kvm, plan);
-
-        // The enclosing frame retains staging even if any helper below fails.
-        // `run_eager` finishes it before exposing a result or reusing KV.
-        let inputs = fb.inputs(&cx)?;
-        let hidden = self.embed_input(frame, &cx, &views, rows.token_ids.len())?;
-        let h = self.model.forward(hidden, arena, &cx, &inputs)?;
-        if rows.sample_rows.is_empty() {
+        if rows.sample.sample_rows.is_empty() {
             return Ok(Vec::new());
         }
-        self.sample(frame, &cx, &h, &rows.sample_rows, &rows.params)
+        self.sampler.sample(frame, &cx, &h, &rows.sample.sample_rows, &rows.sample.params)
+    }
+
+    /// An eager step's layer stack over `rows`: the step's metadata staged in
+    /// `frame`, the embedding, and the stack. Its output is `[tokens, hidden]`.
+    ///
+    /// The step's metadata is staged as one packed buffer ([`StepMeta`]), and the
+    /// device work reads it through [`StepInput`]; a graph step runs the same
+    /// [`ModelInstance::forward`] over a buffer that keeps its address
+    /// ([`forward_in_graph`](Self::forward_in_graph)).
+    fn forward_in_eager<'f>(&self, arena: &DeviceArena, frame: &'f Frame<'_>, cx: &Ctx<'_>, rows: &StepRows<'_>) -> Result<Tensor<'f>> {
+        let ps = self.instance.cache().page_size() as usize;
+        let meta = StepMeta::build(rows.layout(ps), &rows.cache, ps, None)?;
+        // The enclosing frame retains the staging even if a helper below fails;
+        // `drive_step` finishes the stream before exposing a result or reusing KV.
+        let (staged, _meta_pin) = stage(frame, &self.exec, DType::I32, meta.ints())?;
+        let input = meta.input(staged.ptr(), self.ctx.device());
+        self.instance.forward(arena, frame, cx, &input, PlanSource::Frame, &mut Eager)
     }
 
     /// A fork of the executor for the second stream, one per step so it carries
     /// every hook registered so far.
-    fn step_aux(&self) -> Executor {
+    fn fork_aux_exec(&self) -> Executor {
         self.exec.fork(self.aux_stream.clone())
     }
 
-    /// The ambient context of one step, over `aux` from [`step_aux`](Self::step_aux).
-    fn step_ctx<'a>(&'a self, aux: &'a Executor) -> Ctx<'a> {
-        Ctx { exec: &self.exec, aux: Some(aux), spec: self.spec, comm: self.comm.as_deref(), capabilities: self.ctx.capabilities() }
-    }
-
-    /// The attention batch's metadata over the device arrays of `views`, with the
-    /// host copies the scheduler partitions from.
-    fn kv_meta(&self, meta: &StepMeta, views: &StepViews<'_>) -> KvMeta<'static> {
-        KvMeta::from_parts(
-            meta.ragged_host(),
-            [views.qo_indptr, views.page_indptr, views.page_indices, views.last_page_len],
-            self.binding.page_size(),
-        )
-    }
-
-    /// The step's forward batch: positions, the attention batch `kvm` and its
-    /// `plan`, the KV cache's write slots and, for a model with linear attention,
-    /// the state slots. Eager and graph steps differ only in where `views` point
-    /// and in how `plan` was made.
-    fn forward_batch<'f>(&'f self, meta: &'f StepMeta, views: &StepViews<'f>, kvm: KvMeta<'f>, plan: PrefillPlan<'f>) -> ForwardBatch<'f> {
-        let b = &self.binding;
-        let fb = ForwardBatch::new(views.positions, kvm, plan)
-            .with_kv(KvCacheInputs { slots: views.cache_slots, layers: b.attn_layers() });
-        match (meta.state_slots_host(), views.state_slots) {
-            (Some(host), Some(dev)) => {
-                fb.with_linear(LinearAttnInputs { slots_host: host, slots: dev, pool_size: b.pool_size(), layers: b.linear_layers() })
-            }
-            _ => fb,
-        }
-    }
-
-    /// The layer stack's input, `[tokens, hidden]`: the part of a step's setup
-    /// both execution modes share.
-    ///
-    /// The tokens are embedded by a device-side gather over `views.token_ids`, so
-    /// the launch does not depend on their values, and it runs every step, outside
-    /// any graph. Under TP each rank holds a vocab slice: ids it lacks come out as
-    /// zero rows, and the sum across ranks fills them in exactly.
-    fn embed_input<'f>(
-        &self,
-        frame: &'f Frame<'_>,
-        cx: &Ctx<'_>,
-        views: &StepViews<'_>,
-        tokens: usize,
-    ) -> Result<Tensor<'f>> {
-        let exec = cx.exec;
-        let embed = self.model.embed();
-        let mut hidden = frame.tensor(self.act, &[tokens, self.decoder.hidden]);
-        let first = match self.spec.tp {
-            0 | 1 => 0,
-            _ => self.tp_comm()?.rank() as usize * embed.desc.shape.dims[0],
-        };
-        exec.embedding(hidden.as_mut(), embed, views.token_ids, first as u32)?;
-        if self.spec.tp > 1 { all_reduce(exec, self.tp_comm()?, hidden) } else { Ok(hidden) }
-    }
-
-    /// Rejects a token id the embedding table has no row for, and a table that
-    /// does not fit the activations. The ids are read on the device, which cannot
-    /// report them, so this is the one place they are checked.
-    fn check_tokens(&self, rows: &StepRows<'_>) -> Result<()> {
-        const OP: &str = "ModelRunner::embed";
-        let d = &self.model.embed().desc;
-        let (local, width) = (d.shape.dims[0], d.shape.dims[1]);
-        if d.dtype != self.act || width != self.decoder.hidden {
-            return Err(invalid(OP, format!("embedding {:?} [{local}, {width}] does not match {:?} hidden {}", d.dtype, self.act, self.decoder.hidden)));
-        }
-        let vocab = local * self.spec.tp.max(1) as usize;
-        match rows.token_ids.iter().find(|&&id| id as usize >= vocab) {
-            Some(id) => Err(invalid(OP, format!("token id {id} is outside the {vocab}-entry vocabulary"))),
-            None => Ok(()),
-        }
-    }
-
-    /// The TP group's communicator; `new` guarantees one when `tp > 1`.
-    fn tp_comm(&self) -> Result<&dyn Communicator> {
-        self.comm.as_deref().ok_or_else(|| invalid("ModelRunner", format!("tp={} without a communicator", self.spec.tp)))
+    /// The ambient context of one step, over `aux` from [`fork_aux_exec`](Self::fork_aux_exec).
+    fn build_runner_ctx<'a>(&'a self, aux: &'a Executor) -> Ctx<'a> {
+        Ctx { exec: &self.exec, aux: Some(aux), spec: self.placement.spec, groups: self.groups.refs(), capabilities: self.ctx.capabilities() }
     }
 }
 
-/// A step's per-row host metadata, derived from the page tables once and read
-/// by both passes.
-struct StepRows<'a> {
-    /// The append pool the tables' block-table pages are read from.
-    pool: usize,
-    /// Each sequence's table and its new-token count.
-    tables: Vec<(&'a KvPageTable, usize)>,
-    /// `[tokens]` cache slot of each new token, in batch row order.
-    slots: Vec<CacheSlot>,
-    /// `[tokens]` absolute position of each new token, in batch row order.
-    positions: Vec<i32>,
-    /// `[sequences]` state slot of each sequence; `None` without linear attention.
-    state_slots: Option<Vec<i32>>,
-    /// `[tokens]` token id of each new token, in batch row order.
-    token_ids: Vec<u32>,
+/// How a step's layer stack runs. What precedes the stack (the embedding) and what
+/// follows it (the post-processing and the sampling) is the same for both.
+enum ForwardMode<'a> {
+    /// The stack runs eagerly, over metadata staged in the step's frame.
+    Eager,
+    /// The stack of a graph bucket's step, over the bucket's fixed buffers, and
+    /// `execute` says which of its units run (see [`ExecuteType`]).
+    Graph { slot: &'a graph::GraphBucketEntry, meta: &'a StepMeta, execute: &'a mut dyn ExecuteType },
+}
+
+/// Which rows of a step draw a token and how, kept apart from [`CacheRows`] (the
+/// model-side cache layout) so a model instance never needs to know about
+/// sampling.
+struct SampleRows {
     /// Batch row of the last new token of each sequence that samples, in batch
     /// order — the rows the LM head projects.
     sample_rows: Vec<usize>,
@@ -608,74 +513,57 @@ struct StepRows<'a> {
     params: Vec<SamplingParams>,
 }
 
+impl SampleRows {
+    fn empty() -> Self {
+        Self { sample_rows: Vec::new(), params: Vec::new() }
+    }
+}
+
+/// A step's per-row host metadata: the model-side cache layout
+/// ([`CacheRows`]) plus which of its rows sample ([`SampleRows`]), derived
+/// from the page tables once and read by both passes.
+struct StepRows<'a> {
+    cache: CacheRows<'a>,
+    sample: SampleRows,
+}
+
 impl<'a> StepRows<'a> {
-    /// A step with no sequences, for laying out a graph bucket that is all padding.
-    fn empty(pool: usize, state: bool) -> Self {
-        Self {
-            pool,
-            tables: Vec::new(),
-            slots: Vec::new(),
-            positions: Vec::new(),
-            state_slots: state.then(Vec::new),
-            token_ids: Vec::new(),
-            sample_rows: Vec::new(),
-            params: Vec::new(),
-        }
+    /// The layout of the metadata of this step alone: no padding, so exactly its
+    /// rows, sequences and block-table pages.
+    fn layout(&self, page_size: usize) -> StepLayout {
+        self.cache.layout(page_size)
     }
 
-    /// Validate `batch` against the binding's pools and lay out its rows.
+    /// A step with no sequences, for laying out a graph bucket that is all padding.
+    fn empty(pool: usize, state: bool) -> Self {
+        Self { cache: CacheRows::empty(pool, state), sample: SampleRows::empty() }
+    }
+
+    /// Validate `batch` against the binding's pools and lay out its rows: the
+    /// cache layout comes from [`CacheRows::build`]; sampling rows are derived
+    /// from which sequences asked for a draw, at the row each one's build
+    /// assigned its last new token.
     ///
     /// A sequence's new tokens are its trailing ones, so token `pos` of
     /// `tokens - new .. tokens` lands in append page `pos / page_size` of its
     /// table at row `pos % page_size`, and RoPE sees `pos` itself.
-    fn build(batch: &StepBatch<'a>, binding: &KvBinding) -> Result<Self> {
+    fn build(batch: &StepBatch<'a>, binding: &crate::nn::KvBinding) -> Result<Self> {
         const OP: &str = "ModelRunner::execute";
-        if batch.seqs.is_empty() {
-            return Err(invalid(OP, "empty batch".into()));
-        }
-        let (pool, ps) = (binding.append_pool(), binding.page_size() as usize);
-        let total = batch.seqs.iter().map(|s| s.tokens.len()).sum();
-        let mut rows = Self {
-            pool,
-            tables: Vec::with_capacity(batch.seqs.len()),
-            slots: Vec::with_capacity(total),
-            positions: Vec::with_capacity(total),
-            state_slots: binding.state_pool().map(|_| Vec::with_capacity(batch.seqs.len())),
-            token_ids: Vec::with_capacity(total),
-            sample_rows: Vec::new(),
-            params: Vec::new(),
-        };
-        for (i, s) in batch.seqs.iter().enumerate() {
-            let (held, new) = (s.table.tokens(), s.tokens.len());
-            if new == 0 || new > held {
-                return Err(invalid(OP, format!("sequence {i}: {new} new tokens of {held} held (need 1..=held)")));
-            }
-            let pages = s.table.pages(pool);
-            if pages.len() < held.div_ceil(ps) {
-                return Err(invalid(OP, format!("sequence {i}: {} pages cannot hold {held} tokens", pages.len())));
-            }
-            for pos in held - new..held {
-                rows.slots.push(CacheSlot { page: pages[pos / ps], slot: (pos % ps) as u32 });
-                rows.positions.push(pos as i32);
-            }
-            rows.token_ids.extend_from_slice(s.tokens);
+        let seqs: Vec<(&KvPageTable, &[u32])> = batch.seqs.iter().map(|s| (s.table, s.tokens)).collect();
+        let (cache, last_row) = CacheRows::build(OP, &seqs, binding)?;
+        let mut sample = SampleRows::empty();
+        for (s, &row) in batch.seqs.iter().zip(&last_row) {
             if let Some(p) = s.sample {
-                p.check().map_err(|e| invalid(OP, format!("sequence {i}: {e}")))?;
-                rows.sample_rows.push(rows.slots.len() - 1);
-                rows.params.push(p);
+                p.check().map_err(|e| invalid(OP, e))?;
+                sample.sample_rows.push(row);
+                sample.params.push(p);
             }
-            if let (Some(state_pool), Some(state)) = (binding.state_pool(), rows.state_slots.as_mut()) {
-                let &[slot, ..] = s.table.pages(state_pool) else {
-                    return Err(invalid(OP, format!("sequence {i}: no state slot reserved")));
-                };
-                state.push(slot as i32);
-            }
-            rows.tables.push((s.table, new));
         }
-        Ok(rows)
+        Ok(Self { cache, sample })
     }
 }
 
 fn invalid(op: &'static str, detail: String) -> KernelError {
     KernelError::InvalidArgument { op, detail }
 }
+

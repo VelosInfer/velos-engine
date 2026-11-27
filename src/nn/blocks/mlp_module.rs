@@ -285,7 +285,7 @@ impl MlpModule<'_> {
         })?;
 
         let out = if ctx.spec.tp > 1 {
-            let reduced = all_reduce(exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?;
+            let reduced = all_reduce(exec, ctx.groups.tp.expect("tp>1 requires a TP communicator in Ctx"), out)?;
             match residual {
                 Some(r) => residual_add(frame, ctx, r, &reduced)?,
                 None => reduced,
@@ -513,7 +513,7 @@ mod tests {
         };
         let side = exec.fork(ctx.create_stream(stream.priority()).unwrap());
         for aux in [None, Some(&side)] {
-            let cx = Ctx { exec: &exec, aux, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
+            let cx = Ctx { exec: &exec, aux, spec: ParallelSpec::single(), groups: crate::nn::GroupRefs::default(), capabilities: ctx.capabilities() };
             let label = if aux.is_some() { "two streams" } else { "one stream" };
 
             exec.set_sizing(true);
@@ -702,7 +702,7 @@ mod tests {
             let got = (!cx.exec.is_sizing()).then(|| download_bf16(&ctx, &*stream, out.ptr(), T * FH));
             Ok((issued, got))
         };
-        let cx = Ctx { exec: &exec, aux: None, spec: ParallelSpec::single(), comm: None, capabilities: ctx.capabilities() };
+        let cx = Ctx { exec: &exec, aux: None, spec: ParallelSpec::single(), groups: crate::nn::GroupRefs::default(), capabilities: ctx.capabilities() };
         exec.set_sizing(true);
         let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
         forward(&counting.frame(), &cx).expect("dry-run sizing of the FP8 MoE");

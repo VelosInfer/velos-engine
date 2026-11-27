@@ -21,7 +21,8 @@
 
 use hal_api::tensor::TensorRef;
 
-use super::{Component, Embedding, Linear, Norm, Placement};
+use super::{Component, Embedding, Linear, Norm};
+use crate::nn::Placement;
 use crate::nn::blocks::Weight;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 

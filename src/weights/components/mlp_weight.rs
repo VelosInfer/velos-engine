@@ -18,7 +18,8 @@ use std::ops::Range;
 use hal_api::dtype::DType;
 
 use super::linear::{block, meta, projection, tp, weight_dtype};
-use super::{join, Component, Linear, LinearPart, MergedLinear, Placement, Split};
+use super::{join, Component, Linear, LinearPart, MergedLinear, Split};
+use crate::nn::Placement;
 use crate::config::QuantConfig;
 use crate::nn::blocks::Weight;
 use crate::weights::{Checkpoint, TensorMeta, WeightError, WeightLookup, WeightResult, WeightStore};

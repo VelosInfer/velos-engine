@@ -4,7 +4,6 @@
 
 use hal_api::error::Result;
 use hal_api::ops::attention::{PagedPrefillShape, PagedRagged};
-use hal_api::ops::collective::Communicator;
 use hal_api::tensor::{DevicePtr, TensorRef};
 use hal_api::{Capabilities, Executor, PreparedAttn};
 
@@ -12,7 +11,7 @@ use crate::tensor_mem::{Frame, Tensor};
 
 use super::segment::{Replay, run_segments};
 
-use super::ParallelSpec;
+use super::{GroupRefs, ParallelSpec};
 
 /// The **ambient** context a forward runs under: the executor, the SPMD layout
 /// this rank runs under (identical across ranks), and the backend's capability
@@ -28,9 +27,10 @@ pub struct Ctx<'c> {
     /// Tensor/expert parallel layout — drives local shard sizes and where
     /// collectives are inserted.
     pub spec: ParallelSpec,
-    /// TP-group communicator, threaded into row-parallel all-reduces. Present
-    /// whenever `spec.tp > 1`; `None` on a single card (no collective is issued).
-    pub comm: Option<&'c dyn Communicator>,
+    /// The rank's data-plane communicators, one per parallel axis: the TP group
+    /// is threaded into row-parallel all-reduces. Present whenever `spec.tp > 1`;
+    /// absent on a single card (no collective is issued).
+    pub groups: GroupRefs<'c>,
     /// What the bound device reports it can do. Blocks read it for the facts the
     /// op contracts leave to the backend — e.g. the block-scale layout its
     /// quantized GEMM reads ([`Capabilities::quant_schemes`]), so a producer

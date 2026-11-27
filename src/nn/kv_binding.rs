@@ -21,7 +21,7 @@ use hal_api::tensor::{DevicePtr, TensorDesc, TensorRef};
 
 use crate::config::{LayerKind, ModelConfig};
 use crate::kv_cache::{Family, KvCacheManager, KvCachePool, LayoutKind, PartSpec, part_bytes};
-use crate::nn::{LayerKv, LinearLayerState, ParallelSpec};
+use super::{LayerKv, LinearLayerState, ParallelSpec};
 
 /// Every attention layer's cache operands, plus the pool indices a step's page
 /// tables are read through.
@@ -117,10 +117,9 @@ impl KvBinding {
     /// Index of the state pool, when the model has linear-attention layers.
     /// Reserves what graph padding rows need: a one-token page table, of which
     /// the append page is what they write their K/V to. Returns the table, which
-    /// the caller keeps for as long as the runner lives (releasing it would hand
-    /// the page to a real sequence), and the page's id for
-    /// [`GraphConfig::padding_page`](crate::runner::GraphConfig).
-    pub fn reserve_padding(&self, kv: &mut KvCacheManager) -> hal_api::error::Result<(crate::kv_cache::KvPageTable, u32)> {
+    /// the runner keeps for as long as it lives (releasing it would hand the page
+    /// to a real sequence), and the page's id.
+    pub(crate) fn reserve_padding(&self, kv: &mut KvCacheManager) -> hal_api::error::Result<(crate::kv_cache::KvPageTable, u32)> {
         let mut table = kv.new_page_table();
         kv.allocate_tokens_page(&mut table, 1)?;
         let page = table.pages(self.append_pool)[0];

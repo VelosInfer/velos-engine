@@ -18,7 +18,8 @@ use hal_api::dtype::DType;
 use hal_api::element::bf16;
 use hal_api::tensor::TensorRef;
 
-use super::{Component, Conv1d, Linear, LinearPart, MergedLinear, Norm, PerHead, Placement, Split, join};
+use super::{Component, Conv1d, Linear, LinearPart, MergedLinear, Norm, PerHead, Split, join};
+use crate::nn::Placement;
 use crate::config::QuantConfig;
 use crate::nn::blocks::Weight;
 use crate::weights::{Checkpoint, TensorMeta, WeightError, WeightLookup, WeightResult, WeightStore};

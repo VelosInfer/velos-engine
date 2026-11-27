@@ -17,14 +17,14 @@ use velos_infer::chat_template::ChatTemplate;
 use velos_infer::config::LayerKind;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits};
+use velos_infer::runner::{ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepRunner};
 
 /// Large enough for every step these tests take (the longest prefill is 20 tokens).
 const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 128 };
 use velos_infer::tokenizer::Tokenizer;
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::Checkpoint;
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::{Groups, KvBinding, Placement};
 use velos_infer::weights::store_random;
 
 #[derive(Default)]
@@ -93,7 +93,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     assert_eq!(binding.linear_layers().len(), n_lin);
     assert_eq!(binding.attn_layers().len(), n_full);
     let mut runner =
-        ModelRunner::new(ctx.clone(), model, c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph: None }).unwrap();
+        ModelRunner::new(ctx.clone(), model, c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: None }).unwrap();
     let ops = Arc::new(Ops::default());
     let _hook = runner.add_post_hook(ops.clone());
     let sample = Some(SamplingParams { logprobs: Some(3), ..SamplingParams::greedy() });
@@ -118,7 +118,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     assert_eq!(probabilities.top[0].1, probabilities.logprob);
     assert!(probabilities.logprob.is_finite() && probabilities.logprob < 0.0);
     assert!(probabilities.top.windows(2).all(|pair| pair[0].1 >= pair[1].1));
-    let first_arena = runner.arena_bytes();
+    let first_arena = runner.footprint().arena.0;
     assert!(first_arena > 0);
     for name in ["causal_conv1d", "gated_delta_prefill", "rms_norm_gated"] {
         assert_eq!(count(&ops, name), n_lin, "one per GDN layer: {name}");
@@ -142,7 +142,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let seqs = [SeqStep { table: &a, tokens: &[5], sample }];
     runner.execute(&StepBatch { seqs: &seqs }).unwrap();
     assert_eq!(a.pages(binding.state_pool().unwrap()), [slot]);
-    assert_eq!(runner.arena_bytes(), first_arena, "decode reuses the activation arena");
+    assert_eq!(runner.footprint().arena.0, first_arena, "decode reuses the activation arena");
     assert_eq!(count(&ops, "gated_delta_decode"), n_lin);
     let after = read_state();
     assert!(before.iter().zip(&after).all(|(a, b)| a != b), "decode updates all conv and recurrent states");
@@ -183,7 +183,6 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     assert!(in_vocab(&out.sampled[0]) && out.sampled[1].is_none(), "sampled {:?}", out.sampled);
     assert!(out.logprobs[0].is_some() && out.logprobs[1].is_none());
     assert_eq!(count(&ops, "gated_delta_prefill"), n_lin);
-    runner.sync().unwrap();
     kv.release_tokens_page(&mut a);
     kv.release_tokens_page(&mut b);
 
@@ -206,7 +205,6 @@ fn all_layers_prefill_decode_and_mixed_batch() {
             kv.allocate_tokens_page(&mut t, 1).unwrap();
             next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
         }
-        runner.sync().unwrap();
         kv.release_tokens_page(&mut t);
         ids
     };
@@ -227,7 +225,6 @@ fn all_layers_prefill_decode_and_mixed_batch() {
         let seqs: Vec<_> =
             tables.iter().zip(mode).map(|(table, sample)| SeqStep { table, tokens: &prompt, sample }).collect();
         let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
-        runner.sync().unwrap();
         assert!(in_vocab(&out.sampled[1]), "sampled {:?}", out.sampled);
         // Each greedy row takes a maximal token, and the single-row greedy token
         // is among them. On tied maxima the sampler picks any of them, so the
@@ -262,9 +259,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     // same seed must replay the same tokens.
     if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
         let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
-        runner.set_seed(42);
         let first = decode(&mut runner, &mut kv, &prompt, steps, c.vocab_size, p);
-        runner.set_seed(42);
         let second = decode(&mut runner, &mut kv, &prompt, steps, c.vocab_size, p);
         eprintln!("sampled continuation of {prompt:?} at {p:?}: {first:?}");
         assert_eq!(first, second, "seeded sampling replays");
@@ -298,7 +293,6 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     eprintln!("greedy text: {:?}", text(&out));
     if ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
         let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
-        runner.set_seed(42);
         let out = decode(&mut runner, &mut kv, &ids, steps, c.vocab_size, p);
         eprintln!("sampled text at {p:?}: {:?}", text(&out));
     }
@@ -366,15 +360,14 @@ fn tensor_parallel_greedy_matches_across_ranks() {
                         family.check_weight_meta(&at, &weights).unwrap();
                         let c = family.config();
                         let mut kv = cache_manager(&ctx, c, linear_config(path, &c.decoder), spec, 8);
-                        let cfg = RunnerConfig { spec, act: DType::Bf16, comm, limits: LIMITS, graph: None };
-                        let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, cfg).unwrap();
+                        let cfg = RunnerConfig { placement: at, act: DType::Bf16, groups: Groups { tp: comm }, limits: LIMITS, graph: None };
+                        let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, cfg).unwrap();
                         let ops = Arc::new(Ops::default());
                         let _hook = runner.add_post_hook(ops.clone());
                         let mut ids = greedy(&mut runner, &mut kv, prompt, 8, c.vocab_size);
                         // Tempered draws read the gathered logits on the device, so
                         // every rank's seeded draw must agree as well.
                         let p = SamplingParams { temperature: 0.8, top_k: 50, top_p: 0.9, ..SamplingParams::greedy() };
-                        runner.set_seed(42);
                         ids.extend(decode(&mut runner, &mut kv, prompt, 8, c.vocab_size, p));
                         if tp > 1 {
                             // Embedding, every layer's two row-parallel outputs, and the logits.
@@ -422,19 +415,20 @@ fn decode(
     vocab: usize,
     params: SamplingParams,
 ) -> Vec<u32> {
-    let sample = Some(params);
+    // Each draw takes the request RNG of its output index, so the same call on the
+    // same runner repeats the same tokens whatever ran in between.
+    let sample = |i: usize| Some(SamplingParams { rng: Some(SequenceRng { seed: 42, output_index: i }), ..params });
     let mut t = kv.new_page_table();
     kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
-    let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: prompt, sample }] }).unwrap();
+    let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: prompt, sample: sample(0) }] }).unwrap();
     let mut ids = Vec::new();
-    for _ in 0..steps {
+    for i in 0..steps {
         let id = next.sampled[0].expect("a sampling sequence draws a token");
         assert!((id as usize) < vocab, "sampled {id} outside the {vocab}-entry vocabulary");
         ids.push(id);
         kv.allocate_tokens_page(&mut t, 1).unwrap();
-        next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
+        next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample: sample(i + 1) }] }).unwrap();
     }
-    runner.sync().unwrap();
     kv.release_tokens_page(&mut t);
     ids
 }

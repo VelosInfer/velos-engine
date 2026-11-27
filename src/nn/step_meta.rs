@@ -1,11 +1,13 @@
-//! The per-step metadata the device reads, packed into one `i32` buffer.
+//! The per-step metadata the device reads, packed into one `i32` buffer — and
+//! [`CacheRows`], the per-row host layout (cache slots, positions, state slots)
+//! a step derives once from the page tables and both execution modes read.
 //!
 //! A step's device work reads a handful of small integer arrays that change
 //! every step: the token ids, their positions, the cache slot each one is written
 //! to, the ragged `indptr` arrays and block table of the attention batch, and the
 //! sequences' state slots. [`StepMeta`] lays them out back to back in one host
 //! image, so a step uploads **one** buffer with **one** copy, and the kernels
-//! read views into it ([`StepViews`]).
+//! read views into it ([`StepViews`](super::StepViews)).
 //!
 //! The layout depends only on a [`StepLayout`]: how many rows, sequences and block
 //! table entries the buffer has room for. That is what makes the same code serve
@@ -16,6 +18,11 @@
 //! - **graph** sizes it to a bucket (a fixed number of rows, with the unused ones
 //!   padded) and uploads into a buffer that keeps its address, so a launch
 //!   recorded against it reads whatever the next step puts there.
+//!
+//! This is model-specific state (the Gated DeltaNet state slot in particular),
+//! so it lives beside [`ModelInstance`](super::ModelInstance), which is what
+//! turns a [`CacheRows`] (plus padding) into the device-ready [`StepInput`](super::StepInput)
+//! the runner hands to a forward.
 
 use hal_api::device::DeviceId;
 use hal_api::ops::gated_delta::PAD_STATE_SLOT;
@@ -25,7 +32,114 @@ use hal_api::shape::{Layout, MAX_RANK, Shape};
 use hal_api::tensor::{DevicePtr, TensorDesc, TensorRef};
 use core::marker::PhantomData;
 
-use super::{StepRows, invalid};
+use super::module::CacheSlot;
+use super::{StepInput, StepViews};
+use crate::kv_cache::KvPageTable;
+
+fn invalid(op: &'static str, detail: String) -> hal_api::error::KernelError {
+    hal_api::error::KernelError::InvalidArgument { op, detail }
+}
+
+/// A step's per-row host metadata, derived from the page tables once and read
+/// by both execution modes (eager and graph).
+///
+/// Family-blind of anything the sampler owns: which rows draw and how is the
+/// runner's [`SampleRows`](crate::runner::SampleRows), kept separate so a model
+/// instance never needs to know about sampling.
+pub struct CacheRows<'a> {
+    /// The append pool the tables' block-table pages are read from.
+    pub(crate) pool: usize,
+    /// Each sequence's table and its new-token count.
+    pub(crate) tables: Vec<(&'a KvPageTable, usize)>,
+    /// `[tokens]` cache slot of each new token, in batch row order.
+    pub(crate) slots: Vec<CacheSlot>,
+    /// `[tokens]` absolute position of each new token, in batch row order.
+    pub(crate) positions: Vec<i32>,
+    /// `[sequences]` state slot of each sequence; `None` without linear attention.
+    pub(crate) state_slots: Option<Vec<i32>>,
+    /// `[tokens]` token id of each new token, in batch row order.
+    pub(crate) token_ids: Vec<u32>,
+}
+
+impl<'a> CacheRows<'a> {
+    /// The layout of the metadata of this step alone: no padding, so exactly its
+    /// rows, sequences and block-table pages.
+    pub(crate) fn layout(&self, page_size: usize) -> StepLayout {
+        let pages = self.tables.iter().map(|(t, _)| t.tokens().div_ceil(page_size)).sum();
+        StepLayout { rows: self.token_ids.len(), seqs: self.tables.len(), pages, state: self.state_slots.is_some() }
+    }
+
+    /// A step with no sequences, for laying out a graph bucket that is all padding.
+    pub(crate) fn empty(pool: usize, state: bool) -> Self {
+        Self { pool, tables: Vec::new(), slots: Vec::new(), positions: Vec::new(), state_slots: state.then(Vec::new), token_ids: Vec::new() }
+    }
+
+    /// Token ids of the step's real rows, in batch row order.
+    pub fn token_ids(&self) -> &[u32] {
+        &self.token_ids
+    }
+
+    /// Each sequence's table and its new-token count.
+    pub fn tables(&self) -> &[(&'a KvPageTable, usize)] {
+        &self.tables
+    }
+
+    /// Validate `seqs` against the binding's pools and lay out their rows: each
+    /// item is a sequence's page table (already reserved for this step) and its
+    /// new token ids. Returns the laid-out rows and, parallel to `seqs`, the
+    /// batch row of each sequence's last new token — the row a caller samples
+    /// from when that sequence asks for a draw.
+    ///
+    /// A sequence's new tokens are its trailing ones, so token `pos` of
+    /// `tokens - new .. tokens` lands in append page `pos / page_size` of its
+    /// table at row `pos % page_size`, and RoPE sees `pos` itself.
+    pub(crate) fn build(
+        op: &'static str,
+        seqs: &[(&'a KvPageTable, &'a [u32])],
+        binding: &super::KvBinding,
+    ) -> Result<(Self, Vec<usize>)> {
+        if seqs.is_empty() {
+            return Err(invalid(op, "empty batch".into()));
+        }
+        let (pool, ps) = (binding.append_pool(), binding.page_size() as usize);
+        let total = seqs.iter().map(|(_, tokens)| tokens.len()).sum();
+        let mut rows = Self {
+            pool,
+            tables: Vec::with_capacity(seqs.len()),
+            slots: Vec::with_capacity(total),
+            positions: Vec::with_capacity(total),
+            state_slots: binding.state_pool().map(|_| Vec::with_capacity(seqs.len())),
+            token_ids: Vec::with_capacity(total),
+        };
+        // The batch row of each sequence's last new token, so the caller can
+        // place its sampling rows without recomputing the layout.
+        let mut last_row = Vec::with_capacity(seqs.len());
+        for (i, &(table, tokens)) in seqs.iter().enumerate() {
+            let (held, new) = (table.tokens(), tokens.len());
+            if new == 0 || new > held {
+                return Err(invalid(op, format!("sequence {i}: {new} new tokens of {held} held (need 1..=held)")));
+            }
+            let pages = table.pages(pool);
+            if pages.len() < held.div_ceil(ps) {
+                return Err(invalid(op, format!("sequence {i}: {} pages cannot hold {held} tokens", pages.len())));
+            }
+            for pos in held - new..held {
+                rows.slots.push(CacheSlot { page: pages[pos / ps], slot: (pos % ps) as u32 });
+                rows.positions.push(pos as i32);
+            }
+            rows.token_ids.extend_from_slice(tokens);
+            last_row.push(rows.slots.len() - 1);
+            if let (Some(state_pool), Some(state)) = (binding.state_pool(), rows.state_slots.as_mut()) {
+                let &[slot, ..] = table.pages(state_pool) else {
+                    return Err(invalid(op, format!("sequence {i}: no state slot reserved")));
+                };
+                state.push(slot as i32);
+            }
+            rows.tables.push((table, new));
+        }
+        Ok((rows, last_row))
+    }
+}
 
 /// Room for one step's metadata: counts of everything the buffer holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,11 +217,11 @@ pub(crate) struct StepMeta {
 impl StepMeta {
     /// Lays out `rows` in `layout`, padding what `layout` has room for beyond the
     /// step: each padding row is a one-token sequence (token 0, position 0) that
-    /// writes `pad.page` and uses `pad.state_slot`.
+    /// writes `pad.page` and uses [`PAD_STATE_SLOT`].
     ///
     /// Fails if `rows` does not fit, or if padding is needed and `pad` is `None`.
-    pub fn build(layout: StepLayout, rows: &StepRows<'_>, page_size: usize, pad: Option<Padding>) -> Result<Self> {
-        const OP: &str = "ModelRunner::execute";
+    pub fn build(layout: StepLayout, rows: &CacheRows<'_>, page_size: usize, pad: Option<Padding>) -> Result<Self> {
+        const OP: &str = "ModelInstance::build_step_input";
         let (n, s) = (rows.token_ids.len(), rows.tables.len());
         let pages: usize = rows.tables.iter().map(|(t, _)| t.tokens().div_ceil(page_size)).sum();
         if n > layout.rows || s > layout.seqs || pages > layout.pages || rows.state_slots.is_some() != layout.state {
@@ -176,10 +290,6 @@ impl StepMeta {
         Ok(m)
     }
 
-    pub fn layout(&self) -> StepLayout {
-        self.layout
-    }
-
     /// The packed image, to upload as is.
     pub fn ints(&self) -> &[i32] {
         &self.ints
@@ -202,8 +312,18 @@ impl StepMeta {
         self.layout.state.then(|| &self.ints[self.off.state_slots..self.off.state_slots + self.layout.seqs])
     }
 
-    /// Typed views into the buffer once it sits at `base` on `device`.
-    pub fn views(&self, base: DevicePtr, device: DeviceId) -> StepViews<'static> {
+    /// What the model reads of this step once the buffer sits at `base` on `device`:
+    /// typed views into it, and the host copies the scheduler and the state ops use.
+    pub fn input(&self, base: DevicePtr, device: DeviceId) -> StepInput<'_> {
+        StepInput {
+            views: self.views(base, device),
+            ragged_host: self.ragged_host(),
+            state_slots_host: self.state_slots_host(),
+            rows: self.layout.rows,
+        }
+    }
+
+    fn views(&self, base: DevicePtr, device: DeviceId) -> StepViews<'static> {
         let at = |ints: usize| DevicePtr { base: base.base, byte_offset: base.byte_offset + ints * 4 };
         let (o, l) = (&self.off, &self.layout);
         let t = |ptr, dims: &[usize]| {
@@ -222,22 +342,6 @@ impl StepMeta {
             state_slots: l.state.then(|| at(o.state_slots)),
         }
     }
-}
-
-/// Views into an uploaded [`StepMeta`] buffer.
-pub(crate) struct StepViews<'a> {
-    /// `[rows]` token ids.
-    pub token_ids: TensorRef<'a>,
-    /// `[rows]` absolute positions.
-    pub positions: TensorRef<'a>,
-    /// `[rows, 2]` `(page, slot)` each row's K/V is written to.
-    pub cache_slots: TensorRef<'a>,
-    pub qo_indptr: DevicePtr,
-    pub page_indptr: DevicePtr,
-    pub last_page_len: DevicePtr,
-    pub page_indices: DevicePtr,
-    /// `[seqs]` state slot of each sequence; `None` without linear attention.
-    pub state_slots: Option<DevicePtr>,
 }
 
 #[cfg(test)]

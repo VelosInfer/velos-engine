@@ -16,8 +16,9 @@ use crate::config::qwen3_5::Qwen35Config;
 use crate::config::{LayerKind, ModelConfig};
 use crate::weights::components::{
     Component, DecoderLayer, DecoderModel, DecoderModelRefs, DecoderNames, Embedding, FullAttention,
-    FullAttentionWeights, GatedDeltaNet, GatedDeltaNetWeights, Linear, Norm, Placement, SparseMoe, Split,
+    FullAttentionWeights, GatedDeltaNet, GatedDeltaNetWeights, Linear, Norm, SparseMoe, Split,
 };
+use crate::nn::Placement;
 use crate::weights::{Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
 /// Qwen3.5's model: the decoder skeleton with a per-layer [`Mixer`] and a MoE

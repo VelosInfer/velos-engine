@@ -8,7 +8,7 @@ use hal_api::memory::IpcMemHandle;
 use rustix::process::{getpid, test_kill_process, Pid};
 use serde::{Deserialize, Serialize};
 
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 use crate::weights::{TensorMeta, WeightError, WeightResult};
 
 /// Where one resident tensor lives in the slab.

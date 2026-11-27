@@ -15,7 +15,7 @@ use hal_api::backend::DeviceContext;
 use crate::models::ModelFamily;
 use crate::weight_daemon::{attach, WeightSlab};
 use crate::weights::{store_random, WeightLookup, WeightResult};
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 
 /// Seed for the standalone random weights — fixed so a run repeats. Each
 /// rank offsets it by its index: with one seed, every tensor-parallel rank

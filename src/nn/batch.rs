@@ -6,6 +6,11 @@
 //! re-spelling the `KvMeta` → `ragged` → `PrefillPlan` → `prepared` → `Inputs`
 //! chain inline.
 //!
+//! The plan is built by the batch's constructor, from the attention metadata alone:
+//! [`ForwardBatch::in_frame`] for an eager forward (scratch of the sizing bound, from
+//! the frame), [`ForwardBatch::on_stable`] for a graph bucket (the bucket's fixed
+//! scratch). A caller never handles the plan or its workspace.
+//!
 //! # Why `inputs` builds the `Inputs` per forward, not the batch
 //!
 //! [`PreparedAttn`](hal_api::PreparedAttn) borrows the plan's pinned host staging
@@ -18,13 +23,8 @@
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
-use super::{Ctx, Inputs, KvCacheInputs, KvMeta, LinearAttnInputs, PrefillPlan};
-
-// Only the test-gated stub constructor needs these; `inputs` and the
-// fields do not.
-#[cfg(any(test, feature = "test-stubs"))]
+use super::{Ctx, Inputs, KvCacheInputs, KvMeta, LinearAttnInputs, ParallelSpec, PlanSizes, PrefillPlan, StablePlan};
 use crate::config::DecoderConfig;
-#[cfg(any(test, feature = "test-stubs"))]
 use crate::tensor_mem::Frame;
 
 /// One forward's paged-attention batch state: the token positions and the two
@@ -66,11 +66,30 @@ impl<'f> ForwardBatch<'f> {
         Ok(Self::new(positions, kv, plan))
     }
 
-    /// Compose a batch from its already-staged parts: the `[tokens]` positions,
-    /// the ragged metadata ([`KvMeta::from_tables`]) and the plan prepared for
-    /// it ([`PrefillPlan::new`]). Neither state binding is attached; add them
-    /// with [`Self::with_linear`] / [`Self::with_kv`].
-    pub fn new(positions: TensorRef<'f>, kv: KvMeta<'f>, plan: PrefillPlan<'f>) -> Self {
+    /// A batch whose attention plan scratch (`bound`, see [`PlanSizes::ceiling`]) is
+    /// taken from `frame` (an eager forward): the `[tokens]` positions and the ragged
+    /// metadata ([`KvMeta::from_parts`], [`KvMeta::from_tables`]), at the per-rank
+    /// attention shape of `cfg` + `spec`. Neither state binding is attached; add
+    /// them with [`Self::with_linear`] / [`Self::with_kv`].
+    pub fn in_frame(
+        frame: &'f Frame<'_>,
+        cfg: &DecoderConfig,
+        spec: ParallelSpec,
+        bound: PlanSizes,
+        positions: TensorRef<'f>,
+        kv: KvMeta<'f>,
+    ) -> Self {
+        let plan = PrefillPlan::new(frame, cfg, spec, &kv.ragged(), kv.total_rows(), bound);
+        Self::new(positions, kv, plan)
+    }
+
+    /// A batch whose attention plan is prepared into a graph bucket's fixed
+    /// scratch, so that a captured launch finds it where it was recorded.
+    pub fn on_stable(positions: TensorRef<'f>, kv: KvMeta<'f>, scratch: &'f StablePlan) -> Self {
+        Self::new(positions, kv, scratch.plan())
+    }
+
+    fn new(positions: TensorRef<'f>, kv: KvMeta<'f>, plan: PrefillPlan<'f>) -> Self {
         Self { positions, kv, plan, linear: None, kv_cache: None, eager_attention: false }
     }
 

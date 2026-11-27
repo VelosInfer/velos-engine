@@ -5,8 +5,8 @@
 //! records the layer stack ([`Model::forward_with`](crate::nn::Model::forward_with))
 //! once per **bucket** (a batch size: 1, 2, 4, 8, ...) and replays it. The embedding
 //! before the stack and the post-processing and sampling after it are launched every
-//! step, as in an eager step: the step ends in the same [`sample`](super::ModelRunner),
-//! logprobs and all. Everything else about a step is unchanged: it is the same
+//! step, as in an eager step: both end in the same [`step`](super::ModelRunner),
+//! tokens, logprobs and all. Everything else about a step is unchanged: it is the same
 //! forward code, run over a different backing for its inputs.
 //!
 //! # What makes a step replayable
@@ -20,7 +20,7 @@
 //!   table, state slots) is one packed buffer ([`StepMeta`]) at a fixed address,
 //!   re-uploaded before each replay;
 //! - the attention plan is re-prepared into the same workspace before each
-//!   replay; a graph-stable plan ([`PagedGraphMode`]) keeps its shape;
+//!   replay; a graph-stable plan ([`StablePlan`]) keeps its shape;
 //! - the embedding gather and the paged KV append take their ids and slots from
 //!   that buffer instead of looping on the host;
 //! - the embedding writes the stack's input to an address the arena fixes, and
@@ -45,28 +45,22 @@
 //! included (every row drawing, at a temperature and with logprobs): a graph-stable
 //! stack allocates differently from an eager one. A graph is captured the first
 //! time its bucket is needed, or ahead of time by
-//! [`ModelRunner::warm_graphs`](super::ModelRunner::warm_graphs). If capture
+//! [`GraphConfig::warm`]. If capture
 //! fails the runner logs it and carries on eagerly.
 //!
 //! Graphs address the activation arena, which is never regrown, so a recording
 //! stays valid for the runner's life.
 
-use core::marker::PhantomData;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hal_api::backend::DeviceContext;
 use hal_api::error::{KernelError, Result};
-use hal_api::memory::{Allocation, MemoryKind};
-use hal_api::ops::attention::{PagedAttnWorkspace, PagedAttnWorkspaceSizes, PagedGraphMode, PagedPrefillShape};
 use hal_api::stream::{ExecutableGraph, GraphCapture, Stream};
-use hal_api::tensor::DevicePtr;
 use hal_api::PinnedScratch;
 
-use super::step_meta::{Padding, StepLayout, StepMeta};
-use super::{Ctx, ModelRunner, SampleOutput, StepRows};
-use crate::nn::{Eager, Enter, ExecuteType, KvMeta, PrefillPlan, Replay};
-use crate::tensor_mem::{DeviceArena, Frame, LayerTrace, Tensor};
+use super::{Ctx, ForwardMode, ModelRunner, SampleOutput, StepRows};
+use crate::nn::{Eager, Enter, ExecuteType, Padding, PlanSource, Replay, StablePlan, StepLayout, StepMeta};
+use crate::tensor_mem::{DeviceArena, DeviceBuf, Frame, LayerTrace, Tensor};
 
 /// Turns decode graphs on for a runner. Leave [`RunnerConfig::graph`](super::RunnerConfig)
 /// `None` for eager execution.
@@ -75,13 +69,10 @@ pub struct GraphConfig {
     /// The batch sizes a graph is recorded for, ascending. A step runs on the
     /// smallest bucket that holds it; a batch larger than the last runs eagerly.
     pub buckets: Vec<usize>,
-    /// The longest context (tokens) a graph step may carry, which bounds the block
-    /// table a bucket reserves room for. A longer sequence runs eagerly.
-    pub max_context: usize,
-    /// An append-pool page that padding rows write their K/V to. The caller
-    /// allocated it (a one-token page table) and keeps that table alive for the
-    /// runner's life; no real sequence may use it.
-    pub padding_page: u32,
+    /// Record every bucket's graph when the runner is built, largest first,
+    /// instead of at the first step that needs it. A bucket that cannot be recorded
+    /// turns graphs off with a warning, and the runner carries on eagerly.
+    pub warm: bool,
     /// Keep attention out of the recorded graphs even though a decode step could
     /// record it, so that each layer's attention runs eagerly between replayed
     /// segments. A diagnostic that exercises, on decode, the piecewise replay a
@@ -99,45 +90,16 @@ impl GraphConfig {
     }
 }
 
-/// An owned device allocation, freed on drop. The stream must be idle by then.
-pub(super) struct DeviceBuf {
-    ctx: Arc<dyn DeviceContext>,
-    alloc: Allocation,
-}
-
-impl DeviceBuf {
-    fn new(ctx: &Arc<dyn DeviceContext>, bytes: usize) -> Result<Self> {
-        let alloc = ctx.allocator().allocate(bytes.max(1), ctx.allocator().preferred_alignment().max(256), MemoryKind::Device)?;
-        Ok(Self { ctx: ctx.clone(), alloc })
-    }
-
-    fn ptr(&self) -> DevicePtr {
-        self.alloc.ptr
-    }
-
-    fn workspace(&self, bytes: usize) -> hal_api::memory::Workspace<'_> {
-        hal_api::memory::Workspace { ptr: self.alloc.ptr, size: bytes, lifetime: PhantomData }
-    }
-}
-
-impl Drop for DeviceBuf {
-    fn drop(&mut self) {
-        // SAFETY: allocated from this context's allocator and released once; the
-        // runner synchronizes every step, so no launch still refers to it.
-        let _ = unsafe { self.ctx.allocator().deallocate(self.alloc) };
-    }
-}
-
-/// One bucket: its fixed buffers and, once captured, its graph.
-pub(super) struct Slot {
+/// One bucket's allocated resources: its fixed buffers, and once captured, its
+/// graph. Allocated before any recording happens (by [`ModelRunner::alloc_slot`]
+/// or the sizing pass); `graphs`/`roles`/`traces` stay empty until
+/// [`ModelRunner::record`] fills them in.
+pub(super) struct GraphBucketEntry {
     layout: StepLayout,
-    shape: PagedPrefillShape,
-    sizes: PagedAttnWorkspaceSizes,
     meta: DeviceBuf,
     meta_host: PinnedScratch,
-    plan_int: DeviceBuf,
-    plan_float: DeviceBuf,
-    plan_host: PinnedScratch,
+    /// The attention scratch, which keeps its address for the entry's life.
+    plan: StablePlan,
     /// What the walk over the model recorded: one graph for each stretch of
     /// replayable units, and for every unit of the walk, in order, what a replay
     /// does there. Empty until recorded.
@@ -149,16 +111,7 @@ pub(super) struct Slot {
     traces: Vec<Arc<LayerTrace>>,
 }
 
-impl Slot {
-    /// The attention scratch, which keeps its address for the slot's life.
-    fn ws(&self) -> PagedAttnWorkspace<'_> {
-        PagedAttnWorkspace {
-            device_int: self.plan_int.workspace(self.sizes.device_int_bytes),
-            device_float: self.plan_float.workspace(self.sizes.device_float_bytes),
-            host_int: self.plan_host.workspace(),
-        }
-    }
-
+impl GraphBucketEntry {
     /// Copies `meta` into the pinned mirror and enqueues its upload on `stream`.
     /// The mirror may be rewritten once the step has synchronized.
     fn upload(&self, stream: &dyn Stream, meta: &StepMeta) -> Result<()> {
@@ -172,278 +125,116 @@ impl Slot {
     }
 }
 
-/// The runner's graph state.
-pub(super) struct Graphs {
+/// Decode-step CUDA graphs' storage: every bucket's [`GraphBucketEntry`] and
+/// whether graphs are still on. [`ModelRunner`] decides *whether* a step uses a
+/// graph and does the actual recording and replaying (both need its executor
+/// and model instance); this only tracks bucket state, so the runner's graph
+/// methods stop reaching into a bare `BTreeMap` and an `off` flag of their own.
+pub(super) struct GraphExecutor {
     cfg: GraphConfig,
     pad: Padding,
     pages_per_seq: usize,
-    slots: BTreeMap<usize, Slot>,
-    /// Set when capture failed, so the runner stops trying.
+    entries: BTreeMap<usize, GraphBucketEntry>,
+    /// Set when capture or sizing failed, so the runner stops trying for good.
     off: bool,
 }
 
-impl Graphs {
-    pub(super) fn new(cfg: GraphConfig, page_size: usize) -> Self {
-        let pad = Padding { page: cfg.padding_page };
-        let pages_per_seq = cfg.max_context.div_ceil(page_size.max(1)).max(1);
-        Self { cfg, pad, pages_per_seq, slots: BTreeMap::new(), off: false }
+impl GraphExecutor {
+    /// Graphs for steps over contexts of up to `max_context` tokens, which bounds
+    /// the block table a bucket reserves room for (a longer sequence runs eagerly),
+    /// with padding rows writing their K/V to `padding_page`.
+    pub(super) fn new(cfg: GraphConfig, page_size: usize, max_context: usize, padding_page: u32) -> Self {
+        let pad = Padding { page: padding_page };
+        let pages_per_seq = max_context.div_ceil(page_size.max(1)).max(1);
+        Self { cfg, pad, pages_per_seq, entries: BTreeMap::new(), off: false }
     }
 
-    /// Stops using graphs for good (see [`ModelRunner::ensure_graph`]).
+    /// The bucket a step over `rows` would run on — a pure decode batch (every
+    /// sequence one token, at least one drawing) whose longest context fits a
+    /// bucket's reserved block table — or `None` if it must run eagerly,
+    /// including once a previous recording or sizing pass has turned graphs off
+    /// for good.
+    pub(super) fn graph_bucket(&self, rows: &StepRows<'_>, page_size: u32) -> Option<usize> {
+        if self.off {
+            return None;
+        }
+        let n = rows.cache.token_ids().len();
+        let decode = n > 0
+            && n == rows.cache.tables().len()
+            && rows.cache.tables().iter().all(|(t, _)| t.tokens() > 1 && t.tokens().div_ceil(page_size.max(1) as usize) <= self.pages_per_seq)
+            && !rows.sample.sample_rows.is_empty();
+        if !decode {
+            return None;
+        }
+        self.cfg.buckets.iter().copied().find(|&b| b >= n)
+    }
+
+    /// Whether graphs are still on (not turned off by a prior failure).
+    pub(super) fn is_on(&self) -> bool {
+        !self.off
+    }
+
+    /// Stops using graphs for good, after a recording or sizing failure.
     pub(super) fn turn_off(&mut self) {
         self.off = true;
     }
 
+    /// The buckets to warm, largest first ([`GraphConfig::warm`]).
+    pub(super) fn buckets_to_warm(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cfg.buckets.iter().rev().copied()
+    }
+
+    /// The largest configured bucket, for the sizing pass ([`ModelRunner::size_graph`]),
+    /// which needs one bucket's worst-case shape before any real forward has run.
+    pub(super) fn largest_bucket(&self) -> Option<usize> {
+        self.cfg.buckets.last().copied()
+    }
+
+    /// Every pool's page a graph's padding rows write to.
+    pub(super) fn padding(&self) -> Padding {
+        self.pad
+    }
+
+    /// Block-table entries a bucket's longest context needs, for laying out its
+    /// packed metadata.
+    pub(super) fn pages_per_seq(&self) -> usize {
+        self.pages_per_seq
+    }
+
+    /// Whether a recorded graph should keep attention out of it (see
+    /// [`GraphConfig::eager_attention`]).
+    pub(super) fn eager_attention(&self) -> bool {
+        self.cfg.eager_attention
+    }
+
+    /// `bucket`'s stored entry, recorded or not, if one has been allocated.
+    pub(super) fn find_entry(&self, bucket: usize) -> Option<&GraphBucketEntry> {
+        self.entries.get(&bucket)
+    }
+
+    /// Takes `bucket`'s entry out (to record into, or replay from), if one has
+    /// been allocated.
+    pub(super) fn take_entry(&mut self, bucket: usize) -> Option<GraphBucketEntry> {
+        self.entries.remove(&bucket)
+    }
+
+    /// Stores `entry` as `bucket`'s, recorded or not.
+    pub(super) fn put_entry(&mut self, bucket: usize, entry: GraphBucketEntry) {
+        self.entries.insert(bucket, entry);
+    }
+
+    /// Whether `bucket` has an entry with a finished recording (at least one role).
+    pub(super) fn is_recorded(&self, bucket: usize) -> bool {
+        self.entries.get(&bucket).is_some_and(|e| !e.roles.is_empty())
+    }
+
     /// Device and pinned bytes of every bucket's fixed buffers (the packed
     /// metadata and the attention plan's workspace).
-    pub(super) fn buffer_bytes(&self) -> (usize, usize) {
-        self.slots.values().fold((0, 0), |(device, pinned), s| {
-            (
-                device + s.meta.alloc.size + s.plan_int.alloc.size + s.plan_float.alloc.size,
-                pinned + s.meta_host.workspace().size + s.plan_host.workspace().size,
-            )
+    pub(super) fn resident_bytes(&self) -> (usize, usize) {
+        self.entries.values().fold((0, 0), |(device, pinned), e| {
+            let (plan_device, plan_pinned) = e.plan.bytes();
+            (device + e.meta.size() + plan_device, pinned + e.meta_host.workspace().size + plan_pinned)
         })
-    }
-}
-
-impl<'w> ModelRunner<'w> {
-    /// The bucket a step would run on, or `None` if it must run eagerly.
-    pub(super) fn graph_bucket(&self, rows: &StepRows<'_>) -> Option<usize> {
-        let g = self.graphs.as_ref().filter(|g| !g.off)?;
-        let n = rows.token_ids.len();
-        let decode = n > 0
-            && n == rows.tables.len()
-            && rows.tables.iter().all(|(t, _)| t.tokens() > 1 && t.tokens().div_ceil(self.binding.page_size() as usize) <= g.pages_per_seq)
-            && !rows.sample_rows.is_empty();
-        let fits = self.spec.tp <= 1 && self.ctx.capabilities().features.graph_capture;
-        if !(decode && fits) {
-            return None;
-        }
-        g.cfg.buckets.iter().copied().find(|&b| b >= n)
-    }
-
-    /// Records every bucket's graph now, largest first, instead of at first use.
-    /// A bucket that cannot be recorded turns graphs off with a warning, and the
-    /// runner carries on eagerly.
-    pub fn warm_graphs(&mut self) {
-        let buckets: Vec<usize> = self.graphs.as_ref().map(|g| g.cfg.buckets.iter().rev().copied().collect()).unwrap_or_default();
-        for b in buckets {
-            if self.graphs.as_ref().is_none_or(|g| g.off) || self.ensure_graph(b).is_err() {
-                break;
-            }
-        }
-    }
-
-    /// Makes sure `bucket` has a recorded graph, recording it if not. On failure
-    /// graphs are turned off for good and the error is returned.
-    pub(super) fn ensure_graph(&mut self, bucket: usize) -> Result<()> {
-        if self.graphs.as_ref().is_some_and(|g| g.slots.get(&bucket).is_some_and(|s| !s.roles.is_empty())) {
-            return Ok(());
-        }
-        match self.record(bucket) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                tracing::warn!(bucket, error = %e, "recording the decode graph failed; decode steps run eagerly from now on");
-                if let Some(g) = self.graphs.as_mut() {
-                    g.off = true;
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// Runs a decode step by replaying `bucket`'s graph (which [`ensure_graph`](Self::ensure_graph)
-    /// has recorded), then draws the tokens.
-    pub(super) fn run_graph(&mut self, bucket: usize, rows: &StepRows<'_>) -> Result<Vec<SampleOutput>> {
-        let g = self.graphs.as_ref().expect("a bucket was chosen");
-        let slot = &g.slots[&bucket];
-        let ps = self.binding.page_size();
-        let meta = StepMeta::build(slot.layout, rows, ps as usize, Some(g.pad))?;
-        slot.upload(&*self.stream, &meta)?;
-
-        // Replay: the same walk over the model an eager step makes, with the
-        // recorded roles deciding each unit. The plan is re-prepared in place on
-        // entry (inside `step_pass`), so what the graphs read is this step's.
-        let arena = self.arena.as_ref().expect("recording sizes the arena");
-        let mut replayer = Replayer { stream: &*self.stream, graphs: &slot.graphs, roles: &slot.roles, traces: &slot.traces, at: 0 };
-        // The frame's pinned staging is rewound when it drops, so the stream is
-        // synchronized before that, on the error path as well.
-        let frame = arena.frame();
-        let ran = self.replay_step(arena, &frame, slot, &meta, &mut replayer, rows);
-        let synced = self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
-            device: self.ctx.device(),
-            detail: format!("step synchronization failed: {e}"),
-        });
-        drop(frame);
-        let drawn = synced.and(ran)?;
-        replayer.finish()?;
-        Ok(drawn)
-    }
-
-    /// One replayed step's work on the host: the stack, then the post-processing and
-    /// the draw over its output.
-    fn replay_step(
-        &self,
-        arena: &DeviceArena,
-        frame: &Frame<'_>,
-        slot: &Slot,
-        meta: &StepMeta,
-        replayer: &mut Replayer<'_>,
-        rows: &StepRows<'_>,
-    ) -> Result<Vec<SampleOutput>> {
-        let aux = self.step_aux();
-        let cx = self.step_ctx(&aux);
-        let h = self.step_pass(arena, frame, &cx, slot, meta, replayer)?;
-        self.sample(frame, &cx, &h, &rows.sample_rows, &rows.params)
-    }
-
-    /// The layout of `bucket`'s packed metadata and an image of it holding nothing
-    /// but padding rows.
-    fn bucket_meta(&self, bucket: usize) -> Result<(StepLayout, StepMeta)> {
-        let cfg = self.graphs.as_ref().expect("graphs enabled");
-        let state = self.binding.state_pool().is_some();
-        let layout = StepLayout { rows: bucket, seqs: bucket, pages: bucket * cfg.pages_per_seq, state };
-        let empty = StepRows::empty(self.binding.append_pool(), state);
-        let meta = StepMeta::build(layout, &empty, self.binding.page_size() as usize, Some(cfg.pad))?;
-        Ok((layout, meta))
-    }
-
-    /// `bucket`'s fixed buffers: the packed metadata and the attention scratch for
-    /// its shape, which a graph-stable plan makes independent of the lengths it
-    /// will later carry. Nothing is recorded in it yet.
-    fn alloc_slot(&self, bucket: usize, layout: StepLayout, meta: &StepMeta) -> Result<Slot> {
-        let ps = self.binding.page_size();
-        let probe = KvMeta::from_parts(meta.ragged_host(), [DevicePtr { base: 0, byte_offset: 0 }; 4], ps);
-        let mode = Some(PagedGraphMode { uniform_q_len: 1 });
-        let shape = PrefillPlan::shape_for(&self.decoder, self.spec, &probe.ragged(), bucket, mode);
-        let sizes = self.exec.prepare_paged_prefill_workspace_size(&shape, &probe.ragged())?;
-        Ok(Slot {
-            layout,
-            shape,
-            sizes,
-            meta: DeviceBuf::new(&self.ctx, std::mem::size_of_val(meta.ints()))?,
-            meta_host: self.exec.pinned_scratch(std::mem::size_of_val(meta.ints()))?,
-            plan_int: DeviceBuf::new(&self.ctx, sizes.device_int_bytes)?,
-            plan_float: DeviceBuf::new(&self.ctx, sizes.device_float_bytes)?,
-            plan_host: self.exec.pinned_scratch(sizes.host_int_bytes)?,
-            graphs: Vec::new(),
-            roles: Vec::new(),
-            traces: Vec::new(),
-        })
-    }
-
-    /// What the largest bucket's graph step needs of the arena, tail included: the
-    /// graph-stable stack allocates differently from an eager one (the second
-    /// stream's GEMM scratch in decode, say), so the eager shapes do not bound it.
-    /// The bucket's buffers are kept for [`record`](Self::record). The executor must
-    /// be in sizing mode. Without graphs, nothing.
-    pub(super) fn size_graph(&mut self) -> Result<(usize, usize)> {
-        let Some(bucket) = self.graphs.as_ref().filter(|g| !g.off).and_then(|g| g.cfg.buckets.last().copied()) else {
-            return Ok((0, 0));
-        };
-        let (layout, meta) = self.bucket_meta(bucket)?;
-        let slot = self.alloc_slot(bucket, layout, &meta)?;
-        let rows: Vec<usize> = (0..bucket).collect();
-        let (mut bytes, mut pinned) = (0, 0);
-        for mix in super::sizing::SamplerMix::of(bucket) {
-            let params = mix.params(bucket);
-            let counting = self.sizing_arena();
-            let frame = counting.frame();
-            let aux = self.step_aux();
-            let cx = self.step_ctx(&aux);
-            let h = self.step_pass(&counting, &frame, &cx, &slot, &meta, &mut Eager)?;
-            self.sample(&frame, &cx, &h, &rows, &params)?;
-            drop(frame);
-            bytes = bytes.max(counting.high_water());
-            pinned = pinned.max(counting.pinned_high_water());
-        }
-        self.graphs.as_mut().expect("graphs enabled").slots.insert(bucket, slot);
-        Ok((bytes, pinned))
-    }
-
-    /// Records `bucket`: takes its buffers (allocating them if sizing did not), runs
-    /// it once to warm lazy state, then records it.
-    fn record(&mut self, bucket: usize) -> Result<()> {
-        let (layout, meta) = self.bucket_meta(bucket)?;
-        let slot = match self.graphs.as_mut().and_then(|g| g.slots.remove(&bucket)) {
-            Some(slot) => slot,
-            None => self.alloc_slot(bucket, layout, &meta)?,
-        };
-        slot.upload(&*self.stream, &meta)?;
-
-        // Run once for real (lazy initialisation must not happen under capture),
-        // then record: the walk captures each replayable stretch into a graph and
-        // runs the rest, noting where it stood. The stream is drained before each
-        // pass's frame drops.
-        let arena = self.arena.take().expect("sized when the runner was built");
-        let outcome = self.record_passes(&arena, &slot, &meta);
-        self.arena = Some(arena);
-        let Recorded { graphs, roles, traces } = outcome?;
-        let eager = roles.iter().filter(|r| **r == Role::Run).count();
-        // With nothing outside the graphs, a replay has nothing to bring back.
-        let traces: Vec<Arc<LayerTrace>> = if eager > 0 { traces.into_iter().map(Arc::new).collect() } else { Vec::new() };
-        let nodes: usize = graphs.iter().map(|g| g.node_count()).sum();
-        tracing::info!(bucket, graphs = graphs.len(), eager_units = eager, nodes, "recorded decode graph");
-
-        let g = self.graphs.as_mut().expect("graphs enabled");
-        g.slots.insert(bucket, Slot { graphs, roles, traces, ..slot });
-        Ok(())
-    }
-
-    /// The two passes of a recording: one real run, then the walk that captures.
-    fn record_passes(&self, arena: &DeviceArena, slot: &Slot, meta: &StepMeta) -> Result<Recorded> {
-        {
-            let frame = arena.frame();
-            let aux = self.step_aux();
-            let cx = self.step_ctx(&aux);
-            let ran = self.step_pass(arena, &frame, &cx, slot, meta, &mut Eager);
-            self.stream.synchronize()?;
-            ran?;
-        }
-        let capture = self.ctx.graph_capture().ok_or(KernelError::Unsupported { op: "ModelRunner::record", backend: self.ctx.backend_name() })?;
-        let mut recorder = Recorder { capture, stream: &*self.stream, active: false, graphs: Vec::new(), roles: Vec::new(), traces: Vec::new() };
-        let frame = arena.frame();
-        let aux = self.step_aux();
-        let cx = self.step_ctx(&aux);
-        match self.step_pass(arena, &frame, &cx, slot, meta, &mut recorder) {
-            Ok(_) => {
-                // `end` closed the capture, so the stream can be waited on.
-                self.stream.synchronize()?;
-                recorder.finish()
-            }
-            Err(e) => {
-                recorder.abort();
-                let _ = self.stream.synchronize();
-                Err(e)
-            }
-        }
-    }
-
-    /// One bucket step's layer stack over the slot's buffers: the same walk over the
-    /// model an eager step makes, in `frame` (the caller's, so it outlives the
-    /// drain), and its output. `execute_type` decides which units of the stack run
-    /// (see [`ExecuteType`]); the embedding before the stack always runs, and the
-    /// caller runs what follows it, the post-processing and the draw, in the same
-    /// `cx`. The scheduler runs when the inputs are built, before the walk and so before
-    /// capture begins.
-    fn step_pass<'f>(
-        &self,
-        arena: &DeviceArena,
-        frame: &'f Frame<'_>,
-        cx: &Ctx<'_>,
-        slot: &Slot,
-        meta: &StepMeta,
-        execute_type: &mut dyn ExecuteType,
-    ) -> Result<Tensor<'f>> {
-        let views = meta.views(slot.meta.ptr(), self.ctx.device());
-        let kvm = self.kv_meta(meta, &views);
-        let plan = PrefillPlan::over(slot.shape, slot.ws());
-        let eager_attention = self.graphs.as_ref().is_some_and(|g| g.cfg.eager_attention);
-        let fb = self.forward_batch(meta, &views, kvm, plan).with_eager_attention(eager_attention);
-        let rows = meta.layout().rows;
-        let inputs = fb.inputs(cx)?;
-        let hidden = self.embed_input(frame, cx, &views, rows)?;
-        self.model.forward_with(hidden, arena, cx, &inputs, execute_type)
     }
 }
 
@@ -458,7 +249,7 @@ enum Role {
     /// Another unit of a stretch whose graph was launched at its first unit.
     Skip,
     /// A unit that runs every step. What it finds of the replayed units before it
-    /// comes from the layer's recorded frame (see [`Slot`]'s `traces`).
+    /// comes from the layer's recorded frame (see [`GraphBucketEntry`]'s `traces`).
     Run,
 }
 
@@ -471,7 +262,9 @@ struct Recorded {
 }
 
 /// The execute type of a recording pass: consecutive replayable units are captured into
-/// one graph, the rest run, and each unit's [`Role`] is noted in order.
+/// one graph, the rest run, and each unit's [`Role`] is noted in order. Constructed by
+/// [`ModelRunner::record_passes`] (it owns the `capture`/`stream` this needs), but this
+/// is the graph *mechanism* — it never names a model op or reaches into `ModelRunner`.
 struct Recorder<'c> {
     capture: &'c dyn GraphCapture,
     stream: &'c dyn Stream,
@@ -541,7 +334,9 @@ impl ExecuteType for Recorder<'_> {
 
 /// The execute type of a replay: it follows the recorded [`Role`]s, one per unit. A unit
 /// that runs every step runs with this step's inputs, in a layer frame that has
-/// what the skipped units before it made.
+/// what the skipped units before it made. Constructed by [`ModelRunner::run_graph`]
+/// (it owns the `stream` this needs); like [`Recorder`], this is graph mechanism, not
+/// forward-driving logic.
 struct Replayer<'c> {
     stream: &'c dyn Stream,
     graphs: &'c [Box<dyn ExecutableGraph>],
@@ -585,5 +380,203 @@ impl ExecuteType for Replayer<'_> {
         }
         let trace = self.traces.get(layer).ok_or_else(Self::mismatch)?;
         Ok(arena.frame_replaying(trace.clone()))
+    }
+}
+
+impl<'w> ModelRunner<'w> {
+    /// The bucket a step would run on, or `None` if it must run eagerly: the
+    /// batch must fit the executor's own rules (pure decode, within a bucket's
+    /// reserved shape), and this rank must be able to replay at all (no tensor
+    /// parallelism, a backend with graph support).
+    pub(super) fn graph_bucket(&self, rows: &StepRows<'_>) -> Option<usize> {
+        let executor = self.graphs.as_ref()?;
+        let fits = self.placement.spec.tp <= 1 && self.ctx.capabilities().features.graph_capture;
+        if !fits {
+            return None;
+        }
+        executor.graph_bucket(rows, self.instance.cache().page_size())
+    }
+
+    /// Records every bucket's graph now, largest first, instead of at first use
+    /// ([`GraphConfig::warm`]).
+    pub(super) fn warm_graphs(&mut self) {
+        let buckets: Vec<usize> = match self.graphs.as_ref() {
+            Some(g) if g.is_on() => g.buckets_to_warm().collect(),
+            _ => Vec::new(),
+        };
+        for b in buckets {
+            if self.graphs.as_ref().is_none_or(|g| !g.is_on()) || self.ensure_graph(b).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Makes sure `bucket` has a recorded graph, recording it if not. On failure
+    /// graphs are turned off for good and the error is returned.
+    pub(super) fn ensure_graph(&mut self, bucket: usize) -> Result<()> {
+        if self.graphs.as_ref().is_some_and(|g| g.is_recorded(bucket)) {
+            return Ok(());
+        }
+        match self.record(bucket) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!(bucket, error = %e, "recording the decode graph failed; decode steps run eagerly from now on");
+                if let Some(g) = self.graphs.as_mut() {
+                    g.turn_off();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs a decode step by replaying `bucket`'s graph (which [`ensure_graph`](Self::ensure_graph)
+    /// has recorded), then picks the tokens, as any step does ([`ModelRunner::drive_step`](super::ModelRunner::drive_step)).
+    pub(super) fn run_graph(&mut self, bucket: usize, rows: &StepRows<'_>) -> Result<Vec<SampleOutput>> {
+        let executor = self.graphs.as_ref().expect("a bucket was chosen");
+        let entry = executor.find_entry(bucket).expect("ensure_graph recorded it");
+        let ps = self.instance.cache().page_size();
+        let meta = StepMeta::build(entry.layout, &rows.cache, ps as usize, Some(executor.padding()))?;
+        entry.upload(&*self.stream, &meta)?;
+
+        // Replay: the same walk over the model an eager step makes, with the
+        // recorded roles deciding each unit. The plan is re-prepared in place on
+        // entry (inside `forward_in_graph`), so what the graphs read is this step's.
+        let arena = self.arena.as_ref().expect("recording sizes the arena");
+        let mut replayer = Replayer { stream: &*self.stream, graphs: &entry.graphs, roles: &entry.roles, traces: &entry.traces, at: 0 };
+        let picked = self.drive_step(arena, rows, ForwardMode::Graph { slot: entry, meta: &meta, execute: &mut replayer })?;
+        replayer.finish()?;
+        Ok(picked)
+    }
+
+    /// The layout of `bucket`'s packed metadata and an image of it holding nothing
+    /// but padding rows.
+    fn bucket_meta(&self, bucket: usize) -> Result<(StepLayout, StepMeta)> {
+        let executor = self.graphs.as_ref().expect("graphs enabled");
+        let state = self.instance.cache().state_pool().is_some();
+        let layout = StepLayout { rows: bucket, seqs: bucket, pages: bucket * executor.pages_per_seq(), state };
+        let empty = crate::nn::CacheRows::empty(self.instance.cache().append_pool(), state);
+        let meta = StepMeta::build(layout, &empty, self.instance.cache().page_size() as usize, Some(executor.padding()))?;
+        Ok((layout, meta))
+    }
+
+    /// `bucket`'s fixed buffers: the packed metadata and the attention scratch for
+    /// its shape, which a graph-stable plan makes independent of the lengths it
+    /// will later carry. Nothing is recorded in it yet.
+    fn alloc_slot(&self, bucket: usize, layout: StepLayout, meta: &StepMeta) -> Result<GraphBucketEntry> {
+        Ok(GraphBucketEntry {
+            layout,
+            meta: DeviceBuf::new(&self.ctx, std::mem::size_of_val(meta.ints()))?,
+            meta_host: self.exec.pinned_scratch(std::mem::size_of_val(meta.ints()))?,
+            plan: self.instance.stable_plan(&self.ctx, &self.exec, self.placement.spec, meta.ragged_host(), bucket)?,
+            graphs: Vec::new(),
+            roles: Vec::new(),
+            traces: Vec::new(),
+        })
+    }
+
+    /// What the largest bucket's graph step needs of the arena, tail included: the
+    /// graph-stable stack allocates differently from an eager one (the second
+    /// stream's GEMM scratch in decode, say), so the eager shapes do not bound it.
+    /// The bucket's buffers are kept for [`record`](Self::record). The executor must
+    /// be in sizing mode. Without graphs, nothing.
+    pub(super) fn size_graph(&mut self) -> Result<(usize, usize)> {
+        let Some(bucket) = self.graphs.as_ref().filter(|g| g.is_on()).and_then(|g| g.largest_bucket()) else {
+            return Ok((0, 0));
+        };
+        let (layout, meta) = self.bucket_meta(bucket)?;
+        let entry = self.alloc_slot(bucket, layout, &meta)?;
+        // Every row of the bucket picks a token, the worst case for what follows the stack.
+        let mut rows = StepRows::empty(self.instance.cache().append_pool(), self.instance.cache().state_pool().is_some());
+        rows.sample.sample_rows = (0..bucket).collect();
+        let (mut bytes, mut pinned) = (0, 0);
+        for mix in super::sizing::SamplerMix::of(bucket) {
+            rows.sample.params = mix.params(bucket);
+            let counting = self.sizing_arena();
+            let frame = counting.frame();
+            self.forward_and_sample(&counting, &frame, &rows, ForwardMode::Graph { slot: &entry, meta: &meta, execute: &mut Eager })?;
+            drop(frame);
+            bytes = bytes.max(counting.high_water());
+            pinned = pinned.max(counting.pinned_high_water());
+        }
+        self.graphs.as_mut().expect("graphs enabled").put_entry(bucket, entry);
+        Ok((bytes, pinned))
+    }
+
+    /// Records `bucket`: takes its buffers (allocating them if sizing did not), runs
+    /// it once to warm lazy state, then records it.
+    fn record(&mut self, bucket: usize) -> Result<()> {
+        let (layout, meta) = self.bucket_meta(bucket)?;
+        let entry = match self.graphs.as_mut().and_then(|g| g.take_entry(bucket)) {
+            Some(entry) => entry,
+            None => self.alloc_slot(bucket, layout, &meta)?,
+        };
+        entry.upload(&*self.stream, &meta)?;
+
+        // Run once for real (lazy initialisation must not happen under capture),
+        // then record: the walk captures each replayable stretch into a graph and
+        // runs the rest, noting where it stood. The stream is drained before each
+        // pass's frame drops.
+        let arena = self.arena.take().expect("sized when the runner was built");
+        let outcome = self.record_passes(&arena, &entry, &meta);
+        self.arena = Some(arena);
+        let Recorded { graphs, roles, traces } = outcome?;
+        let eager = roles.iter().filter(|r| **r == Role::Run).count();
+        // With nothing outside the graphs, a replay has nothing to bring back.
+        let traces: Vec<Arc<LayerTrace>> = if eager > 0 { traces.into_iter().map(Arc::new).collect() } else { Vec::new() };
+        let nodes: usize = graphs.iter().map(|g| g.node_count()).sum();
+        tracing::info!(bucket, graphs = graphs.len(), eager_units = eager, nodes, "recorded decode graph");
+
+        self.graphs.as_mut().expect("graphs enabled").put_entry(bucket, GraphBucketEntry { graphs, roles, traces, ..entry });
+        Ok(())
+    }
+
+    /// The two passes of a recording: one real run, then the walk that captures.
+    fn record_passes(&self, arena: &DeviceArena, entry: &GraphBucketEntry, meta: &StepMeta) -> Result<Recorded> {
+        {
+            let frame = arena.frame();
+            let aux = self.fork_aux_exec();
+            let cx = self.build_runner_ctx(&aux);
+            let ran = self.forward_in_graph(arena, &frame, &cx, entry, meta, &mut Eager);
+            self.stream.synchronize()?;
+            ran?;
+        }
+        let capture = self.ctx.graph_capture().ok_or(KernelError::Unsupported { op: "ModelRunner::record", backend: self.ctx.backend_name() })?;
+        let mut recorder = Recorder { capture, stream: &*self.stream, active: false, graphs: Vec::new(), roles: Vec::new(), traces: Vec::new() };
+        let frame = arena.frame();
+        let aux = self.fork_aux_exec();
+        let cx = self.build_runner_ctx(&aux);
+        match self.forward_in_graph(arena, &frame, &cx, entry, meta, &mut recorder) {
+            Ok(_) => {
+                // `end` closed the capture, so the stream can be waited on.
+                self.stream.synchronize()?;
+                recorder.finish()
+            }
+            Err(e) => {
+                recorder.abort();
+                let _ = self.stream.synchronize();
+                Err(e)
+            }
+        }
+    }
+
+    /// One bucket step's layer stack over the entry's buffers: the same walk over the
+    /// model an eager step makes, in `frame` (the caller's, so it outlives the
+    /// drain), and its output. `execute_type` decides which units of the stack run
+    /// (see [`ExecuteType`]); the embedding before the stack always runs, and the
+    /// caller ([`ModelRunner::forward_and_sample`](super::ModelRunner::forward_and_sample))
+    /// runs what follows it, in the same `cx`. The scheduler runs when the inputs are
+    /// built, before the walk and so before capture begins.
+    pub(super) fn forward_in_graph<'f>(
+        &self,
+        arena: &DeviceArena,
+        frame: &'f Frame<'_>,
+        cx: &Ctx<'_>,
+        entry: &GraphBucketEntry,
+        meta: &StepMeta,
+        execute_type: &mut dyn ExecuteType,
+    ) -> Result<Tensor<'f>> {
+        let input = meta.input(entry.meta.ptr(), self.ctx.device());
+        let eager_attention = self.graphs.as_ref().is_some_and(|g| g.eager_attention());
+        self.instance.forward(arena, frame, cx, &input, PlanSource::Stable { plan: &entry.plan, eager_attention }, execute_type)
     }
 }

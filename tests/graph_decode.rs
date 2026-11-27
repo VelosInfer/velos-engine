@@ -20,12 +20,12 @@ use common::{cache_manager, download, linear_config};
 use velos_infer::kv_cache::{KvCacheManager, KvPageTable};
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{GraphConfig, KvBinding, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepOutput};
+use velos_infer::runner::{GraphConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepOutput, StepRunner};
 
 /// Large enough for every step these tests take (the longest context is 512).
 const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 512 };
 use velos_infer::weight_daemon::WeightSlab;
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::{Groups, KvBinding, Placement};
 use velos_infer::weights::store_random;
 
 #[derive(Default)]
@@ -123,25 +123,17 @@ fn lockstep(eager_attention: bool) {
     let binding_e = KvBinding::new(c, &kv_e, spec, DType::Bf16, device);
     let binding_g = KvBinding::new(c, &kv_g, spec, DType::Bf16, device);
 
-    // The padding rows' page, reserved for the runner's life.
-    let mut pad = kv_g.new_page_table();
-    kv_g.allocate_tokens_page(&mut pad, 1).unwrap();
-    let graph = GraphConfig {
-        buckets: GraphConfig::buckets_up_to(4),
-        max_context: 128,
-        padding_page: pad.pages(binding_g.append_pool())[0],
-        eager_attention,
-    };
+    let graph = GraphConfig { buckets: GraphConfig::buckets_up_to(4), warm: false, eager_attention };
     assert_eq!(graph.buckets, [1, 2, 4]);
 
     let mut eager =
-        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv_e, RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph: None }).unwrap();
+        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv_e, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: None }).unwrap();
     let mut graphed = ModelRunner::new(
         ctx.clone(),
         family.build_model(&weights).unwrap(),
         c,
-        &kv_g,
-        RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph: Some(graph) },
+        &mut kv_g,
+        RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: Some(graph) },
     )
     .unwrap();
     let ops = Arc::new(Ops::default());
@@ -198,12 +190,11 @@ fn lockstep(eager_attention: bool) {
     }
 
     // The recurrent state both runners ended with must agree.
-    let read = |b: &KvBinding, t: &KvPageTable, r: &ModelRunner<'_>| {
-        r.sync().unwrap();
+    let read = |b: &KvBinding, t: &KvPageTable| {
         let slot = t.pages(b.state_pool().unwrap())[0];
         b.state_slabs(slot).map(|(p, n)| download(&ctx, &**ctx.default_stream(), p, n)).collect::<Vec<_>>()
     };
-    let (se, sg) = (read(&binding_e, &te[1], &eager), read(&binding_g, &tg[1], &graphed));
+    let (se, sg) = (read(&binding_e, &te[1]), read(&binding_g, &tg[1]));
     for (i, (x, y)) in se.iter().zip(&sg).enumerate() {
         assert_eq!(x, y, "state slab {i} after the decode steps");
     }
@@ -272,14 +263,9 @@ fn decode_step_latency() {
     // Graphs second, so any one-off cost (library init, JIT) lands on eager.
     for graphs in [false, true, false, true] {
         let mut kv = cache_manager(&ctx, c, lin, spec, 64);
-        let binding = KvBinding::new(c, &kv, spec, DType::Bf16, device);
-        let graph = graphs.then(|| {
-            let mut pad = kv.new_page_table();
-            kv.allocate_tokens_page(&mut pad, 1).unwrap();
-            GraphConfig { buckets: vec![4], max_context: 512, padding_page: pad.pages(binding.append_pool())[0], eager_attention: false }
-        });
+        let graph = graphs.then(|| GraphConfig { buckets: vec![4], warm: false, eager_attention: false });
         let mut runner =
-            ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &kv, RunnerConfig { spec, act: DType::Bf16, comm: None, limits: LIMITS, graph }).unwrap();
+            ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph }).unwrap();
         let sample = Some(SamplingParams::greedy());
         let mut tables: Vec<KvPageTable> = (0..4).map(|_| kv.new_page_table()).collect();
         for (i, t) in tables.iter_mut().enumerate() {

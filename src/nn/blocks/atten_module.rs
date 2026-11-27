@@ -202,7 +202,7 @@ impl GatedAttention<'_> {
             "o_proj must map the head shard back to the residual width `hidden`",
         );
         let out = if ctx.spec.tp > 1 {
-            all_reduce(ctx.exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
+            all_reduce(ctx.exec, ctx.groups.tp.expect("tp>1 requires a TP communicator in Ctx"), out)?
         } else {
             out
         };

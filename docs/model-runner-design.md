@@ -72,7 +72,7 @@ Scheduler allocate_tokens_page
   -> StepOutput → Worker.wait → cache_computed → 发布输出
 ```
 
-实现入口是 [`src/runner/mod.rs`](../src/runner/mod.rs)，KV operand 组装在 [`src/runner/kv_binding.rs`](../src/runner/kv_binding.rs)，后处理与采样在 [`src/runner/post_process.rs`](../src/runner/post_process.rs)，page 分配和 accounting 在 [`src/kv_cache/kv_cache_manager.rs`](../src/kv_cache/kv_cache_manager.rs)。
+实现入口是 [`src/runner/mod.rs`](../src/runner/mod.rs)，KV operand 组装在 [`src/runner/kv_binding.rs`](../src/runner/kv_binding.rs)，后处理与采样在 [`src/runner/sampler.rs`](../src/runner/sampler.rs)，page 分配和 accounting 在 [`src/kv_cache/kv_cache_manager.rs`](../src/kv_cache/kv_cache_manager.rs)。
 
 ### 当前仍保留的限制
 
@@ -174,7 +174,7 @@ sequenceDiagram
 Scheduler 持有已确认输出数。`SchedulerCore` 将每次采样的 `seed`、`output_index` 和
 `logprobs` 需求完整传给 `SeqStep.sample`，其中 `rng: Some(SequenceRng { seed,
 output_index })` 使用请求 seed 与 `output_index * 32` 的 offset。未提供请求 RNG 的独立
-runner 调用仍可使用 `set_seed` 的全局流。中间 prefill 和历史重算不采样，不推进请求输出序号。
+runner 调用使用固定种子 0 的独立流（runner 持有偏移）。中间 prefill 和历史重算不采样，不推进请求输出序号。
 
 HAL 当前只支持整批共享 RNG，且行号属于随机流。因此 forward、LM head 和 softmax 保持
 batch 执行，随机采样逐请求发射一行 kernel，在同一 stream 上统一拷回结果。固定 logits、
@@ -433,7 +433,7 @@ segment 之间通过这一层 `Frame` 的命名张量表（`Frame::put` / `take`
 - **输入打包**：一步里随 step 变化的设备侧数据（token id、position、cache slot、attention 的 indptr / block table、state slot）打成一个 `i32` buffer（`runner/step_meta.rs`），一次 H2D。eager 按本步精确大小放进 frame；graph 按 bucket 大小放进地址固定的 buffer。
 - **kernel 从设备读索引**：embedding 用 `Executor::embedding`（ids 在设备上），KV 写入用 `Executor::paged_kv_append`（slots 在设备上），不再有按 host 已知地址循环的 `copy_d2d`。
 - **attention plan**：graph 模式用 `PagedGraphMode { uniform_q_len: 1 }`，plan 只取决于 batch 形状；每次重放前在图外就地重新 plan（同一块 workspace）。
-- **bucket 与 padding**：batch 向上取到最近的 bucket（1、2、4、…），多出的行是单 token 的 padding 序列：K/V 写一个预留 page，state slot 为 `PAD_STATE_SLOT`（不读写状态）。预留 page 由 `KvBinding::reserve_padding` 取得，调用方持有 table。
+- **bucket 与 padding**：batch 向上取到最近的 bucket（1、2、4、…），多出的行是单 token 的 padding 序列：K/V 写一个预留 page，state slot 为 `PAD_STATE_SLOT`（不读写状态）。预留 page 由 runner 构造时从 KV 池取得（`KvBinding::reserve_padding`），table 由 runner 持有；engine 只需在 KV 预算里留出 `ModelRunner::padding_pages()`。
 - **哪些步走 graph**：每个序列在已有上下文上追加 1 个 token、至少一个序列要采样、batch 不超过最大 bucket。采样序列可以不是全部，也可以要 logprobs（尾部和 eager 走同一个 `sample`）。prefill、混合 batch、tensor parallel 都走 eager。
 - **图的边界**：图覆盖 `Model::forward_with`，输入是 embedding 写入 `hidden` 的结果，输出是回写到 `hidden` 的最后一层输出，`hidden` 的地址由 arena 的确定性分配固定。embedding、final norm、lm head、cast 与采样都在重放前后由 runner 逐步 launch，采样与 eager 是同一个 `sample`（head 只算本步真实的采样行，不含 padding 行）。
 - **arena 容量**：重放前没有 sizing 遍，而尾部（采样的 `[行数, 词表]` F32 概率与组合 kernel 的中间矩阵、采样 kernel 的小状态 workspace、logprobs 的 pinned 暂存）和 graph-stable 的层栈（decode 下第二条 stream 的 GEMM scratch 等）的分配都不同于 eager。所以 arena 在 `ModelRunner::new` 里按 `StepLimits`（`max_tokens`、`max_seqs`、`max_context`）一次量好：eager 方面对几个合成的最坏步（单序列长 prefill、`max_seqs` 个 decode、两者混合、全部序列各带长 chunk）、graph 方面对最大 bucket 的 graph 步，尾部都按"每行都采样、都要 logprobs"的贪心、温度、混合三种参数各量一遍，取最大值。attention plan 的 scratch 不随 batch 大小单调（最大的 batch 不拆分 KV、float scratch 为 0，几个短请求配很长的上下文反而最大），所以单独按形状网格扫描并并上 graph 模式小 batch 的上界，每个合成步里把它自己的 plan 换成这个上界的 2 倍；所有 workspace（GEMM、MoE 的 permute 与分组 GEMM、GDN prefill、采样、attention plan）都经 `Frame::workspace` / `pinned_workspace` 申请，这是唯一的入口：sizing 用的 counting arena 对每个 workspace 按 `WORKSPACE_FACTOR`（2）倍计费，真实 arena 按实际大小分配，所以新增算子只要走这个入口就自动有余量，不用逐个算子去看；激活与 staging 按实际大小计，不加余量。采样的大头不在 workspace 里：贪心抽样的 top-k 掩码 logits 与 softmax 概率两张 `[行数, 词表]` F32 矩阵（默认 `max_num_seqs` 为 1024、词表 248320 时各约 970 MiB）是 HAL 的 tensor 操作数（`SamplingTemps`），按 tensor 精确计，不乘余量；workspace 只剩 radix 直方图这类每行约 3 KiB 的 kernel 状态。（debug 构建里用 `Frame::tensor` 申请 `U8` 会直接报错，防止绕过这个入口。）之后任何一步都不再 sizing，arena 也不再增长，图的地址因而始终有效；超出 `StepLimits` 的步在 `execute` 入口被拒绝。
@@ -578,7 +578,7 @@ pub struct StepTrace {
 
 - [`src/runner/mod.rs`](../src/runner/mod.rs)：`ModelRunner`、`StepBatch`、sizing/real forward 和当前同步语义。
 - [`src/runner/kv_binding.rs`](../src/runner/kv_binding.rs)：layer 到 append/rolling pool 的 operand 绑定。
-- [`src/runner/post_process.rs`](../src/runner/post_process.rs)：final norm、`lm_head`、logits 转 F32 与逐行选 token（`GreedySampler`、`TemperedSampler`）、logprobs，以及 `SamplingParams` 等采样接口类型。
+- [`src/runner/sampler.rs`](../src/runner/sampler.rs)：`Sampler`：final norm、`lm_head`、logits 转 F32 与逐行选 token（`GreedySampler`、`TemperedSampler`）、logprobs、独立 RNG 偏移，以及 `SamplingParams` 等采样接口类型。
 - [`src/kv_cache/kv_cache_manager.rs`](../src/kv_cache/kv_cache_manager.rs)：page table、reserve、release 和 reclaim。
 - [`src/nn/kv_meta.rs`](../src/nn/kv_meta.rs)：paged attention metadata。
 - [`src/nn/prefill_plan.rs`](../src/nn/prefill_plan.rs)：attention prefill plan。

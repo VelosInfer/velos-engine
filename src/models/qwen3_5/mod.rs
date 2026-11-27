@@ -13,7 +13,7 @@ pub use weights::Qwen35Weights;
 use crate::config::{qwen3_5, ConfigResult, Json, ModelConfig};
 use crate::models::family::ModelFamily;
 use crate::nn::Model;
-use crate::weights::components::Placement;
+use crate::nn::Placement;
 use crate::weights::{check_weights_meta, Checkpoint, TensorMeta, WeightLookup, WeightResult, WeightStore};
 
 /// A parsed Qwen3.5 checkpoint config: the common part family-agnostic code

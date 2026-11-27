@@ -463,7 +463,7 @@ impl Qwen3GatedDeltaNet<'_> {
         );
 
         let out = if ctx.spec.tp > 1 {
-            all_reduce(ctx.exec, ctx.comm.expect("tp>1 requires a communicator in Ctx"), out)?
+            all_reduce(ctx.exec, ctx.groups.tp.expect("tp>1 requires a TP communicator in Ctx"), out)?
         } else {
             out
         };
@@ -710,7 +710,7 @@ mod tests {
             let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
             {
                 let frame = counting.frame();
-                let cx = Ctx { exec: &exec, aux: None, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+                let cx = Ctx { exec: &exec, aux: None, spec, groups: crate::nn::GroupRefs { tp: comm.as_deref() }, capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing of the GDN layer");
             }
             (counting.high_water(), counting.pinned_high_water())
@@ -722,7 +722,7 @@ mod tests {
         let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
         {
             let frame = arena.frame();
-            let cx = Ctx { exec: &exec, aux: None, spec, comm: comm.as_deref(), capabilities: ctx.capabilities() };
+            let cx = Ctx { exec: &exec, aux: None, spec, groups: crate::nn::GroupRefs { tp: comm.as_deref() }, capabilities: ctx.capabilities() };
             forward(&frame, &cx).expect("GDN layer runs end-to-end");
         }
         assert_eq!(arena.high_water(), bytes, "[rank {rank}] the real run's peak matches the dry run");
@@ -1113,7 +1113,7 @@ mod tests {
             let (bytes, pinned) = {
                 let counting = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
                 let frame = counting.frame();
-                let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: ctx.capabilities() };
+                let cx = Ctx { exec: &exec, aux: None, spec, groups: crate::nn::GroupRefs::default(), capabilities: ctx.capabilities() };
                 forward(&frame, &cx).expect("dry-run sizing");
                 drop(frame);
                 (counting.high_water(), counting.pinned_high_water())
@@ -1121,7 +1121,7 @@ mod tests {
             exec.set_sizing(false);
             let arena = DeviceArena::with_pinned(ctx.clone(), bytes, pinned).unwrap();
             let frame = arena.frame();
-            let cx = Ctx { exec: &exec, aux: None, spec, comm: None, capabilities: ctx.capabilities() };
+            let cx = Ctx { exec: &exec, aux: None, spec, groups: crate::nn::GroupRefs::default(), capabilities: ctx.capabilities() };
             got.extend(forward(&frame, &cx).expect("GDN layer runs").expect("real pass downloads"));
         }
         {

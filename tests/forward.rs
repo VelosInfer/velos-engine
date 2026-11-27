@@ -36,11 +36,11 @@ use common::{Rng, bf16, download, linear_config, real_checkpoint_dir, upload};
 use velos_infer::config::{DecoderConfig, LayerKind};
 use velos_infer::models::{ModelFamily, family_from_file};
 use velos_infer::nn::blocks::GatedDeltaNetConfig;
-use velos_infer::nn::{Ctx, ForwardBatch, LinearAttnInputs, LinearLayerState, Model, ParallelSpec};
+use velos_infer::nn::{Ctx, ForwardBatch, GroupRefs, LinearAttnInputs, LinearLayerState, Model, ParallelSpec};
 use velos_infer::tensor_mem::{DeviceArena, Frame};
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::Checkpoint;
-use velos_infer::weights::components::Placement;
+use velos_infer::nn::Placement;
 use velos_infer::weights::store_random;
 
 /// Tokens in the batch.
@@ -307,7 +307,7 @@ fn forward(
     positions: TensorRef<'_>,
     input: Option<&[u8]>,
 ) -> Result<Vec<f32>> {
-    let cx = Ctx { exec, aux: None, spec: r.at.spec, comm: r.comm.as_deref(), capabilities: r.ctx.capabilities() };
+    let cx = Ctx { exec, aux: None, spec: r.at.spec, groups: GroupRefs { tp: r.comm.as_deref() }, capabilities: r.ctx.capabilities() };
 
     let hidden = frame.tensor(DType::Bf16, &[T, d.hidden]);
     if let Some(bytes) = input {
