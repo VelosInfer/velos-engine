@@ -107,6 +107,11 @@ pub struct EngineConfig {
     /// GDN prefix checkpoint slots in addition to active states. `None` uses
     /// `max_num_seqs`; `Some(0)` disables state snapshots but keeps Append dedup.
     pub prefix_state_slots: Option<usize>,
+    /// Tokens between a request's GDN state snapshots in the prefix index. This is
+    /// also the rolling state's `checkpoint_gap`; a larger value spares decoding
+    /// requests a state copy at the price of coarser resume points. The default is
+    /// 512 tokens (rounded up to the KV segment alignment).
+    pub prefix_state_interval: usize,
     /// Replay recorded CUDA graphs for decode steps instead of launching each
     /// kernel (see [`crate::runner::GraphConfig`]). Off by default; everything
     /// else about serving is the same either way. Applies to single-rank runs on a
@@ -128,6 +133,7 @@ impl EngineConfig {
             gpu_memory_utilization: 0.9,
             kv_premap_fraction: 0.02,
             prefix_state_slots: None,
+            prefix_state_interval: 512,
             decode_graphs: false,
         }
     }
@@ -320,7 +326,7 @@ fn serve(
     };
     // The KV pools reserve address space only. What they may map is settled below,
     // once everything that is allocated up front is in place.
-    let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, c, linear, cfg.spec, act, sizing))?;
+    let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, c, linear, cfg.spec, act, sizing, cfg.prefix_state_interval))?;
     let align = manager.segment_alignment();
     meet.agree(if cfg.max_num_batched_tokens < align {
         Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)))
@@ -384,9 +390,12 @@ fn serve(
         decode_tokens: cfg.max_num_batched_tokens,
         max_requests: cfg.max_num_seqs,
     };
+    let kv = KvContext::new(manager, page_limits, sizing.seqs, sizing.snapshots)
+        .with_max_context(max_model_len)
+        .with_state_interval(cfg.prefix_state_interval);
     let core = SchedulerCore::new(
         SchedulerConfig::default(),
-        Box::new(KvContext::new(manager, page_limits, sizing.seqs, sizing.snapshots).with_max_context(max_model_len)),
+        Box::new(kv),
         Box::new(TpRunner::new(runner, peers)),
         Box::new(FcfsPolicy::new(budget)),
     );

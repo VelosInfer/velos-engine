@@ -133,9 +133,20 @@ pub struct KvContext {
     /// The longest context one request may have.
     max_context: usize,
     entries: HashMap<u64, KvPageTable>,
+    /// Per request, the whole-segment frontier (a multiple of `alignment`) its prefix
+    /// was last published at. A step that has not crossed another segment boundary has
+    /// nothing new for the index, so [`ContextCache::cache_computed`] returns at once:
+    /// walking the prefix tree for every sequence of every decode step costs more than
+    /// the rest of the host side of a step.
+    published: HashMap<u64, usize>,
     poisoned: bool,
     prefixes: PrefixCache,
     alignment: usize,
+    /// The token spacing of rolling-state snapshots: a request's state is copied into
+    /// the prefix index only at a multiple of this (always of `alignment`). Each copy
+    /// is a whole state page, so a spacing as fine as `alignment` costs a
+    /// request a copy every `alignment` decoded tokens.
+    state_interval: usize,
     has_state: bool,
     max_active_requests: usize,
     max_snapshot_slots: usize,
@@ -152,9 +163,11 @@ impl KvContext {
             held,
             max_context: usize::MAX,
             entries: HashMap::new(),
+            published: HashMap::new(),
             poisoned: false,
             prefixes: PrefixCache::new(alignment),
             alignment,
+            state_interval: alignment,
             has_state,
             max_active_requests,
             max_snapshot_slots,
@@ -169,10 +182,20 @@ impl KvContext {
         self
     }
 
+    /// Copy a request's rolling state into the prefix index only every `tokens`
+    /// tokens (rounded up to a multiple of the segment alignment, which is also the
+    /// default). A coarser spacing leaves fewer places for a later request to resume
+    /// from, and spares the running ones a state copy at every segment boundary.
+    pub fn with_state_interval(mut self, tokens: usize) -> Self {
+        self.state_interval = tokens.max(1).div_ceil(self.alignment) * self.alignment;
+        self
+    }
+
     fn drop_entry(&mut self, key: u64) {
         if self.poisoned {
             return;
         }
+        self.published.remove(&key);
         if let Some(mut table) = self.entries.remove(&key) {
             self.manager.release_tokens_page(&mut table);
         }
@@ -298,7 +321,7 @@ impl KvContext {
         // Dedup is unconditional, including when no state snapshot can fit.
         // It may also release duplicate pages before a state-copy allocation.
         self.prefixes.save_tokens(&mut self.manager, namespace, tokens, table, false)?;
-        if !self.has_state || self.max_snapshot_slots == 0 || table.tokens() == 0 || table.tokens() % self.alignment != 0 {
+        if !self.has_state || self.max_snapshot_slots == 0 || table.tokens() == 0 || table.tokens() % self.state_interval != 0 {
             return Ok(());
         }
         let hit = self.prefixes.find_prefix(&self.manager, namespace, tokens, table.tokens());
@@ -414,6 +437,10 @@ impl ContextCache for KvContext {
     }
 
     fn cache_computed(&mut self, key: u64, namespace: &str, tokens: &[u32], computed: usize) -> CacheResult<()> {
+        let frontier = computed / self.alignment * self.alignment;
+        if self.published.get(&key) == Some(&frontier) && self.entries.get(&key).is_some_and(|t| t.tokens() == computed) && computed <= tokens.len() {
+            return Ok(());
+        }
         let mut table = self.entries.remove(&key).ok_or_else(|| format!("request {key}: missing computed cache table"))?;
         let before = self.append_pages();
         let result = if computed != table.tokens() || computed > tokens.len() {
@@ -423,6 +450,9 @@ impl ContextCache for KvContext {
         };
         if result.as_ref().err().is_some_and(|e| matches!(e.downcast_ref::<KernelError>(), Some(KernelError::DeviceLost { .. }))) {
             self.poisoned = true;
+        }
+        if result.is_ok() {
+            self.published.insert(key, frontier);
         }
         self.entries.insert(key, table);
         tracing::debug!(key, computed, append_pages_before = before, append_pages_after = self.append_pages(), "kv cache committed");
@@ -450,6 +480,7 @@ impl KvContext {
         for (_, mut table) in self.entries.drain() {
             self.manager.release_tokens_page(&mut table);
         }
+        self.published.clear();
         self.prefixes.release_all(&mut self.manager);
     }
 }
@@ -583,6 +614,47 @@ mod tests {
         cache.release(2).unwrap();
         cache.release(2).unwrap();
         assert!(cache.manager.pools().iter().all(|p| p.allocated() == 0));
+    }
+
+    /// A request that grows a token per step, as in decode, publishes a whole segment
+    /// when it completes one and nothing in between; a later request reuses all of
+    /// it, and a released request is published afresh if its key comes back.
+    #[test]
+    fn a_token_at_a_time_publishes_each_whole_segment() {
+        let mut cache = cache(2, 4, 16);
+        let tokens: Vec<_> = (0..64).collect();
+        for end in 1..=40 {
+            commit(&mut cache, 1, &tokens, end);
+        }
+        let nodes = cache.prefixes.num_nodes();
+        assert!(nodes > 0);
+        for end in 41..=47 {
+            commit(&mut cache, 1, &tokens, end);
+            assert_eq!(cache.prefixes.num_nodes(), nodes, "end {end} is inside a segment");
+        }
+        commit(&mut cache, 1, &tokens, 48);
+        assert!(cache.prefixes.num_nodes() > nodes);
+        cache.release(1).unwrap();
+        assert_eq!(cache.lookup(2, NS, &tokens, 63).tokens, 48);
+        // The key returns with a fresh table: its first step publishes again.
+        let before = cache.prefixes.num_nodes();
+        let other: Vec<_> = (100..164).collect();
+        commit(&mut cache, 1, &other, 16);
+        assert!(cache.prefixes.num_nodes() > before);
+    }
+
+    /// With a coarser state interval only its multiples get a snapshot; the pages are
+    /// published at every segment all the same.
+    #[test]
+    fn state_snapshots_follow_the_interval() {
+        let mut cache = cache(2, 4, 16).with_state_interval(40); // rounds up to 48
+        let tokens: Vec<_> = (0..96).collect();
+        for end in [16, 32, 48, 64, 80] {
+            commit(&mut cache, 1, &tokens, end);
+        }
+        assert_eq!(cache.manager.pools()[1].allocated(), 2); // the active state and the one at 48
+        cache.release(1).unwrap();
+        assert_eq!(cache.lookup(2, NS, &tokens, 95).tokens, 48);
     }
 
     #[test]

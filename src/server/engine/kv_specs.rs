@@ -66,10 +66,12 @@ pub(crate) fn build(
     spec: ParallelSpec,
     act: DType,
     sizing: KvSizing,
+    state_interval: usize,
 ) -> EngineResult<(KvCacheManager, Vec<usize>)> {
     let count = |kind| cfg.layers.iter().filter(|&&k| k == kind).count();
     let d = &cfg.decoder;
     let page_size = d.page_size as usize;
+    let checkpoint_gap = state_interval.max(1).div_ceil(page_size.max(1)) * page_size.max(1);
     let mut specs: Vec<(Arc<dyn CacheSpec>, usize)> = Vec::new();
     let attn = count(LayerKind::FullAttention);
     if attn > 0 {
@@ -91,7 +93,7 @@ pub(crate) fn build(
             .checked_add(sizing.snapshots)
             .and_then(|n| n.checked_add(sizing.held))
             .ok_or_else(|| EngineError("state cache size overflow".into()))?;
-        specs.push((Arc::new(RollingCacheSpec::new(1, 1, lin_layers, parts, page_size)), slots));
+        specs.push((Arc::new(RollingCacheSpec::new(1, 1, lin_layers, parts, checkpoint_gap)), slots));
     }
     let limits = specs.iter().map(|&(_, pages)| pages.max(1)).collect();
     let pools = specs

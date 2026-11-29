@@ -3,12 +3,13 @@
 //! A [`Sampler`] owns this rank's end of a step. The model's
 //! [`PostProcess`](crate::nn::PostProcess) (final norm and `lm_head`) projects the
 //! **last** row of every sequence that asked for a sample to logits
-//! ([`Sampler::logits`]). They are widened to F32 on the device (`cast`), and
-//! [`Sampler::pick_tokens`] chooses one token per row: a sequence at
-//! temperature `0` takes a top-k = 1 draw over the logits (a tie at the maximum is
-//! drawn at random) in a [`GreedySampler`]; the others are tempered by a device
-//! softmax and drawn by the backend's sampling kernel (FlashInfer on CUDA) under
-//! their top-k/top-p cut, in a [`TemperedSampler`]. Only the drawn ids come back.
+//! ([`Sampler::logits`]). [`Sampler::pick_tokens`] chooses one token per row: a
+//! sequence at temperature `0` takes the argmax of its logits (the lowest index
+//! among equal maxima) in a [`GreedySampler`], which reads them in the
+//! projection's dtype; the others are widened to F32 (`cast`), tempered by a
+//! device softmax and drawn by the backend's sampling kernel (FlashInfer on CUDA)
+//! under their top-k/top-p cut, in a [`TemperedSampler`]. A step with no tempered
+//! row never makes the F32 copy. Only the drawn ids come back.
 //!
 //! A request can supply [`SequenceRng`] so batching, reordering and history replay
 //! do not change its random stream. A row without an explicit request RNG draws
@@ -27,11 +28,11 @@ use hal_api::element::{Element, bf16, f16};
 use hal_api::error::{KernelError, Result};
 use hal_api::memory::Workspace;
 use hal_api::ops::sampling::{
-    FilterApplyOrder, SamplingArgs, SamplingFilter, SamplingInput, SamplingOp, SamplingParam, SamplingRng,
+    ArgmaxArgs, FilterApplyOrder, SamplingArgs, SamplingFilter, SamplingInput, SamplingOp, SamplingParam, SamplingRng,
     SamplingTemps, SamplingTransform, SamplingTransformArgs,
 };
 use hal_api::shape::Shape;
-use hal_api::tensor::{TensorMut, TensorRef};
+use hal_api::tensor::TensorRef;
 use hal_api::ops::collective::Communicator;
 use hal_api::Executor;
 
@@ -183,32 +184,26 @@ impl<'w> Sampler<'w> {
         Ok(Logits { tensor: logits, local, _zeros: zeros })
     }
 
-    /// The logits as row-major `[rows, vocab]` F32 written to `wide`, the
-    /// layout the sampling kernels read. The TP gather is `[tp, rows, local]`,
-    /// so each rank's slice is interleaved back into its row first.
-    fn f32_logits(&self, exec: &Executor, frame: &Frame<'_>, logits: &Logits<'_>, rows: usize, wide: TensorMut<'_>) -> Result<()> {
+    /// The logits as row-major `[rows, vocab]`, in the projection's dtype. The TP
+    /// gather is `[tp, rows, local]`, so each rank's slice is interleaved back into
+    /// its row first; without TP the projection already has that layout.
+    fn flat_logits<'f>(&self, exec: &Executor, frame: &'f Frame<'_>, logits: &Logits<'f>, rows: usize) -> Result<FlatLogits<'f>> {
         let tp = self.tp;
         let (local, vocab) = (logits.local, tp * logits.local);
-        let repacked;
-        let src = if tp > 1 {
+        let repacked = if tp > 1 {
             let view = logits.tensor.as_ref().as_strided(&[rows, tp, local], &[local as isize, (rows * local) as isize, 1]);
-            repacked = contiguous(exec, frame, view)?;
-            // The `[rows, tp, local]` bytes are `[rows, vocab]` row-major.
-            let mut flat = repacked.as_ref();
-            flat.desc.shape = Shape { rank: 2, dims: [rows, vocab, 0, 0, 0, 0, 0, 0] };
-            flat
+            Some(contiguous(exec, frame, view)?)
         } else {
-            logits.tensor.as_ref()
+            None
         };
-        exec.cast(wide, src)?;
-        Ok(())
+        Ok(FlatLogits { repacked, rows, vocab })
     }
 
     /// One token per row of `rows` as `params` (parallel to `rows`) says.
     ///
     /// The final norm and `lm_head` over `rows` of `h`, widened to F32 on the
-    /// device, then [`pick_tokens`](Self::pick_tokens) chooses the tokens. A graph
-    /// step runs this after its replay, like an eager one.
+    /// device only when a row is tempered, then [`pick_tokens`](Self::pick_tokens)
+    /// chooses the tokens. A graph step runs this after its replay, like an eager one.
     pub(super) fn sample<'f>(
         &self,
         frame: &'f Frame<'_>,
@@ -225,28 +220,40 @@ impl<'w> Sampler<'w> {
             });
         }
         let vocab = self.vocab;
-        let mut wide = frame.tensor(DType::F32, &[rows.len(), vocab]);
         let logits = self.logits(frame, cx, h, rows)?;
         let projected = self.tp * logits.local;
         if projected != vocab {
             return Err(invalid("Sampler::sample", format!("the lm_head projects over {projected} ids, the embedding table has {vocab}")));
         }
-        self.f32_logits(cx.exec, frame, &logits, rows.len(), wide.as_mut())?;
-        self.pick_tokens(cx.exec, frame, wide.as_ref(), params, Some(&logits))
+        let flat = self.flat_logits(cx.exec, frame, &logits, rows.len())?;
+        let flat = flat.as_ref(&logits);
+        // Only tempered rows draw from F32; a step of greedy rows takes the argmax of
+        // the logits as the projection left them, with no `[rows, vocab]` copy.
+        let wide = if params.iter().any(|p| !p.is_greedy()) {
+            let mut wide = frame.tensor(DType::F32, &[rows.len(), vocab]);
+            cx.exec.cast(wide.as_mut(), flat)?;
+            Some(wide)
+        } else {
+            None
+        };
+        self.pick_tokens(cx.exec, frame, flat, wide.as_ref().map(|w| w.as_ref()), params, Some(&logits))
     }
 
-    /// Picks one token per row of `wide` (`[params.len(), vocab]` F32 logits).
+    /// Picks one token per row of `flat` (`[params.len(), vocab]` logits in the
+    /// projection's dtype) as `params` says; `wide` is the same logits in F32, and
+    /// is needed only when a row is tempered.
     ///
     /// Rows drawn at a temperature get a tempered softmax and the backend's
-    /// sampling kernel ([`TemperedSampler`]); greedy rows take one top-k = 1 draw
-    /// over the logits ([`GreedySampler`]), which picks among tied maxima at
-    /// random. The raw logits are copied to the host only for rows that ask for
+    /// sampling kernel ([`TemperedSampler`]); greedy rows take the argmax of the
+    /// logits ([`GreedySampler`]), the lowest index among tied maxima. The raw
+    /// logits are copied to the host only for rows that ask for
     /// logprobs, which needs `logits`.
     fn pick_tokens(
         &self,
         exec: &Executor,
         frame: &Frame<'_>,
-        wide: TensorRef<'_>,
+        flat: TensorRef<'_>,
+        wide: Option<TensorRef<'_>>,
         params: &[SamplingParams],
         logits: Option<&Logits<'_>>,
     ) -> Result<Vec<SampleOutput>> {
@@ -277,7 +284,7 @@ impl<'w> Sampler<'w> {
             exec.copy_d2h(pin.workspace(), l.tensor.ptr(), *bytes)?;
         }
         if let Some(greedy) = &mut greedy {
-            greedy.launch(exec, wide, STANDALONE_SEED, self.rng_offset)?;
+            greedy.launch(exec, flat)?;
         }
         // Every copy and draw is enqueued on one stream, so the synchronize
         // inside `run` completes them all. Under sizing nothing was enqueued
@@ -285,6 +292,7 @@ impl<'w> Sampler<'w> {
         let mut tokens = vec![0u32; n];
         match tempered {
             Some(sampler) => {
+                let wide = wide.ok_or_else(|| invalid("Sampler::sample", "tempered rows need the F32 logits".into()))?;
                 if let Some(ids) = sampler.run(exec, wide, STANDALONE_SEED, self.rng_offset)? {
                     for (&r, id) in tempered_rows.iter().zip(ids) {
                         tokens[r] = id;
@@ -323,6 +331,30 @@ struct Logits<'f> {
     local: usize,
     /// The zero-filled gather buffer's staging, kept until the stream drains.
     _zeros: Option<Staging<'f>>,
+}
+
+/// The sampled rows' logits as row-major `[rows, vocab]`, in the projection's dtype.
+struct FlatLogits<'f> {
+    /// Under TP the gather's `[tp, rows, local]` slices interleaved back into rows;
+    /// without TP `None`, as the projection already has this layout.
+    repacked: Option<Tensor<'f>>,
+    rows: usize,
+    vocab: usize,
+}
+
+impl<'f> FlatLogits<'f> {
+    /// The `[rows, vocab]` view; `logits` is the projection it was made from.
+    fn as_ref<'a>(&'a self, logits: &'a Logits<'f>) -> TensorRef<'a> {
+        match &self.repacked {
+            Some(t) => {
+                // The `[rows, tp, local]` bytes are `[rows, vocab]` row-major.
+                let mut flat = t.as_ref();
+                flat.desc.shape = Shape { rank: 2, dims: [self.rows, self.vocab, 0, 0, 0, 0, 0, 0] };
+                flat
+            }
+            None => logits.tensor.as_ref(),
+        }
+    }
 }
 
 /// Zeroes `t`'s leading `bytes` through a pinned buffer, returned so the caller
@@ -566,39 +598,23 @@ impl<'f> TemperedSampler<'f> {
     }
 }
 
-/// Device operands for one step's greedy rows: a single top-k = 1 draw over
-/// the F32 logits, the rows picked by index. Top-k keeps every tie at the
-/// maximum, so rows with tied maxima draw among them.
+/// Device operands for one step's greedy rows: the argmax of their logits, read
+/// in the projection's dtype, the rows picked by index. Ties resolve to the lowest
+/// token id, so a greedy row never depends on a random stream.
 struct GreedySampler<'f> {
-    /// `[rows]` I32 logits-row index of each greedy row.
-    rows: Tensor<'f>,
-    /// `[rows]` I32 drawn ids.
+    /// `[rows]` I32 logits-row index of each greedy row; `None` when the greedy
+    /// rows are all of them, in order.
+    rows: Option<Tensor<'f>>,
+    /// `[rows]` I32 chosen ids.
     tokens: Tensor<'f>,
-    /// `[rows]` Bool sampling status.
+    /// `[rows]` Bool: the row's maximum is finite.
     valid: Tensor<'f>,
-    /// The `[total, vocab]` F32 matrices the kernel's stages hand to one another
-    /// (the logits masked to the top k, then their probabilities): the bulk of
-    /// what a draw needs, allocated as the tensors they are and counted exactly.
-    temps: Vec<Tensor<'f>>,
-    /// The kernel's own small state (radix histograms).
-    ws: Tensor<'f>,
-    ws_bytes: usize,
     vocab: usize,
     /// Staging for `rows`, alive until the step synchronizes.
-    _rows_pin: Staging<'f>,
+    _rows_pin: Option<Staging<'f>>,
     id_pin: Staging<'f>,
     ok_pin: Staging<'f>,
 }
-
-/// The filter of a greedy draw: top-k = 1, top-p off.
-fn greedy_filter() -> SamplingFilter<'static> {
-    SamplingFilter::TopKTopP {
-        top_k: SamplingParam::Scalar(1),
-        top_p: SamplingParam::Scalar(1.0),
-        order: FilterApplyOrder::TopKFirst,
-    }
-}
-
 /// The first two of `temps` as a launch's intermediate matrices.
 fn sampling_temps<'a>(temps: &'a mut [Tensor<'_>]) -> SamplingTemps<'a> {
     let mut matrices = temps.iter_mut().map(|t| t.as_mut());
@@ -606,20 +622,23 @@ fn sampling_temps<'a>(temps: &'a mut [Tensor<'_>]) -> SamplingTemps<'a> {
 }
 
 impl<'f> GreedySampler<'f> {
-    /// Operands for drawing `rows` (indices into `total` logits rows).
+    /// Operands for choosing among `rows` (indices into `total` logits rows). When
+    /// they are all of the rows, in order, sample `i` reads row `i` and no index
+    /// is staged.
     fn new(frame: &'f Frame<'_>, exec: &Executor, rows: &[usize], total: usize, vocab: usize) -> Result<Self> {
         let m = rows.len();
-        let ws_bytes = exec.sampling_workspace_size(SamplingOp::TopKTopPSamplingFromLogits, total, vocab)?;
-        let temps = SamplingTemps::needed(SamplingInput::Logits, &greedy_filter())?;
-        let index: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
-        let (rows, rows_pin) = stage(frame, exec, DType::I32, &index)?;
+        let in_order = m == total && rows.iter().enumerate().all(|(i, &r)| i == r);
+        let (index, rows_pin) = if in_order {
+            (None, None)
+        } else {
+            let index: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+            let (index, pin) = stage(frame, exec, DType::I32, &index)?;
+            (Some(index), Some(pin))
+        };
         Ok(Self {
-            rows,
+            rows: index,
             tokens: frame.tensor(DType::I32, &[m]),
             valid: frame.tensor(DType::Bool, &[m]),
-            temps: (0..temps).map(|_| frame.tensor(DType::F32, &[total, vocab])).collect(),
-            ws: frame.workspace(ws_bytes),
-            ws_bytes,
             vocab,
             _rows_pin: rows_pin,
             id_pin: frame.pinned_scratch(m * 4),
@@ -627,24 +646,16 @@ impl<'f> GreedySampler<'f> {
         })
     }
 
-    /// Enqueue the draw over `logits` (`[total, vocab]` F32) and the readback
-    /// of its ids; [`GreedySampler::ids`] reads them after the stream synchronizes.
-    fn launch(&mut self, exec: &Executor, logits: TensorRef<'_>, seed: u64, offset: u64) -> Result<()> {
+    /// Enqueue the argmax over `logits` (`[total, vocab]`, any float dtype) and the
+    /// readback of its ids; [`GreedySampler::ids`] reads them after the stream synchronizes.
+    fn launch(&mut self, exec: &Executor, logits: TensorRef<'_>) -> Result<()> {
         let m = self.tokens.desc().shape.dims[0];
-        exec.sample(
-            SamplingArgs {
-                out: self.tokens.as_mut(),
-                valid: self.valid.as_mut(),
-                input: logits,
-                source: SamplingInput::Logits,
-                filter: greedy_filter(),
-                indices: Some(self.rows.as_ref()),
-                temps: sampling_temps(&mut self.temps),
-                rng: SamplingRng { seed: SamplingParam::Scalar(seed), offset: SamplingParam::Scalar(offset) },
-                deterministic: true,
-            },
-            Workspace { ptr: self.ws.ptr(), size: self.ws_bytes, lifetime: PhantomData },
-        )?;
+        exec.argmax(ArgmaxArgs {
+            out: self.tokens.as_mut(),
+            valid: self.valid.as_mut(),
+            input: logits,
+            indices: self.rows.as_ref().map(|t| t.as_ref()),
+        })?;
         exec.copy_d2h(self.id_pin.workspace(), self.tokens.ptr(), m * 4)?;
         exec.copy_d2h(self.ok_pin.workspace(), self.valid.ptr(), m)
     }
@@ -777,7 +788,7 @@ unsafe fn widen(dtype: DType, p: *const u8, n: usize) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GreedySampler, SamplingOp, SamplingParams, SequenceRng, TemperedSampler, cuts, tempered_op, knobs, token_logprobs,
+        DType, GreedySampler, SamplingOp, SamplingParams, SequenceRng, TemperedSampler, cuts, tempered_op, knobs, token_logprobs,
     };
 
     #[test]
@@ -952,10 +963,46 @@ mod tests {
         assert_eq!(seen.len(), 2, "both candidates are drawn over 48 seeds");
     }
 
-    /// The greedy draw's two `[rows, vocab]` matrices are tensors: sizing counts
-    /// each once. Only the kernel's small workspace is charged the factor.
+    /// Equal maxima resolve to the lowest token id, with the rows named by an index
+    /// and with all of them in order (no index staged).
     #[test]
-    fn greedy_sizing_counts_its_matrices_once() {
+    fn greedy_resolves_ties_to_the_lowest_id() {
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::device::OpGroup;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        if !ctx.capabilities().op_groups.contains(&OpGroup::Sampling) {
+            return;
+        }
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        let arena = DeviceArena::with_pinned(ctx.clone(), 64 * 1024, 64 * 1024).unwrap();
+        let stream = ctx.default_stream().clone();
+        // Row 0 peaks at 3 and 6, row 1 at 1 alone, row 2 at 0 and 7.
+        let logits = [
+            0.0, 0.5, 0.2, 2.0, 0.1, 0.0, 2.0, 1.0, //
+            0.0, 3.0, 0.2, 1.0, 0.1, 0.0, 2.0, 1.0, //
+            9.0, 0.5, 0.2, 2.0, 0.1, 0.0, 2.0, 9.0,
+        ];
+        let frame = arena.frame();
+        let input = frame.tensor(DType::F32, &[3, 8]);
+        crate::testutil::upload(&ctx, &*stream, input.ptr(), &logits);
+        let mut picked = GreedySampler::new(&frame, &exec, &[2, 0], 3, 8).unwrap();
+        picked.launch(&exec, input.as_ref()).unwrap();
+        exec.synchronize().unwrap();
+        assert_eq!(picked.ids(&exec).unwrap().unwrap(), [0, 3]);
+        let mut all = GreedySampler::new(&frame, &exec, &[0, 1, 2], 3, 8).unwrap();
+        all.launch(&exec, input.as_ref()).unwrap();
+        exec.synchronize().unwrap();
+        assert_eq!(all.ids(&exec).unwrap().unwrap(), [3, 1, 0]);
+    }
+
+    /// A greedy draw reads the logits as the projection left them: it holds no
+    /// `[rows, vocab]` matrix and no kernel workspace, only its row index, token and
+    /// status tensors, however large the vocabulary.
+    #[test]
+    fn greedy_draws_hold_no_matrices() {
         use crate::runner::sizing::WORKSPACE_FACTOR;
         use crate::tensor_mem::DeviceArena;
         use hal_api::device::OpGroup;
@@ -976,12 +1023,8 @@ mod tests {
         let frame = counting.frame();
         let (total, vocab) = (8, 1000);
         let _greedy = GreedySampler::new(&frame, &exec, &[0, 1, 2, 3], total, vocab).unwrap();
-        let ws = exec.sampling_workspace_size(SamplingOp::TopKTopPSamplingFromLogits, total, vocab).unwrap();
-        let matrices = 2 * total * vocab * 4;
-        // What is left over is the row index, token and status tensors, each
-        // rounded up to the arena's alignment.
-        let (low, high) = (matrices + WORKSPACE_FACTOR * ws, matrices + WORKSPACE_FACTOR * ws + 8192);
+        // The row index, token and status tensors, each rounded up to the arena's alignment.
         let used = counting.high_water();
-        assert!((low..=high).contains(&used), "{used} bytes counted, expected {low}..={high}");
+        assert!(used <= 8192, "{used} bytes counted for a greedy draw over {total} x {vocab} logits");
     }
 }

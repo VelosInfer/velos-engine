@@ -37,14 +37,60 @@
 ## 显存与采样
 
 - [ ] **P2 graph padding 行占着一个不读写的 state slot**：`reserve_padding` 通过 `allocate_tokens_page` 在所有池各取一页，state 池的那个 slot 用不到（padding 行用 `PAD_STATE_SLOT`），而一个 GDN state slot 是全部线性注意力层的状态，不小。做法：`KvCacheManager` 增加"只在 append 池取页"的接口，`reserve_padding` 只占 append 池；`KvSizing::held` 相应改成分池，state 池不再多留一个。验收：`decode_graphs_leave_the_whole_cache_to_the_requests` 仍通过，state 池上限少 1。
-- [ ] **P2 贪心采样再省显存**（需补 tie 测试并测 TPOT）
-  - 现状：贪心走 `TopKTopPSamplingFromLogits`，要两个 `[rows, vocab]` F32 矩阵（现在已作为 tensor 精确计量）。默认 1024 行、词表 248320 时，采样尾部约 4.27 GiB。
-  - 方案 1：改用 `TopKMaskLogits(k=1)` 加 `SamplingFromLogits`，只要一个矩阵，少一遍 softmax；这个矩阵还能和 `TemperedSampler` 的 `probs` 共用（同一条 stream 上先后使用）。估算 1024 行降到约 3.3 GiB（不共用）或 2.4 GiB（共用），256 行从 1.07 降到 0.83 或 0.59 GiB。代价：并列最大值的随机流会变。
-  - 方案 2：写专用 argmax kernel，零 workspace，预计更快（未测）。
-  - 方案 3：按行分块做 F32 转换和采样，让采样尾部显存和 `max_num_seqs` 解耦。只分块这两步，不分块 `lm_head` 的 GEMM，否则每块都要重读约 2 GB 权重。
-  - 注：以上数字按 `velos_sampling_workspace_size` 的公式算，没有实测。
+- [x] **P2 贪心采样再省显存**：走了方案 2。`SamplingOps::argmax`（CUDA 是 `velos_argmax`，一个 block 一行）直接读 `lm_head` 输出的 bf16 logits，取最大值的最低下标。全是贪心行的 step 不再做 F32 拷贝，也没有 `[rows, vocab]` 矩阵和 kernel workspace。方案 3（给 tempered 行分块）没做。
+  - 并列最大值现在取最低下标，不再随机。旧实现的随机流依赖行号：两个相同的贪心请求放进同一个 batch，输出会不同。真实解码里并列不少见，5 个 prompt 里有 3 个在 256 个 token 内碰到。
+  - 测试：`velos-kernel/tests/argmax.rs`（CPU 与 CUDA 逐位一致，含并列、`indices`、NaN、−inf 和 +inf 行、248320 宽的词表）；`sampler.rs` 里的 `greedy_resolves_ties_to_the_lowest_id` 和 `greedy_draws_hold_no_matrices`。
+  - TPOT（graph 模式，并发 1 / 64 / 128）：4.82 → 4.74、20.86 → 19.86、30.42 → 29.49 ms。
 - [ ] **P3 final norm 只算采样行**：`src/runner/post_process.rs` 的 `ModelRunner::logits` 现在先对整个 `h`（`[tokens, hidden]`）做 final norm，再把采样行拷出来过 `lm_head`。改成先把采样行拷成 `[采样行数, hidden]`，再对这几行做 norm。RMSNorm 逐行独立，结果不变；长 prefill 时省掉对所有 token 的 norm 计算，也省掉一块 `[tokens, hidden]` 的临时缓冲。验收：greedy 输出不变（model_runner、graph_decode、engine_core 通过）；`arena_limits` 通过，合成的单条长 prefill 形状的 arena 峰值不增反降。
 - [ ] **P3 核对各后端 `*_workspace_size` 对输入规模是否单调**（sizing 只量最大形状的前提）。已知 `sampling_softmax_bytes` 在 rows 大于 128 时变成 0，不单调，但被 radix 状态盖住，目前没有影响。
+
+## decode 延迟（对照 vLLM，Qwen3.5-35B-A3B，H20，graph 模式，每请求 TPOT）
+
+2026-11-28 的测量（128 token、不同 prompt，`--prefix-state-interval 1056`）：并发 1/2/4 比 vLLM 慢约 6% 到 8%，8 慢 4%，16 到 32 慢约 7%，48 到 128 慢 2% 到 3%；并发 3、5 到 7、12 反而快（padding 行不进 MoE 路由）。
+
+- [x] **graph bucket 加密**：2 的幂改成"到 8 为 2 的幂，之后 8 一档到 64，16 一档到 128，32 一档到 256"，并发 48、96 少补行（48：18.2 → 17.1 ms，96：26.3 → 23.3 ms）。graph buffer 530 MiB（原 234 MiB）。
+- [x] **`cache_computed` 跨过整段才发布**，并加 `--prefix-state-interval`（默认不变，每 16 token 一次 GDN 状态快照）。decode 时每个请求每 16 个 token 拷一次整页状态（61 MiB，host 约 0.28 ms，且在 GPU 空闲时同步等拷贝），并发 128 时均摊每步 2.3 ms。设成 1056（vLLM 对这个模型的块大小）后并发 64/128 从 20.0/29.3 降到 19.3/27.3 ms。默认值要不要改，是个产品取舍：后面请求能从哪些位置接着算会变粗。
+- [x] **PDL（`VELOS_PDL=1`，默认关）**：我们自己的 decode kernel 开头加 `pdl_wait()`（`griddepcontrol.wait`，普通启动时是空操作，`velos-kernel/.../common.cuh`），graph 捕获结束后把"kernel → 这些 kernel"的边改成 programmatic 边（`graph.rs` 的 `pdl` 模块），这些 kernel 在 wait 之后再 `launch_dependents`，让后面的 kernel 提前启动。并发 1/2/4/8 的 TPOT：4.73/5.44/6.48/8.20 → 4.40/5.10/6.13/7.91 ms（约 −7%、−6%、−5%、−4%），并发 ≥ 16 约 −2%；5 个 prompt 的输出不变。目的地含 FlashInfer 的 `RMSNormKernel`（它自己就会 wait）时并发 1/2 为 4.36/5.06。
+- [ ] **P2 PDL 扩到别的 kernel**：约 600 条边还是普通边，目的地是 cuBLAS 的 `nvjet_*`、FlashInfer 的 attention 和 rope、CUTLASS 的 grouped GEMM。只有确认它们开头会 wait 才能转（FlashInfer 的 norm 会，rope 的 `HeadParallelism` 和 attention 没有；cuBLAS 的 nvjet 我没能在库里查到）。每条转换的边约省 0.3 µs，估计再省 2% 到 4%。默认打开前还需要并发 > 1 的输出一致性测试跑久一点。
+- [ ] **P2 step 间 host 空闲**：并发 1 约 0.2 ms（`cuGraphLaunch` 约 0.13 ms 加 H2D），并发 64 约 1.1 ms，128 约 2.5 ms，主要是调度、`run_batch`、`cache_computed` 和 publish，全在 GPU 空闲时串行做。做法见 `docs/scheduler-design.md` 的 async 一节：下一步的 token 直接从设备上的采样结果读，host 晚一步拿结果。
+- [ ] **P2 `KvCachePool::preserve` 的状态快照拷贝**：每个 slice 一个 `copy_d2d`（约 60 个），再 `synchronize`，host 约 0.28 ms。可以合成一个批量拷贝 kernel，或者去掉同步（同一条 stream，但 `reclaim` 前要先排空）。
+- [ ] **P2 `causal_conv1d` 的 decode 版**：现在 decode 也走 prefill 的分块 kernel，并发 64 时 17.6 µs（vLLM 的 `_causal_conv1d_update` 6 µs），30 层共多约 0.35 ms；每线程 8 个通道、向量化读写应能追平。
+- [ ] **P2 MoE 胶水**：并发 1 到 4 的 permute、args、unpermute 比 vLLM 的 `fused_moe` 多约 8 µs 每层；并发 ≥ 8 时 slot 超过 32，走多 kernel 的 permute + gather，并发 32 时比 vLLM 多约 0.38 ms。做法：decode 专用 op（每个 (token, 专家) 一个 m=1 的 group，A 直接按 token 取，不排序不 gather）。
+- [ ] **P3 `gated_delta_decode_kernel`** 并发 ≥ 32 时比 vLLM 的 `fused_recurrent_gated_delta_rule_packed_decode` 慢 10% 到 16%（并发 32 多约 0.2 ms）。
+- [ ] **P3 小 kernel 融合**：residual add + RMSNorm、`l2_norm` ×2 + `rms_norm_gated`、full attention 的 q/k norm + rope + gate，每层各省一两个 kernel（并发 1 合计约 0.2 ms）。
+
+## 性能优化方向汇总（对照 vLLM，2026-11-28 讨论）
+
+**上限**：按每步读的权重字节算（bf16，专家按均匀路由，H20 实测约 3.67 TB/s），并发 1/2/4/8/16/32 的带宽下限约 1.6/2.2/3.3/5.3/8.6/13.3 ms，vLLM 分别是 4.38/5.02/6.10/7.88/10.35/13.74 ms。比 vLLM 快 30% 在并发 1 到 4 理论上可行（需要达到下限的 53% 到 77%），并发 8 要 95%，并发 16 以上做不到。所以并发 ≥ 16 要么改精度/用更多卡，要么只能追平。
+
+近期，有数据支撑，按收益排：
+- [ ] **专家 GEMM 调到接近带宽下限**：并发 1 时 gate_up 16.8 µs（只算带宽约 9 µs）、down 12.5 µs（约 4.6 µs），粗估每层省约 10 µs，合计约 0.4 ms。
+- [ ] **MoE decode 专用 op**（见上面"MoE 胶水"）：并发 1 到 4 约 0.16 ms，并发 32 约 0.38 ms。要动 hal_api。token 数很小时每个 (token, 专家) 一个 m=1 的 group，A 直接按 token 取，不排序不 gather；重复专家会多读权重，阈值要实测。
+- [ ] **异步调度**（见"step 间 host 空闲"）：并发 1 约 0.2 ms，并发 128 约 2.5 ms。
+- [ ] **GDN decode 的 conv 和递推 kernel、小 kernel 融合**（见上）。
+- [ ] **PDL 扩到别的 kernel，并把并发 > 1 的输出一致性测试跑久后再考虑默认打开**（见上）。
+- [ ] **状态快照拷贝走单独的 copy stream**：现在每个 slice 一个 `copy_d2d` 加同步，且在 GPU 空闲时做；默认每 16 token 一次，并发 128 均摊约 2.3 ms/步。改成 copy stream 加事件依赖，`reclaim` 前先排空。
+
+探索性，收益未知：
+- [ ] **旁路 stream 预取权重到 L2**：并发 1 时一层约 100 µs、带宽下限约 33 µs，显存带宽大半时间闲着。小 kernel 阶段预取下一层的 `in_proj`/`out_proj`，或 GEMM1 执行时预取 GEMM2 的专家权重（8 个约 17 MB）。H20 的 L2 约 60 MB，预取的数据可能在用到之前被挤掉。粗估并发 1 可省 0% 到 9%。
+- [ ] **大 batch 拆两个 micro-batch 交错执行**（并发 ≥ 32），让延迟型小 kernel 和带宽型 GEMM 重叠。
+- [ ] **更多 stream 拆现有分支基本没用**：并发 1 的单层关键路径是串行的，能并行的（`in_proj_ba`、shared expert）已经在 aux stream 上；两个 `l2_norm` 并行只省约 1.4 µs/层，不如融成一个 kernel。
+- [ ] **整条链路写 megakernel**：PDL 已经拿到 3% 到 7%；公开的对比（Llama-1B）里 CUDA graph 加 PDL 与 megakernel 只差 0.7% 到 4.6%，MoE 加 GDN 的混合结构更难，先不做。
+- [ ] **专家权重 FP8/INT4**：并发 ≥ 8 唯一能大幅提速的办法（字节减半，并发 16 的下限约 8.6 → 4.8 ms），但会改精度，vLLM 也能跑 FP8，公平对比要 FP8 对 FP8。本地只有 bf16 检查点；DeepGEMM 的 contiguous 形态按 128 行对齐，decode 每专家只有 1 行，要先看 masked 形态的开销。
+- [ ] **多卡 TP/EP**：每卡字节按卡数下降，但 vLLM 也能做；`graph_bucket` 目前要求 `tp <= 1`（见"较大的特性与遗留"）。
+- [ ] **投机解码（MTP）暂缓**：检查点带 1 层 MTP（`mtp.*` 785 个张量），vLLM 0.27 支持 `qwen3_5_mtp`；scheduler 里有 `max_draft_tokens` 的占位，未实现。
+
+体现框架优势的系统级方向（不靠纯 decode TPOT）：
+- [ ] **端到端短请求（含 TTFT）**：短 prompt 的 TTFT velos 11 到 12 ms，vLLM 47 到 128 ms（取决于 `--max-num-seqs`）。`bench/vllm-moe-tuning.md` 第 6 节旧数据里含 TTFT 的 tokens/s 并发 4 为 +29%、并发 8 为 +44%（旧代码、相同 prompt，只能当线索）。要写一个开环压测：prompt 30 到 2000 token、输出 16 到 256 token、泊松到达，报 p50/p99 延迟和 goodput。
+- [ ] **前缀复用对比**：vLLM 0.27 对这个混合模型默认不开前缀缓存（它自己的配置里 `enable_prefix_caching=False`）。可以用 `--enable-prefix-caching --mamba-cache-mode all|align`、`--mamba-block-size`、`--prefix-match-unit` 打开；按代码，attention 块至少约 1056 token（要让 attention 页不小于状态页），状态存储间隔的下限大概也是这个值（只读了代码，没测）。基准分三组：velos、vLLM 默认、vLLM 开缓存，共享前缀 300 到 4000 token，比 TTFT。
+- [ ] **秒级重启**：weightd 常驻权重，引擎重启到可服务 2 到 4 秒，vLLM 带编译缓存要 50 到 80 秒。写一个"杀引擎到首 token"的计时脚本。
+- [ ] **非 2 的幂并发**：padding 行不进 MoE 路由，并发 3、5、6、7、12 比 vLLM 快 1% 到 13%，当补充材料。
+
+做对比时要注意：
+- vLLM 同一配置不同次启动有约 6% 的波动（一次 4.13 ms，其余 4.38 到 4.40 ms），要用 `--max-num-seqs 128` 加调优过的 MoE config，并说明是哪一档。
+- 并发测试用不同的 prompt；相同 prompt 激活的专家少，数字偏乐观。
+- 测试脚本现在只在 `/tmp/velos_scripts/`（`conc2.py` 等），会丢，值得挪进 `bench/`。
+- 这台机器的 GPU 会被别的任务占满，我们的后台进程（包括 vLLM 对比进程）也被外部清掉过几次；对比用的 vLLM 最好在自己的终端或 tmux 里起。
 
 ## 构建与工程
 

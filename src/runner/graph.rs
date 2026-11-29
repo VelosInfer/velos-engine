@@ -81,9 +81,18 @@ pub struct GraphConfig {
 }
 
 impl GraphConfig {
-    /// Power-of-two buckets from 1 up to `max_batch`, then `max_batch` itself.
+    /// Buckets from 1 up to `max_batch`, then `max_batch` itself: powers of two up to
+    /// 8, then steps of 8 up to 64, of 16 up to 128 and of 32 beyond, so a batch pads
+    /// by at most that step. Padding rows still run the attention, GDN and dense
+    /// layers; what a bucket costs is its recorded graph.
     pub fn buckets_up_to(max_batch: usize) -> Vec<usize> {
-        let mut b: Vec<usize> = std::iter::successors(Some(1usize), |&n| n.checked_mul(2)).take_while(|&n| n < max_batch).collect();
+        let step = |n: usize| match n {
+            0..8 => n,
+            8..64 => 8,
+            64..128 => 16,
+            _ => 32,
+        };
+        let mut b: Vec<usize> = std::iter::successors(Some(1usize), |&n| Some(n + step(n))).take_while(|&n| n < max_batch).collect();
         b.push(max_batch.max(1));
         b.dedup();
         b
@@ -578,5 +587,25 @@ impl<'w> ModelRunner<'w> {
         let input = meta.input(entry.meta.ptr(), self.ctx.device());
         let eager_attention = self.graphs.as_ref().is_some_and(|g| g.eager_attention());
         self.instance.forward(arena, frame, cx, &input, PlanSource::Stable { plan: &entry.plan, eager_attention }, execute_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GraphConfig;
+
+    #[test]
+    fn buckets_pad_by_at_most_their_step() {
+        assert_eq!(GraphConfig::buckets_up_to(4), [1, 2, 4]);
+        assert_eq!(GraphConfig::buckets_up_to(1), [1]);
+        assert_eq!(GraphConfig::buckets_up_to(20), [1, 2, 4, 8, 16, 20]);
+        let b = GraphConfig::buckets_up_to(256);
+        assert_eq!(b[..9], [1, 2, 4, 8, 16, 24, 32, 40, 48]);
+        assert_eq!(b[b.len() - 4..], [160, 192, 224, 256]);
+        for n in 1..=256usize {
+            let bucket = *b.iter().find(|&&x| x >= n).unwrap();
+            let step = if n < 8 { n } else if n <= 64 { 8 } else if n <= 128 { 16 } else { 32 };
+            assert!(bucket - n <= step.max(1), "{n} pads to {bucket}");
+        }
     }
 }

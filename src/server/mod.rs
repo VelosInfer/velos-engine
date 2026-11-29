@@ -55,7 +55,7 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
-/// [--prefix-state-slots N] [--decode-graphs]`.
+/// [--prefix-state-slots N] [--prefix-state-interval N] [--decode-graphs]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -88,6 +88,9 @@ pub struct ServerConfig {
     /// `--kv-premap-fraction`: the share of the device mapped ahead in each KV pool.
     pub kv_premap_fraction: f64,
     pub prefix_state_slots: Option<usize>,
+    /// `--prefix-state-interval`: tokens between a request's state snapshots and
+    /// the rolling state's checkpoint gap (see [`EngineConfig::prefix_state_interval`]).
+    pub prefix_state_interval: usize,
     /// `--decode-graphs`: replay recorded CUDA graphs for decode steps.
     pub decode_graphs: bool,
 }
@@ -101,6 +104,7 @@ impl ServerConfig {
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
         let mut prefix_state_slots = defaults.prefix_state_slots;
+        let mut prefix_state_interval = defaults.prefix_state_interval;
         let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
         let mut decode_graphs = defaults.decode_graphs;
         let mut args = args.peekable();
@@ -135,6 +139,9 @@ impl ServerConfig {
                 "--kv-premap-fraction" => kv_premap_fraction = fraction(value("--kv-premap-fraction")?, "--kv-premap-fraction")?,
                 "--decode-graphs" => decode_graphs = true,
                 "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
+                "--prefix-state-interval" => {
+                    prefix_state_interval = size(value("--prefix-state-interval")?, "--prefix-state-interval")?
+                }
                 other if other.starts_with("--") => return Err(ServerError(format!("unknown flag `{other}`"))),
                 _ if model_dir.is_none() => model_dir = Some(PathBuf::from(arg)),
                 _ => return Err(ServerError(format!("unexpected argument `{arg}`"))),
@@ -166,6 +173,7 @@ impl ServerConfig {
             gpu_memory_utilization,
             kv_premap_fraction,
             prefix_state_slots,
+            prefix_state_interval,
             decode_graphs,
         })
     }
@@ -183,6 +191,7 @@ impl ServerConfig {
             gpu_memory_utilization: self.gpu_memory_utilization,
             kv_premap_fraction: self.kv_premap_fraction,
             prefix_state_slots: self.prefix_state_slots,
+            prefix_state_interval: self.prefix_state_interval,
             decode_graphs: self.decode_graphs,
         }
     }
@@ -686,5 +695,13 @@ mod tests {
         // The engine runs every rank; there is no rank to pick.
         assert!(ServerConfig::from_args(["m", "--tp", "2", "--rank", "1"].into_iter().map(String::from)).is_err());
         assert!(ServerConfig::from_args(["m", "--tp", "0"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn from_args_parses_the_state_interval() {
+        let args = |a: &[&str]| ServerConfig::from_args(a.iter().map(|s| s.to_string()));
+        assert_eq!(args(&["m", "--prefix-state-interval", "1056"]).unwrap().engine().prefix_state_interval, 1056);
+        assert_eq!(args(&["m"]).unwrap().engine().prefix_state_interval, 512);
+        assert!(args(&["m", "--prefix-state-interval", "x"]).is_err());
     }
 }
