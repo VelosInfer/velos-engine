@@ -34,15 +34,13 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::JoinHandle;
 
 use hal_api::backend::DeviceContext;
-use hal_api::dtype::DType;
 use hal_api::{CommId, Communicator, Registry};
 
 use crate::config::ModelConfig;
 use crate::kv_cache::KvContext;
 use crate::models::{ModelFamily, family_for};
 use crate::nn::{Groups, ParallelSpec};
-use crate::nn::blocks::GatedDeltaNetConfig;
-use crate::runner::{GraphConfig, ModelRunner, RunnerConfig, StepLimits};
+use crate::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, StepLimits};
 use crate::scheduler::policy::Budget;
 use crate::scheduler::{CommandSource, FcfsPolicy, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent};
 use crate::weight_daemon::{device_for, placements};
@@ -94,7 +92,7 @@ pub struct EngineConfig {
     /// Token positions per batch.
     pub max_num_batched_tokens: usize,
     /// K/V tokens to reserve across all requests; `None` → what the device has
-    /// free once the weights, the activation arena and the decode graphs are in
+    /// free once the weights, the activation arena and the graphs are in
     /// place, times `gpu_memory_utilization`, up to `max_num_seqs * max_model_len`.
     pub kv_cache_tokens: Option<usize>,
     /// The share of the memory still free after the fixed parts that the KV cache
@@ -112,11 +110,8 @@ pub struct EngineConfig {
     /// requests a state copy at the price of coarser resume points. The default is
     /// 512 tokens (rounded up to the KV segment alignment).
     pub prefix_state_interval: usize,
-    /// Replay recorded CUDA graphs for decode steps instead of launching each
-    /// kernel (see [`crate::runner::GraphConfig`]). Off by default; everything
-    /// else about serving is the same either way. Applies to single-rank runs on a
-    /// backend that records graphs; otherwise decode stays eager.
-    pub decode_graphs: bool,
+    /// The strategy catalog used for this engine.
+    pub mode: ExecutionMode,
 }
 
 impl EngineConfig {
@@ -134,7 +129,7 @@ impl EngineConfig {
             kv_premap_fraction: 0.02,
             prefix_state_slots: None,
             prefix_state_interval: 512,
-            decode_graphs: false,
+            mode: ExecutionMode::Eager,
         }
     }
 }
@@ -266,25 +261,20 @@ fn join_all(ranks: Vec<JoinHandle<EngineResult<()>>>) -> EngineResult<()> {
     result
 }
 
-/// Whether this rank records decode graphs: `cfg` asks for it and the rank can run
-/// it. Says why when a request could not be honoured; decode then runs eagerly.
-fn graphs_wanted(cfg: &EngineConfig, ctx: &Arc<dyn DeviceContext>) -> bool {
-    if !cfg.decode_graphs {
-        return false;
+/// Choose the catalog this backend and parallel placement can execute.
+fn execution_mode(cfg: &EngineConfig, ctx: &dyn DeviceContext) -> ExecutionMode {
+    if cfg.mode == ExecutionMode::Graph {
+        if cfg.spec.tp > 1 {
+            tracing::warn!(tp = cfg.spec.tp, "graph capture is unavailable under tensor parallelism; using eager execution");
+            return ExecutionMode::Eager;
+        }
+        if !ctx.capabilities().features.graph_capture {
+            tracing::warn!(backend = ctx.backend_name(), "this backend cannot record graphs; using eager execution");
+            return ExecutionMode::Eager;
+        }
     }
-    if cfg.spec.tp > 1 {
-        tracing::warn!(tp = cfg.spec.tp, "decode graphs are not supported under tensor parallelism; decode runs eagerly");
-        return false;
-    }
-    if !ctx.capabilities().features.graph_capture {
-        tracing::warn!(backend = ctx.backend_name(), "this backend cannot record graphs; decode runs eagerly");
-        return false;
-    }
-    true
+    cfg.mode
 }
-
-/// The largest decode batch that gets a graph; a bigger batch runs eagerly.
-const MAX_GRAPH_BATCH: usize = 256;
 
 struct AbortOnExit<'a>(&'a Rendezvous);
 
@@ -304,17 +294,14 @@ fn serve(
     ready: &mut Option<SyncSender<EngineResult<EngineInfo>>>,
 ) -> EngineResult<()> {
     let Seat { rank, mut commands, events, peers } = seat;
-    let (family, max_model_len, linear) = meet.agree(read_model(cfg))?;
-    let c = family.config();
+    let (family, max_model_len) = meet.agree(read_model(cfg))?;
     let (at, ctx) = meet.agree(open_rank(cfg, rank, meet))?;
     let comm = meet.agree(join_group(cfg, &ctx, rank, meet))?;
 
     let weights = meet.agree(resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err))?;
-    let model = meet.agree(family.build_model(&*weights).map_err(err))?;
-    let act = DType::Bf16;
-    // The graphs' padding rows take one page (and one state slot) from every pool for
-    // the engine's life; the pools are sized to hold them besides what the requests need.
-    let graphs = graphs_wanted(cfg, &ctx);
+    let model = meet.agree(family.build_model(&*weights, at).map_err(err))?;
+    let mode = execution_mode(cfg, &*ctx);
+    let padding_pools = if mode == ExecutionMode::Graph { model.padding_pools().to_vec() } else { Vec::new() };
     let sizing = KvSizing {
         tokens: match cfg.kv_cache_tokens {
             Some(tokens) => tokens,
@@ -322,11 +309,11 @@ fn serve(
         },
         seqs: cfg.max_num_seqs,
         snapshots: cfg.prefix_state_slots.unwrap_or(cfg.max_num_seqs),
-        held: usize::from(graphs),
+        padding_pools: &padding_pools,
     };
     // The KV pools reserve address space only. What they may map is settled below,
     // once everything that is allocated up front is in place.
-    let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, c, linear, cfg.spec, act, sizing, cfg.prefix_state_interval))?;
+    let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, model.cache_pools(), sizing, cfg.prefix_state_interval))?;
     let align = manager.segment_alignment();
     meet.agree(if cfg.max_num_batched_tokens < align {
         Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)))
@@ -334,14 +321,16 @@ fn serve(
         Ok(())
     })?;
     let mut manager = manager;
-    let graph = graphs.then(|| GraphConfig { buckets: GraphConfig::buckets_up_to(cfg.max_num_seqs.min(MAX_GRAPH_BATCH)), warm: true, eager_attention: false });
     // The largest step, which the activation arena is sized for once and a step
     // beyond which the runner refuses.
     let step_limits = StepLimits { max_tokens: cfg.max_num_batched_tokens, max_seqs: cfg.max_num_seqs, max_context: max_model_len };
     let free_before_arena = budget::memory(ctx.allocator().memory_info());
-    let runner = meet.agree(
-        ModelRunner::new(ctx.clone(), model, c, &mut manager, RunnerConfig { placement: at, act, groups: Groups { tp: comm }, limits: step_limits, graph }).map_err(err),
-    )?;
+    let runner_cfg = RunnerConfig {
+        groups: Groups { tp: comm },
+        limits: step_limits,
+        strategies: StrategyConfig::for_mode(mode, step_limits),
+    };
+    let runner = meet.agree(ModelRunner::new(ctx.clone(), model, &mut manager, runner_cfg).map_err(err))?;
 
     // What the KV cache may map: the memory still free now, which is what the
     // weights, the arena and the graphs have left. Every rank takes the smallest
@@ -354,8 +343,7 @@ fn serve(
     let facts = budget::pool_facts(&manager, &page_limits, max_model_len);
     let page_limits = meet.agree_min(Ok(budget::derive_limits(&facts, kv_budget)))?;
     let footprint = runner.footprint();
-    let padding_pages = footprint.padding_pages;
-    meet.agree(budget::check(&facts, &page_limits, max_model_len, padding_pages, kv_budget))?;
+    meet.agree(budget::check(&facts, &page_limits, max_model_len, kv_budget))?;
     let ahead = budget::premap_bytes(&facts, &page_limits, free_after_fixed.as_ref().map(|m| m.total), cfg.kv_premap_fraction, kv_budget);
     let premapped: Vec<usize> = ahead
         .iter()
@@ -430,9 +418,8 @@ fn serve(
     result
 }
 
-/// The model family, the context length served, and the linear-attention
-/// shape, from `config.json`.
-fn read_model(cfg: &EngineConfig) -> EngineResult<(Box<dyn ModelFamily>, usize, Option<GatedDeltaNetConfig>)> {
+/// Read the model family and the context length to serve from `config.json`.
+fn read_model(cfg: &EngineConfig) -> EngineResult<(Box<dyn ModelFamily>, usize)> {
     let text = std::fs::read_to_string(&cfg.config_path)
         .map_err(|e| EngineError(format!("{}: {e}", cfg.config_path.display())))?;
     let family = family_for(&text).map_err(err)?;
@@ -444,8 +431,7 @@ fn read_model(cfg: &EngineConfig) -> EngineResult<(Box<dyn ModelFamily>, usize, 
     if max_model_len < 2 {
         return Err(EngineError(format!("max_model_len {max_model_len} leaves no room for output")));
     }
-    let linear = kv_specs::linear_config(&text, c)?;
-    Ok((family, max_model_len, linear))
+    Ok((family, max_model_len))
 }
 
 /// Opens `rank`'s device — one device per rank — and, on rank 0 under TP,

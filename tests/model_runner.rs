@@ -9,22 +9,22 @@ use std::sync::{Arc, Mutex};
 
 use hal_api::Registry;
 use hal_api::device::OpGroup;
-use hal_api::dtype::DType;
 use hal_api::trace::{OpCall, OpTrace};
 
-use common::{cache_manager, download, linear_config, real_checkpoint_dir};
+use common::{cache_manager, download, real_checkpoint_dir};
 use velos_infer::chat_template::ChatTemplate;
 use velos_infer::config::LayerKind;
 use velos_infer::models::family_from_file;
+use velos_infer::kv_cache::KvCacheManager;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepRunner};
+use velos_infer::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepRunner};
 
 /// Large enough for every step these tests take (the longest prefill is 20 tokens).
 const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 128 };
 use velos_infer::tokenizer::Tokenizer;
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::weights::Checkpoint;
-use velos_infer::nn::{Groups, KvBinding, Placement};
+use velos_infer::nn::{Groups, Placement};
 use velos_infer::weights::store_random;
 
 #[derive(Default)]
@@ -76,7 +76,6 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let n_full = c.layers.iter().filter(|&&k| k == LayerKind::FullAttention).count();
     let in_vocab = |s: &Option<u32>| matches!(s, Some(id) if (*id as usize) < c.vocab_size);
     let spec = ParallelSpec::single();
-    let lin = linear_config(&path, &c.decoder);
     let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
     let layout = family.get_weights_meta(&at).unwrap();
     let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
@@ -87,30 +86,27 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     }
     weights.finish_loading();
     family.check_weight_meta(&at, &weights).unwrap();
-    let model = family.build_model(&weights).unwrap();
-    let mut kv = cache_manager(&ctx, c, lin, spec, 8);
-    let binding = KvBinding::new(c, &kv, spec, DType::Bf16, device);
-    assert_eq!(binding.linear_layers().len(), n_lin);
-    assert_eq!(binding.attn_layers().len(), n_full);
+    let model = family.build_model(&weights, at).unwrap();
+    let mut kv = cache_manager(&ctx, &model, 8);
     let mut runner =
-        ModelRunner::new(ctx.clone(), model, c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: None }).unwrap();
+        ModelRunner::new(ctx.clone(), model, &mut kv, RunnerConfig { groups: Groups::default(), limits: LIMITS, strategies: StrategyConfig::for_mode(ExecutionMode::Eager, LIMITS) }).unwrap();
     let ops = Arc::new(Ops::default());
     let _hook = runner.add_post_hook(ops.clone());
     let sample = Some(SamplingParams { logprobs: Some(3), ..SamplingParams::greedy() });
 
     // Validate before launching anything, including a token the vocabulary lacks.
-    assert!(runner.execute(&StepBatch { seqs: &[] }).is_err());
+    assert!(runner.execute(&StepBatch { kv: &kv, seqs: &[] }).is_err());
     let mut a = kv.new_page_table();
     kv.allocate_tokens_page(&mut a, 4).unwrap();
     for tokens in [&[][..], &[1, 2, 3, 4, 5][..]] {
-        assert!(runner.execute(&StepBatch { seqs: &[SeqStep { table: &a, tokens, sample: None }] }).is_err());
+        assert!(runner.execute(&StepBatch { kv: &kv, seqs: &[SeqStep { table: &a, tokens, sample: None }] }).is_err());
     }
     let outside = [c.vocab_size as u32, 1, 2, 3];
-    assert!(runner.execute(&StepBatch { seqs: &[SeqStep { table: &a, tokens: &outside, sample: None }] }).is_err());
+    assert!(runner.execute(&StepBatch { kv: &kv, seqs: &[SeqStep { table: &a, tokens: &outside, sample: None }] }).is_err());
     assert!(ops.0.lock().unwrap().is_empty());
 
     let seqs = [SeqStep { table: &a, tokens: &[1, 2, 3, 4], sample }];
-    let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+    let out = runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
     assert!(out.sampled.iter().all(in_vocab), "sampled {:?}", out.sampled);
     let probabilities = out.logprobs[0].as_ref().unwrap();
     assert_eq!(probabilities.top.len(), 3);
@@ -126,25 +122,23 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     assert_eq!(count(&ops, "paged_prefill"), n_full);
     // Every layer's MoE runs SiLU·up over its routed experts.
     assert!(count(&ops, "silu_and_mul") >= c.n_layers());
-    let slot = a.pages(binding.state_pool().unwrap())[0];
-    let read_state = || {
-        binding
-            .state_slabs(slot)
+    let read_state = |runner: &ModelRunner<'_>, manager: &KvCacheManager, table: &_| {
+        runner.state_slabs(manager, table)
             .map(|(ptr, bytes)| download(&ctx, &**ctx.default_stream(), ptr, bytes))
             .collect::<Vec<_>>()
     };
-    let before = read_state();
+    let before = read_state(&runner, &kv, &a);
+    assert_eq!(before.len(), 2 * n_lin);
     assert!(before.iter().all(|slab| slab.iter().any(|&byte| byte != 0)), "every GDN layer wrote its state");
 
     // Decode reuses the same state slot and appends KV after the prompt.
     ops.0.lock().unwrap().clear();
     kv.allocate_tokens_page(&mut a, 1).unwrap();
     let seqs = [SeqStep { table: &a, tokens: &[5], sample }];
-    runner.execute(&StepBatch { seqs: &seqs }).unwrap();
-    assert_eq!(a.pages(binding.state_pool().unwrap()), [slot]);
+    runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
     assert_eq!(runner.footprint().arena.0, first_arena, "decode reuses the activation arena");
     assert_eq!(count(&ops, "gated_delta_decode"), n_lin);
-    let after = read_state();
+    let after = read_state(&runner, &kv, &a);
     assert!(before.iter().zip(&after).all(|(a, b)| a != b), "decode updates all conv and recurrent states");
 
     // Replaying the same five input rows as one prefill must leave the same
@@ -153,9 +147,8 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let mut replay = kv.new_page_table();
     kv.allocate_tokens_page(&mut replay, 5).unwrap();
     let seqs = [SeqStep { table: &replay, tokens: &[1, 2, 3, 4, 5], sample: None }];
-    runner.execute(&StepBatch { seqs: &seqs }).unwrap();
-    let replay_slot = replay.pages(binding.state_pool().unwrap())[0];
-    for (index, ((ptr, bytes), split)) in binding.state_slabs(replay_slot).zip(&after).enumerate() {
+    runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
+    for (index, ((ptr, bytes), split)) in runner.state_slabs(&kv, &replay).zip(&after).enumerate() {
         let whole = download(&ctx, &**ctx.default_stream(), ptr, bytes);
         let floats = |data: &[u8]| -> Vec<f32> {
             if index % 2 == 0 {
@@ -179,7 +172,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     kv.allocate_tokens_page(&mut b, 20).unwrap();
     let prompt: Vec<_> = (0..20).collect();
     let seqs = [SeqStep { table: &a, tokens: &[6], sample }, SeqStep { table: &b, tokens: &prompt, sample: None }];
-    let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+    let out = runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
     assert!(in_vocab(&out.sampled[0]) && out.sampled[1].is_none(), "sampled {:?}", out.sampled);
     assert!(out.logprobs[0].is_some() && out.logprobs[1].is_none());
     assert_eq!(count(&ops, "gated_delta_prefill"), n_lin);
@@ -196,14 +189,14 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     let mut generate = || {
         let mut t = kv.new_page_table();
         kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
-        let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &prompt, sample }] }).unwrap();
+        let mut next = runner.execute(&StepBatch { kv: &kv, seqs: &[SeqStep { table: &t, tokens: &prompt, sample }] }).unwrap();
         let mut ids = Vec::new();
         for _ in 0..steps {
             assert!(in_vocab(&next.sampled[0]), "sampled {:?}", next.sampled);
             let id = next.sampled[0].unwrap();
             ids.push(id);
             kv.allocate_tokens_page(&mut t, 1).unwrap();
-            next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
+            next = runner.execute(&StepBatch { kv: &kv, seqs: &[SeqStep { table: &t, tokens: &[id], sample }] }).unwrap();
         }
         kv.release_tokens_page(&mut t);
         ids
@@ -224,7 +217,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
         let mode = [sample, Some(hot), sample];
         let seqs: Vec<_> =
             tables.iter().zip(mode).map(|(table, sample)| SeqStep { table, tokens: &prompt, sample }).collect();
-        let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+        let out = runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
         assert!(in_vocab(&out.sampled[1]), "sampled {:?}", out.sampled);
         // Each greedy row takes a maximal token, and the single-row greedy token
         // is among them. On tied maxima the sampler picks any of them, so the
@@ -250,7 +243,7 @@ fn all_layers_prefill_decode_and_mixed_batch() {
     for bad in [SamplingParams { temperature: -1.0, ..SamplingParams::greedy() }, SamplingParams { top_p: 0.0, ..SamplingParams::greedy() }] {
         ops.0.lock().unwrap().clear();
         let seqs = [SeqStep { table: &t, tokens: &prompt, sample: Some(bad) }];
-        assert!(runner.execute(&StepBatch { seqs: &seqs }).is_err(), "{bad:?} accepted");
+        assert!(runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).is_err(), "{bad:?} accepted");
         assert!(ops.0.lock().unwrap().is_empty(), "{bad:?} launched before failing");
     }
     kv.release_tokens_page(&mut t);
@@ -343,7 +336,7 @@ fn tensor_parallel_greedy_matches_across_ranks() {
             let handles: Vec<_> = (0..tp)
                 .map(|rank| {
                     let (backend, device) = (backend.clone(), devices[rank]);
-                    let (family, ckpt, path, prompt) = (&*family, ckpt.as_ref(), &path, &prompt);
+                    let (family, ckpt, prompt) = (&*family, ckpt.as_ref(), &prompt);
                     scope.spawn(move || {
                         let ctx = backend.open(device).unwrap();
                         let comm = id.map(|id| {
@@ -359,9 +352,10 @@ fn tensor_parallel_greedy_matches_across_ranks() {
                         weights.finish_loading();
                         family.check_weight_meta(&at, &weights).unwrap();
                         let c = family.config();
-                        let mut kv = cache_manager(&ctx, c, linear_config(path, &c.decoder), spec, 8);
-                        let cfg = RunnerConfig { placement: at, act: DType::Bf16, groups: Groups { tp: comm }, limits: LIMITS, graph: None };
-                        let mut runner = ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, cfg).unwrap();
+                        let model = family.build_model(&weights, at).unwrap();
+                        let mut kv = cache_manager(&ctx, &model, 8);
+                        let cfg = RunnerConfig { groups: Groups { tp: comm }, limits: LIMITS, strategies: StrategyConfig::for_mode(ExecutionMode::Eager, LIMITS) };
+                        let mut runner = ModelRunner::new(ctx.clone(), model, &mut kv, cfg).unwrap();
                         let ops = Arc::new(Ops::default());
                         let _hook = runner.add_post_hook(ops.clone());
                         let mut ids = greedy(&mut runner, &mut kv, prompt, 8, c.vocab_size);
@@ -397,7 +391,7 @@ fn tensor_parallel_greedy_matches_across_ranks() {
 /// Prefill `prompt`, then decode `steps` tokens greedily on a fresh table.
 fn greedy(
     runner: &mut ModelRunner<'_>,
-    kv: &mut velos_infer::kv_cache::KvCacheManager,
+    kv: &mut KvCacheManager,
     prompt: &[u32],
     steps: usize,
     vocab: usize,
@@ -409,7 +403,7 @@ fn greedy(
 /// fresh table.
 fn decode(
     runner: &mut ModelRunner<'_>,
-    kv: &mut velos_infer::kv_cache::KvCacheManager,
+    kv: &mut KvCacheManager,
     prompt: &[u32],
     steps: usize,
     vocab: usize,
@@ -420,14 +414,14 @@ fn decode(
     let sample = |i: usize| Some(SamplingParams { rng: Some(SequenceRng { seed: 42, output_index: i }), ..params });
     let mut t = kv.new_page_table();
     kv.allocate_tokens_page(&mut t, prompt.len()).unwrap();
-    let mut next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: prompt, sample: sample(0) }] }).unwrap();
+    let mut next = runner.execute(&StepBatch { kv, seqs: &[SeqStep { table: &t, tokens: prompt, sample: sample(0) }] }).unwrap();
     let mut ids = Vec::new();
     for i in 0..steps {
         let id = next.sampled[0].expect("a sampling sequence draws a token");
         assert!((id as usize) < vocab, "sampled {id} outside the {vocab}-entry vocabulary");
         ids.push(id);
         kv.allocate_tokens_page(&mut t, 1).unwrap();
-        next = runner.execute(&StepBatch { seqs: &[SeqStep { table: &t, tokens: &[id], sample: sample(i + 1) }] }).unwrap();
+        next = runner.execute(&StepBatch { kv, seqs: &[SeqStep { table: &t, tokens: &[id], sample: sample(i + 1) }] }).unwrap();
     }
     kv.release_tokens_page(&mut t);
     ids

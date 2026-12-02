@@ -100,6 +100,9 @@ pub trait ContextCache {
     /// The request's page table, for the runner to address its cache with.
     fn table(&self, key: u64) -> Option<&KvPageTable>;
 
+    /// The storage backing the page tables lent to a step.
+    fn manager(&self) -> &KvCacheManager;
+
     /// Publishes the prefix `[0, computed)` of a request whose step completed, for
     /// later lookups to reuse (captures rolling snapshots, replaces duplicate pages
     /// with shared ones). When the index is actually written is up to the cache: for
@@ -430,6 +433,10 @@ impl ContextCache for KvContext {
             }
         }
         Ok(())
+    }
+
+    fn manager(&self) -> &KvCacheManager {
+        &self.manager
     }
 
     fn table(&self, key: u64) -> Option<&KvPageTable> {

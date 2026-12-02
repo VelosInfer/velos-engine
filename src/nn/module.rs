@@ -1,15 +1,14 @@
-//! The one engine-side abstraction: a composable [`Module`], plus the ambient
-//! [`Ctx`] and the per-forward [`Inputs`] threaded to each. Module bodies call
-//! `hal_api::Executor` directly — there is no per-op wrapper layer.
+//! A [`Module`] owns an ordered sequence of [`Segment`]s. Each segment issues
+//! its launches through the ambient [`Ctx`] using the per-forward [`Inputs`].
 
 use hal_api::error::Result;
-use hal_api::ops::attention::{PagedPrefillShape, PagedRagged};
+use hal_api::ops::attention::{PagedGraphMode, PagedPrefillShape, PagedRagged};
 use hal_api::tensor::{DevicePtr, TensorRef};
 use hal_api::{Capabilities, Executor, PreparedAttn};
 
 use crate::tensor_mem::{Frame, Tensor};
 
-use super::segment::{Replay, run_segments};
+use super::segment::{Segment, SegmentCaptureProfile, run_segments};
 
 use super::{GroupRefs, ParallelSpec};
 
@@ -47,58 +46,76 @@ pub struct Inputs<'i> {
     /// SGLang threads into `forward_prepare_native`, consumed by the attention
     /// layer's RoPE launch.
     pub positions: TensorRef<'i>,
-    /// This forward's paged-prefill ragged metadata — the `indptr` arrays and
-    /// block table (host + device copies). Built once per forward by the engine
-    /// (see [`KvMeta`](super::KvMeta)) and shared by every attention layer,
-    /// which only reads it; this is the borrowed view it hands them.
-    pub ragged: PagedRagged<'i>,
-    /// The per-rank attention shape the [`prefill`](Self::prefill) handle was
-    /// prepared for. Carried so the launch passes the exact shape the scheduler
-    /// planned, and so each attention layer reads one source of truth for its
-    /// head-shard counts rather than recomputing them.
-    pub prefill_shape: PagedPrefillShape,
-    /// This forward's paged-prefill plan handle — the scheduler's work partition,
-    /// built once per forward (see [`PrefillPlan`](super::PrefillPlan)) and reused
-    /// by every attention launch while the batch shape is unchanged. It borrows the
-    /// plan it was prepared against, so the batch must outlive the forward that
-    /// reads it.
-    pub prefill: PreparedAttn<'i>,
-    /// This forward's linear-attention (Gated DeltaNet) state binding — `None`
-    /// for a model without linear-attention layers. The sequence boundaries
-    /// themselves are not repeated here: a gated-delta layer reads them from
-    /// [`ragged`](Self::ragged)'s query `indptr`, which is exactly the
-    /// `cu_seqlens` its kernels take.
+    /// Query boundaries shared by all attention and recurrent operations.
+    pub queries: &'i [i32],
+    pub qo_indptr: DevicePtr,
+    pub graph: Option<PagedGraphMode>,
+    /// All cache indices declared for this batch, including those consumed without a plan.
+    pub cache: super::CacheIndices<'i>,
+    pub attention: Vec<AttentionInputs<'i>>,
+    pub kv_layers: &'i [LayerKv<'i>],
     pub linear: Option<LinearAttnInputs<'i>>,
-    /// This forward's paged **KV-cache binding** — where each full-attention
-    /// layer's cache lives and where this batch's new tokens land in it. `None`
-    /// runs attention over the forward's own `k`/`v` only (no history, nothing
-    /// persisted), which is what the single-request unit tests exercise.
-    pub kv: Option<KvCacheInputs<'i>>,
-    /// Keep attention out of any recorded graph even where it could be recorded
-    /// (a graph-stable plan). A test and diagnostic switch that makes a decode step
-    /// exercise the same piecewise replay a prefill step needs.
-    pub eager_attention: bool,
+    /// Which capture profiles the selected strategy admits.
+    pub segment_policy: SegmentPolicy,
 }
 
-impl Inputs<'_> {
-    /// Whether this step's launches can all be recorded and replayed: its attention
-    /// plan is graph-stable, so nothing in a layer depends on a per-step host
-    /// value. Segments that otherwise could not be replayed report [`Replay::Yes`]
-    /// exactly when this holds.
-    pub fn graph_stable(&self) -> bool {
-        self.prefill_shape.graph.is_some()
+/// One operator's page table, write slots and scheduler result for this step.
+pub struct AttentionInputs<'i> {
+    pub pool: Option<crate::kv_cache::PoolId>,
+    pub ragged: PagedRagged<'i>,
+    pub prefill: Option<(PagedPrefillShape, PreparedAttn<'i>)>,
+    pub slots: Option<TensorRef<'i>>,
+}
+
+impl<'i> Inputs<'i> {
+    pub(crate) fn attention_layer(&self, index: usize) -> Result<(&AttentionInputs<'i>, Option<&LayerKv<'i>>)> {
+        let layer = self.kv_layers.get(index);
+        let pool = layer.map(|layer| layer.pool);
+        let table = self.attention.iter().find(|t| t.pool == pool).ok_or_else(|| hal_api::error::KernelError::InvalidArgument {
+            op: "paged attention", detail: format!("missing bound attention table for layer {index}"),
+        })?;
+        Ok((table, layer))
     }
 }
 
-/// The per-forward **KV-cache binding**: every full-attention layer's paged
-/// cache, plus the cache slot each new token of the batch is written to.
-///
-/// The slot list is batch state — identical for every attention layer, because
-/// every layer's cache is paged by the same page table — so it is built once per
-/// step from the sequences' page tables. The caches are per layer and
-/// persistent; they live in the
-/// [`KvCacheManager`](crate::kv_cache::KvCacheManager)'s pools and are only
-/// lent here.
+/// Selects the profiles the strategy wants to capture among eligible segments.
+pub type SegmentPolicy = fn(&SegmentCaptureProfile) -> bool;
+
+/// Capture every eligible segment.
+pub fn replay_all(_: &SegmentCaptureProfile) -> bool {
+    true
+}
+
+/// Run launches that consume a per-step plan between captured stretches.
+pub fn replay_piecewise(profile: &SegmentCaptureProfile) -> bool {
+    !profile.requires_stable_plan
+}
+
+/// Run every segment eagerly.
+pub fn replay_none(_: &SegmentCaptureProfile) -> bool {
+    false
+}
+
+impl Inputs<'_> {
+    /// Replay requires both a suitable launch shape and admission by the strategy.
+    pub fn segment_replayable(&self, profile: &SegmentCaptureProfile) -> bool {
+        capture_supported(profile, self.graph) && (self.segment_policy)(profile)
+    }
+    /// Maximum query length accepted by the captured convolution and scan grids.
+    pub(crate) fn query_len_bound(&self) -> Option<u32> {
+        self.graph.map(|mode| match mode.uniform_q_len {
+            0 => self.positions.desc.shape.dims[0] as u32,
+            length => length,
+        })
+    }
+}
+
+fn capture_supported(profile: &SegmentCaptureProfile, graph: Option<PagedGraphMode>) -> bool {
+    graph.is_some() || (!profile.requires_stable_plan && !profile.requires_query_len_bound)
+}
+
+/// Cache inputs for constructing a single-pool [`ForwardBatch`](super::ForwardBatch).
+/// The slots and layers refer to the same pool.
 #[derive(Clone, Copy)]
 pub struct KvCacheInputs<'i> {
     /// `[tokens, 2]` `i32` destination `(page, slot)` of each new token, in
@@ -111,25 +128,17 @@ pub struct KvCacheInputs<'i> {
     pub layers: &'i [LayerKv<'i>],
 }
 
-/// Where one token's key/value row lands in the paged cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CacheSlot {
-    /// Physical page id in the layer's cache.
-    pub page: u32,
-    /// Row within the page (`position % page_size`).
-    pub slot: u32,
-}
-
 /// One full-attention layer's paged K and V caches.
 ///
 /// Held as [`TensorRef`] for the same reason as [`LinearLayerState`]: every
 /// layer of the forward shares [`Inputs`], and each writes only its own entry.
-/// The descriptors are flat `[capacity * page_size, kv_heads, head_dim]` in the
+/// The bound descriptors are `[capacity, page_size, kv_heads, head_dim]` in the
 /// cache dtype; the real addressing is carried by the strides, in the
 /// `[page, slot, head]` element form `paged_prefill` reads, so a page's records
 /// need not be contiguous with the next page's.
 #[derive(Clone, Copy)]
 pub struct LayerKv<'i> {
+    pub pool: crate::kv_cache::PoolId,
     /// Key cache base (page 0, slot 0).
     pub k: TensorRef<'i>,
     /// Value cache base.
@@ -180,32 +189,15 @@ pub struct LinearLayerState<'i> {
 /// A composable sub-block (attention / MLP / MoE / …): a list of **segments** run
 /// in order over one layer [`Frame`], the last of which files the block's output
 /// under [`OUT`](super::segment::OUT). See the [`segment`](super::segment) docs for what a
-/// segment is, what [`Replay`] promises and how segments share the layer's frame.
+/// segment is, how capture eligibility is decided and how segments share the layer's frame.
 ///
 /// The block's input `h` is **borrowed, not consumed**: it reads it and produces a
 /// new tensor, so a residual wrapper can add the output back to the hidden it read
 /// (and the type system rules out a block clobbering its input in place).
 /// Object-safe (only lifetime-generic), so pools and layers hold `Box<dyn Module>`.
 pub trait Module {
-    /// How many segments the block has.
-    fn segments(&self) -> usize;
-
-    /// Whether `segment` can be replayed for this step. May depend on the step
-    /// (a segment that is host-dependent in prefill can be replayable in a
-    /// graph-stable decode step), but must be the same on every step of one shape.
-    fn replay(&self, segment: usize, inputs: &Inputs<'_>) -> Replay;
-
-    /// Runs `segment`: reads `h` (the layer's input) and what earlier segments filed
-    /// in `frame`, allocates from `frame`, issues kernels via `ctx.exec`, and files
-    /// what the next segment needs.
-    fn run_segment<'f>(
-        &self,
-        segment: usize,
-        h: &Tensor<'f>,
-        frame: &'f Frame<'f>,
-        ctx: &Ctx<'_>,
-        inputs: &Inputs<'_>,
-    ) -> Result<()>;
+    /// The segments owned by this module, in execution order.
+    fn segments(&self) -> &[Box<dyn Segment + '_>];
 
     /// Threads one hidden tensor in, one out, running every segment in order.
     fn forward<'f, 'a>(
@@ -220,4 +212,28 @@ pub trait Module {
 
     /// Name, for tracing / inspection.
     fn name(&self) -> &str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hal_api::ops::attention::PagedGraphMode;
+
+    #[test]
+    fn capture_profiles_combine_plan_and_length_requirements() {
+        let profiles = [
+            SegmentCaptureProfile::default(),
+            SegmentCaptureProfile { requires_stable_plan: true, ..Default::default() },
+            SegmentCaptureProfile { requires_query_len_bound: true, ..Default::default() },
+            SegmentCaptureProfile { requires_stable_plan: true, requires_query_len_bound: true },
+        ];
+        let supported = |graph| profiles.map(|profile| capture_supported(&profile, graph));
+        assert_eq!(supported(None), [true, false, false, false]);
+        assert_eq!(supported(Some(PagedGraphMode { uniform_q_len: 0 })), [true; 4]);
+        assert_eq!(supported(Some(PagedGraphMode { uniform_q_len: 4 })), [true; 4]);
+
+        assert_eq!(profiles.each_ref().map(replay_all), [true; 4]);
+        assert_eq!(profiles.each_ref().map(replay_piecewise), [true, false, true, false]);
+        assert_eq!(profiles.each_ref().map(replay_none), [false; 4]);
+    }
 }

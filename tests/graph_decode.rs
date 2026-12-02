@@ -1,11 +1,6 @@
-//! Decode steps replayed as CUDA graphs must produce what eager decode steps do.
-//!
-//! Two runners over the same random weights, one eager and one with
-//! `RunnerConfig::graph` set, take the same prompts and decode in lockstep. The
-//! graph runner's decode steps run on padded buckets (3 sequences on bucket 4, then
-//! 2 and 1), and a long prefill in between grows the activation arena, which must
-//! discard the recordings and have them taken again. Everything the graph path
-//! must not do eagerly is checked through the op trace.
+//! Compare eager execution with the warmed strategy catalog on the same weights.
+//! Op traces check the capture boundaries across single prefills, decode batches
+//! and mixed batches sharing a token bucket.
 mod common;
 
 use std::path::Path;
@@ -13,19 +8,18 @@ use std::sync::{Arc, Mutex};
 
 use hal_api::Registry;
 use hal_api::device::OpGroup;
-use hal_api::dtype::DType;
 use hal_api::trace::{OpCall, OpTrace};
 
-use common::{cache_manager, download, linear_config};
+use common::{cache_manager, download};
 use velos_infer::kv_cache::{KvCacheManager, KvPageTable};
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{GraphConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepOutput, StepRunner};
+use velos_infer::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepOutput, StepRunner};
 
 /// Large enough for every step these tests take (the longest context is 512).
 const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 512 };
 use velos_infer::weight_daemon::WeightSlab;
-use velos_infer::nn::{Groups, KvBinding, Placement};
+use velos_infer::nn::{Groups, Placement};
 use velos_infer::weights::store_random;
 
 #[derive(Default)]
@@ -55,7 +49,7 @@ fn step(runner: &mut ModelRunner<'_>, kv: &mut KvCacheManager, tables: &mut [KvP
     let toks: Vec<[u32; 1]> = live.iter().map(|&i| [tokens[i]]).collect();
     let seqs: Vec<SeqStep<'_>> =
         live.iter().zip(&toks).map(|(&i, t)| SeqStep { table: &tables[i], tokens: t, sample }).collect();
-    let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+    let out = runner.execute(&StepBatch { kv, seqs: &seqs }).unwrap();
     out.sampled.iter().map(|s| s.expect("every decode sequence draws")).collect()
 }
 
@@ -74,7 +68,7 @@ fn step_with(
     let toks: Vec<[u32; 1]> = plan.iter().map(|&(i, _)| [tokens[i]]).collect();
     let seqs: Vec<SeqStep<'_>> =
         plan.iter().zip(&toks).map(|(&(i, sample), t)| SeqStep { table: &tables[i], tokens: t, sample }).collect();
-    runner.execute(&StepBatch { seqs: &seqs }).unwrap()
+    runner.execute(&StepBatch { kv, seqs: &seqs }).unwrap()
 }
 
 /// Every segment of a decode step is replayable: one graph covers the step.
@@ -111,36 +105,39 @@ fn lockstep(eager_attention: bool) {
     let family = family_from_file(&path).unwrap();
     let c = family.config();
     let spec = ParallelSpec::single();
-    let lin = linear_config(&path, &c.decoder);
     let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
     let layout = family.get_weights_meta(&at).unwrap();
     let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
     store_random(&layout, &mut weights, 0x5eed).unwrap();
     weights.finish_loading();
 
-    let mut kv_e = cache_manager(&ctx, c, lin, spec, 32);
-    let mut kv_g = cache_manager(&ctx, c, lin, spec, 32);
-    let binding_e = KvBinding::new(c, &kv_e, spec, DType::Bf16, device);
-    let binding_g = KvBinding::new(c, &kv_g, spec, DType::Bf16, device);
+    let eager_model = family.build_model(&weights, at).unwrap();
+    let graph_model = family.build_model(&weights, at).unwrap();
+    let mut kv_e = cache_manager(&ctx, &eager_model, 32);
+    let mut kv_g = cache_manager(&ctx, &graph_model, 32);
 
-    let graph = GraphConfig { buckets: GraphConfig::buckets_up_to(4), warm: false, eager_attention };
-    assert_eq!(graph.buckets, [1, 2, 4]);
+    let mut strategies = StrategyConfig::for_mode(ExecutionMode::Graph, LIMITS);
+    if eager_attention {
+        for spec in &mut strategies.strategies {
+            if spec.capture.and_then(|c| c.attention).is_some_and(|m| m.uniform_q_len == 1) {
+                spec.segment_policy = velos_infer::nn::replay_piecewise;
+            }
+        }
+    }
 
     let mut eager =
-        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv_e, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: None }).unwrap();
+        ModelRunner::new(ctx.clone(), eager_model, &mut kv_e, RunnerConfig { groups: Groups::default(), limits: LIMITS, strategies: StrategyConfig::for_mode(ExecutionMode::Eager, LIMITS) }).unwrap();
     let mut graphed = ModelRunner::new(
         ctx.clone(),
-        family.build_model(&weights).unwrap(),
-        c,
+        graph_model,
         &mut kv_g,
-        RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph: Some(graph) },
+        RunnerConfig { groups: Groups::default(), limits: LIMITS, strategies },
     )
     .unwrap();
     let ops = Arc::new(Ops::default());
     let _hook = graphed.add_post_hook(ops.clone());
 
-    // Three sequences with prompts of different lengths, prefilled eagerly on
-    // both runners (a prefill is not a decode step, so it never takes a graph).
+    // Exercise both padded and exact single-request prefill keys.
     let prompts: [Vec<u32>; 3] = [(1..=5).collect(), (7..=22).collect(), (3..=4).collect()];
     let vocab = c.vocab_size as u32;
     let n_full = c.layers.iter().filter(|&&k| k == velos_infer::config::LayerKind::FullAttention).count();
@@ -153,12 +150,15 @@ fn lockstep(eager_attention: bool) {
         tg.push(kv_g.new_page_table());
         kv_e.allocate_tokens_page(&mut te[i], p.len()).unwrap();
         kv_g.allocate_tokens_page(&mut tg[i], p.len()).unwrap();
-        let a = eager.execute(&StepBatch { seqs: &[SeqStep { table: &te[i], tokens: p, sample }] }).unwrap();
-        let b = graphed.execute(&StepBatch { seqs: &[SeqStep { table: &tg[i], tokens: p, sample }] }).unwrap();
+        let a = eager.execute(&StepBatch { kv: &kv_e, seqs: &[SeqStep { table: &te[i], tokens: p, sample }] }).unwrap();
+        let b = graphed.execute(&StepBatch { kv: &kv_g, seqs: &[SeqStep { table: &tg[i], tokens: p, sample }] }).unwrap();
         assert_eq!(a.sampled, b.sampled, "prefill of sequence {i}");
         next[i] = a.sampled[0].unwrap() % vocab;
     }
-    assert_eq!(count(&ops.take(), "gated_delta_decode"), 0, "prefills ran no decode kernels");
+    let issued = ops.take();
+    for op in ["paged_prefill", "causal_conv1d", "gated_delta_prefill", "paged_kv_append"] {
+        assert_eq!(count(&issued, op), 0, "single-request prefills replay the full stack: {issued:?}");
+    }
 
     // Decode in lockstep: 3 sequences (bucket 4, one padding row), then 2, then 1.
     let plan: [&[usize]; 12] = [
@@ -190,28 +190,26 @@ fn lockstep(eager_attention: bool) {
     }
 
     // The recurrent state both runners ended with must agree.
-    let read = |b: &KvBinding, t: &KvPageTable| {
-        let slot = t.pages(b.state_pool().unwrap())[0];
-        b.state_slabs(slot).map(|(p, n)| download(&ctx, &**ctx.default_stream(), p, n)).collect::<Vec<_>>()
+    let read = |runner: &ModelRunner<'_>, kv: &KvCacheManager, t: &KvPageTable| {
+        runner.state_slabs(kv, t).map(|(p, n)| download(&ctx, &**ctx.default_stream(), p, n)).collect::<Vec<_>>()
     };
-    let (se, sg) = (read(&binding_e, &te[1]), read(&binding_g, &tg[1]));
+    let (se, sg) = (read(&eager, &kv_e, &te[1]), read(&graphed, &kv_g, &tg[1]));
     for (i, (x, y)) in se.iter().zip(&sg).enumerate() {
         assert_eq!(x, y, "state slab {i} after the decode steps");
     }
 
-    // A long prefill grows the arena, which discards the recordings; the next
-    // decode step records again and still agrees.
+    // Switch to a larger prefill bucket and back to a warmed decode bucket.
     let long: Vec<u32> = (1..=40).map(|t| t % vocab).collect();
     te.push(kv_e.new_page_table());
     tg.push(kv_g.new_page_table());
     kv_e.allocate_tokens_page(&mut te[3], long.len()).unwrap();
     kv_g.allocate_tokens_page(&mut tg[3], long.len()).unwrap();
-    let a = eager.execute(&StepBatch { seqs: &[SeqStep { table: &te[3], tokens: &long, sample }] }).unwrap();
-    let b = graphed.execute(&StepBatch { seqs: &[SeqStep { table: &tg[3], tokens: &long, sample }] }).unwrap();
+    let a = eager.execute(&StepBatch { kv: &kv_e, seqs: &[SeqStep { table: &te[3], tokens: &long, sample }] }).unwrap();
+    let b = graphed.execute(&StepBatch { kv: &kv_g, seqs: &[SeqStep { table: &tg[3], tokens: &long, sample }] }).unwrap();
     assert_eq!(a.sampled, b.sampled, "long prefill");
     let live = [1usize, 2];
     let (a, b) = (step(&mut eager, &mut kv_e, &mut te, &live, &next), step(&mut graphed, &mut kv_g, &mut tg, &live, &next));
-    assert_eq!(a, b, "decode after the arena grew");
+    assert_eq!(a, b, "decode after a longer prefill");
 
     // A step where not everyone draws greedily: one sequence advances its state
     // and draws nothing, another asks for logprobs. It still replays a graph (no
@@ -227,6 +225,29 @@ fn lockstep(eager_attention: bool) {
     let ids = |l: &velos_infer::runner::TokenLogprobs| l.top.iter().map(|t| t.0).collect::<Vec<_>>();
     assert_eq!(ids(la), ids(lb));
     assert!((la.logprob - lb.logprob).abs() < 1e-2, "{} vs {}", la.logprob, lb.logprob);
+
+    // These batches replay the eight-token piecewise graph. Their request counts,
+    // padding lengths and ragged attention plans differ.
+    for lengths in [&[1usize, 4][..], &[1, 2, 4][..], &[2, 2, 4][..]] {
+        let chunks: Vec<Vec<_>> = lengths.iter().map(|&n| (1..=n as u32).collect()).collect();
+        let run = |runner: &mut ModelRunner<'_>, kv: &mut KvCacheManager, tables: &mut [KvPageTable]| {
+            for (table, chunk) in tables.iter_mut().zip(&chunks) {
+                kv.allocate_tokens_page(table, chunk.len()).unwrap();
+            }
+            let seqs = tables.iter().zip(&chunks)
+                .map(|(table, tokens)| SeqStep { table, tokens, sample })
+                .collect::<Vec<_>>();
+            runner.execute(&StepBatch { kv, seqs: &seqs }).unwrap()
+        };
+        let a = run(&mut eager, &mut kv_e, &mut te);
+        let b = run(&mut graphed, &mut kv_g, &mut tg);
+        assert_eq!(a.sampled, b.sampled, "mixed batch {lengths:?}");
+        let issued = ops.take();
+        assert_eq!(count(&issued, "paged_prefill"), n_full, "mixed attention runs outside the graph");
+        assert!(issued.contains(&"causal_conv1d"), "the ragged convolution runs outside the graph");
+        assert!(issued.contains(&"gated_delta_prefill"), "the ragged scan runs outside the graph");
+        assert_eq!(count(&issued, "paged_kv_append"), 0, "the token-wise segments replay");
+    }
 
     // Drawing at a temperature needs operands the greedy draw does not (probabilities
     // over the whole vocabulary): sized at the step, so the arena always holds them.
@@ -250,9 +271,7 @@ fn decode_step_latency() {
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny-bf16/config.json");
     let family = family_from_file(&path).unwrap();
-    let c = family.config();
     let spec = ParallelSpec::single();
-    let lin = linear_config(&path, &c.decoder);
     let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
     let layout = family.get_weights_meta(&at).unwrap();
     let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
@@ -262,16 +281,17 @@ fn decode_step_latency() {
     let mut results = Vec::new();
     // Graphs second, so any one-off cost (library init, JIT) lands on eager.
     for graphs in [false, true, false, true] {
-        let mut kv = cache_manager(&ctx, c, lin, spec, 64);
-        let graph = graphs.then(|| GraphConfig { buckets: vec![4], warm: false, eager_attention: false });
+        let model = family.build_model(&weights, at).unwrap();
+        let mut kv = cache_manager(&ctx, &model, 64);
+        let mode = if graphs { ExecutionMode::Graph } else { ExecutionMode::Eager };
         let mut runner =
-            ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph }).unwrap();
+            ModelRunner::new(ctx.clone(), model, &mut kv, RunnerConfig { groups: Groups::default(), limits: LIMITS, strategies: StrategyConfig::for_mode(mode, LIMITS) }).unwrap();
         let sample = Some(SamplingParams::greedy());
         let mut tables: Vec<KvPageTable> = (0..4).map(|_| kv.new_page_table()).collect();
         for (i, t) in tables.iter_mut().enumerate() {
             kv.allocate_tokens_page(t, 8 + i).unwrap();
             let prompt: Vec<u32> = (1..=(8 + i) as u32).collect();
-            runner.execute(&StepBatch { seqs: &[SeqStep { table: t, tokens: &prompt, sample }] }).unwrap();
+            runner.execute(&StepBatch { kv: &kv, seqs: &[SeqStep { table: t, tokens: &prompt, sample }] }).unwrap();
         }
         let mut next = [3u32; 4];
         let live = [0usize, 1, 2, 3];

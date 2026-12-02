@@ -5,7 +5,7 @@
 //! `parse` splits the document into the common [`ModelConfig`] and
 //! [`Qwen35Config`], the settings only this family reads.
 
-use hal_api::ops::position::RopeParams;
+use hal_api::{dtype::DType, ops::position::RopeParams};
 
 use super::{ConfigError, ConfigResult, DecoderConfig, Json, LayerKind, ModelConfig, QuantConfig};
 
@@ -47,11 +47,29 @@ pub struct Qwen35Config {
     /// full attention; the rest are linear attention.
     pub full_attention_interval: usize,
     pub moe: MoeConfig,
-    pub linear_attention: LinearAttentionConfig,
+    pub linear_attention: Option<LinearAttentionConfig>,
     pub mrope: Option<MropeConfig>,
     /// Multi-token-prediction layers shipped beside the main stack.
     pub mtp_layers: usize,
     pub tie_word_embeddings: bool,
+}
+
+/// Text-model settings take precedence over the multimodal wrapper's defaults.
+fn activation_dtype(text: &Json<'_>, root: &Json<'_>) -> ConfigResult<Option<DType>> {
+    for config in [text, root] {
+        for key in ["dtype", "torch_dtype"] {
+            if config.has(key) {
+                let dtype = match config.string(key)? {
+                    "bfloat16" | "bf16" => DType::Bf16,
+                    "float16" | "fp16" => DType::F16,
+                    "float32" | "fp32" => DType::F32,
+                    value => return Err(ConfigError(format!("unsupported activation dtype `{value}` in `{}`", config.field(key)))),
+                };
+                return Ok(Some(dtype));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Parses the `config.json` document `root` into the common and the family
@@ -107,6 +125,7 @@ pub(crate) fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)
     };
 
     let common = ModelConfig {
+        activation_dtype: activation_dtype(&t, root)?,
         layers,
         decoder,
         vocab_size: t.uint("vocab_size")?,
@@ -130,12 +149,16 @@ pub(crate) fn parse(root: &Json<'_>) -> ConfigResult<(ModelConfig, Qwen35Config)
             expert_intermediate: t.uint("moe_intermediate_size")?,
             shared_expert_intermediate: t.uint("shared_expert_intermediate_size")?,
         },
-        linear_attention: LinearAttentionConfig {
-            conv_kernel: t.uint("linear_conv_kernel_dim")?,
-            key_heads: t.uint("linear_num_key_heads")?,
-            key_head_dim: t.uint("linear_key_head_dim")?,
-            value_heads: t.uint("linear_num_value_heads")?,
-            value_head_dim: t.uint("linear_value_head_dim")?,
+        linear_attention: if common.layers.contains(&LayerKind::LinearAttention) {
+            Some(LinearAttentionConfig {
+                conv_kernel: t.uint("linear_conv_kernel_dim")?,
+                key_heads: t.uint("linear_num_key_heads")?,
+                key_head_dim: t.uint("linear_key_head_dim")?,
+                value_heads: t.uint("linear_num_value_heads")?,
+                value_head_dim: t.uint("linear_value_head_dim")?,
+            })
+        } else {
+            None
         },
         mrope,
         mtp_layers: if t.has("mtp_num_hidden_layers") { t.uint("mtp_num_hidden_layers")? } else { 0 },
@@ -160,6 +183,7 @@ mod tests {
     #[test]
     fn splits_the_repo_config_into_common_and_family_settings() {
         let (c, q) = parse_str(&repo_config()).unwrap();
+        assert_eq!(c.activation_dtype, Some(DType::Bf16));
         let d = c.decoder;
         assert_eq!((d.hidden, d.qo_heads, d.kv_heads, d.head_dim), (2048, 16, 2, 256));
         assert!(d.attn_output_gate);
@@ -168,9 +192,25 @@ mod tests {
 
         assert_eq!(q.full_attention_interval, 4);
         assert_eq!(q.moe, MoeConfig { num_experts: 256, experts_per_token: 8, expert_intermediate: 512, shared_expert_intermediate: 512 });
-        assert_eq!((q.linear_attention.key_heads, q.linear_attention.value_heads, q.linear_attention.conv_kernel), (16, 32, 4));
+        let linear = q.linear_attention.unwrap();
+        assert_eq!((linear.key_heads, linear.value_heads, linear.conv_kernel), (16, 32, 4));
         assert_eq!(q.mrope, Some(MropeConfig { section: vec![11, 11, 10], interleaved: true }));
         assert_eq!((q.mtp_layers, q.tie_word_embeddings), (1, false));
+    }
+
+    #[test]
+    fn text_dtype_takes_precedence_over_the_wrapper_and_legacy_key() {
+        let mut doc: serde_json::Value = serde_json::from_str(&repo_config()).unwrap();
+        doc["dtype"] = "float32".into();
+        doc["text_config"]["torch_dtype"] = "float16".into();
+        assert_eq!(parse_str(&doc.to_string()).unwrap().0.activation_dtype, Some(DType::Bf16));
+        doc["text_config"].as_object_mut().unwrap().remove("dtype");
+        assert_eq!(parse_str(&doc.to_string()).unwrap().0.activation_dtype, Some(DType::F16));
+        doc["text_config"].as_object_mut().unwrap().remove("torch_dtype");
+        assert_eq!(parse_str(&doc.to_string()).unwrap().0.activation_dtype, Some(DType::F32));
+        doc["text_config"]["dtype"] = "int8".into();
+        let err = parse_str(&doc.to_string()).unwrap_err();
+        assert!(err.0.contains("text_config.dtype") && err.0.contains("int8"), "{err}");
     }
 
     #[test]

@@ -20,10 +20,36 @@ use hal_api::ops::gated_delta::{
 use hal_api::shape::DimRange;
 use hal_api::tensor::{TensorMut, TensorRef};
 
+use crate::kv_cache::CachePartAddress;
 use crate::nn::blocks::mlp_module::SHARED_STREAM_TOKENS;
 use crate::nn::blocks::{all_reduce, gemm_workspace, gemma_rms_norm, layer_gemm_workspace, linear, scratch, window, Weight};
-use crate::nn::{Ctx, Inputs, LinearAttnInputs, LinearLayerState, Module, OUT, ParallelSpec, Replay};
+use crate::nn::{Ctx, Inputs, LinearAttnInputs, LinearLayerState, Module, OUT, ParallelSpec, Segment, SegmentCaptureProfile};
 use crate::tensor_mem::{Frame, Tensor};
+
+impl LinearLayerState<'static> {
+    pub(crate) fn from_parts(conv: CachePartAddress, ssm: CachePartAddress, act: DType) -> Result<Self> {
+        // The HAL's conv and scan kernels calculate slot * slab_bytes.
+        fn dense_slots(part: CachePartAddress, rank: usize, dtype: DType) -> Result<TensorRef<'static>> {
+            if part.shape.len() != rank || part.shape.contains(&0) || part.dtype != dtype
+                || part.units_per_page != 1 || part.page_stride != part.slot_stride
+                || part.capacity > i32::MAX as usize
+            {
+                return Err(KernelError::InvalidArgument {
+                    op: "GDN state",
+                    detail: format!("expected dense {dtype:?} slots of rank {rank}, got {:?} with slot bytes {} and page stride {}",
+                        part.shape, part.slot_stride, part.page_stride),
+                });
+            }
+            let mut dims = [part.capacity; 4];
+            dims[1..=rank].copy_from_slice(part.shape);
+            let stride = isize::try_from(part.page_stride / dtype.size_bytes()).map_err(|_| {
+                KernelError::InvalidArgument { op: "GDN state", detail: "state stride exceeds addressable memory".into() }
+            })?;
+            Ok(part.tensor(&dims[..=rank], stride))
+        }
+        Ok(Self { conv: dense_slots(conv, 2, act)?, ssm: dense_slots(ssm, 3, DType::F32)? })
+    }
+}
 
 /// Epsilon of the per-head `q`/`k` L2 norm — FLA's `l2norm` default, not a
 /// checkpoint knob.
@@ -115,13 +141,22 @@ pub struct LinearAttentionWeights<'w> {
 /// all-reduce epilogue — the same epilogue as
 /// [`GatedAttention`](super::GatedAttention).
 pub struct Qwen3GatedDeltaNet<'w> {
-    /// The sub-layer's weights.
-    pub weights: LinearAttentionWeights<'w>,
-    /// The layer's shape knobs.
-    pub cfg: GatedDeltaNetConfig,
-    /// This layer's ordinal among the model's linear-attention layers — the
-    /// index of its pools in [`LinearAttnInputs::layers`](crate::nn::LinearAttnInputs::layers).
-    pub state_index: usize,
+    pub(super) segments: Vec<Box<dyn Segment + 'w>>,
+}
+
+impl<'w> Qwen3GatedDeltaNet<'w> {
+    /// `state_index` selects this layer's pools in [`LinearAttnInputs::layers`].
+    pub fn new(weights: LinearAttentionWeights<'w>, cfg: GatedDeltaNetConfig, state_index: usize) -> Self {
+        let LinearAttentionWeights { input_norm, in_proj_qkvz, in_proj_ba, conv1d, a_log, dt_bias, norm, out_proj } = weights;
+        let segments: Vec<Box<dyn Segment>> = vec![
+            Box::new(Project { cfg, input_norm, in_proj_qkvz, in_proj_ba }),
+            Box::new(Conv { cfg, state_index, conv1d }),
+            Box::new(Prepare { cfg, state_index, a_log, dt_bias }),
+            Box::new(Scan { cfg, state_index, a_log, dt_bias }),
+            Box::new(ProjectOut { cfg, norm, out_proj }),
+        ];
+        Self { segments }
+    }
 }
 
 /// A writable view of a state pool lent through the shared [`Inputs`].
@@ -183,34 +218,8 @@ const G: &str = "gdn.g";
 const BETA: &str = "gdn.beta";
 
 impl Module for Qwen3GatedDeltaNet<'_> {
-    /// Five segments, split so that what must run every step is as small as it can
-    /// be: `project` (norm and the fused input projections), `conv` (the causal
-    /// conv, which walks the batch's sequence boundaries), `prepare` (split into
-    /// heads, L2 norms, gating: elementwise over tokens), `scan` (the gated delta
-    /// rule, which walks the boundaries again) and `project_out` (gated norm,
-    /// out-projection, TP reduce).
-    fn segments(&self) -> usize {
-        5
-    }
-
-    fn replay(&self, segment: usize, inputs: &Inputs<'_>) -> Replay {
-        match segment {
-            // `conv` and `scan` launch over the batch's ragged lengths: replayable
-            // only when the step is graph-stable (one token per sequence). The
-            // rest depend on the token count alone.
-            1 | 3 if !inputs.graph_stable() => Replay::No,
-            _ => Replay::Yes,
-        }
-    }
-
-    fn run_segment<'f>(&self, segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
-        match segment {
-            0 => self.project(h, frame, ctx, inputs.graph_stable()),
-            1 => self.conv(h, frame, ctx, inputs),
-            2 => self.prepare(h, frame, ctx, inputs),
-            3 => self.scan(h, frame, ctx, inputs),
-            _ => self.project_out(h, frame, ctx),
-        }
+    fn segments(&self) -> &[Box<dyn Segment + '_>] {
+        &self.segments
     }
 
     fn name(&self) -> &str {
@@ -218,31 +227,70 @@ impl Module for Qwen3GatedDeltaNet<'_> {
     }
 }
 
-impl Qwen3GatedDeltaNet<'_> {
-    fn project<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, decode: bool) -> Result<()> {
-        let (cfg, w) = (self.cfg, self.weights);
+/// The batch's state binding and sequence boundaries for this layer: the slot
+/// table, this layer's pools, and the attention batch's query `indptr` as the
+/// `cu_seqlens` the kernels take.
+fn binding<'i>(
+    state_index: usize,
+    inputs: &'i Inputs<'i>,
+    tokens: usize,
+) -> Result<(&'i LinearAttnInputs<'i>, &'i LinearLayerState<'i>, GatedDeltaRagged<'i>)> {
+    const OP: &str = "qwen3_gated_deltanet";
+    let linear_in = inputs.linear.as_ref().ok_or_else(|| KernelError::InvalidArgument {
+        op: OP,
+        detail: "a linear-attention layer needs `Inputs::linear`".into(),
+    })?;
+    let pools = linear_in.layers.get(state_index).ok_or_else(|| KernelError::InvalidArgument {
+        op: OP,
+        detail: format!(
+            "state_index {} out of range for {} linear-attention layers",
+            state_index,
+            linear_in.layers.len()
+        ),
+    })?;
+    let cu = inputs.queries;
+    let ragged = GatedDeltaRagged {
+        cu_seqlens_host: cu,
+        cu_seqlens: inputs.qo_indptr,
+        num_sequences: cu.len().saturating_sub(1) as u32,
+        total_tokens: tokens as u32,
+    };
+    Ok((linear_in, pools, ragged))
+}
+
+struct Project<'w> {
+    cfg: GatedDeltaNetConfig,
+    input_norm: TensorRef<'w>,
+    in_proj_qkvz: Weight<'w>,
+    in_proj_ba: Weight<'w>,
+}
+
+impl Segment for Project<'_> {
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let cfg = self.cfg;
         let GdnWidths { value_heads, value_size, conv_dim, .. } = cfg.widths(ctx.spec);
         let gemm_ws = layer_gemm_workspace(ctx.exec, frame);
 
         // The fused projections' outputs, with FP8 block scales kept attached to the
         // resident weights the loader produced.
-        let n = gemma_rms_norm(ctx.exec, frame, h, w.input_norm, cfg.eps)?;
+        let n = gemma_rms_norm(ctx.exec, frame, h, self.input_norm, cfg.eps)?;
         // The b/a projection is a few SMs' worth of work that needs nothing from the
         // q/k/v/z one, so a decode step runs it on the second stream beside it and
         // does not wait for it. It is enqueued after the big GEMM, which therefore
         // starts first. A prefill step keeps both on one stream: it is launch-bound,
         // and the fork and join cost the host more than the overlap saves.
+        let decode = inputs.graph.is_some_and(|mode| mode.uniform_q_len == 1);
         let side = ctx.aux.filter(|_| decode && h.desc().shape.dims[0] <= SHARED_STREAM_TOKENS);
         if let Some(aux) = side {
             aux.wait_for(ctx.exec)?;
         }
-        let qkvz = linear(ctx.exec, frame, gemm_ws, n.as_ref(), w.in_proj_qkvz, ctx.capabilities)?;
+        let qkvz = linear(ctx.exec, frame, gemm_ws, n.as_ref(), self.in_proj_qkvz, ctx.capabilities)?;
         let ba = match side {
             Some(aux) => {
                 let ws = gemm_workspace(aux, frame);
-                linear(aux, frame, ws, n.as_ref(), w.in_proj_ba, ctx.capabilities)?
+                linear(aux, frame, ws, n.as_ref(), self.in_proj_ba, ctx.capabilities)?
             }
-            None => linear(ctx.exec, frame, gemm_ws, n.as_ref(), w.in_proj_ba, ctx.capabilities)?,
+            None => linear(ctx.exec, frame, gemm_ws, n.as_ref(), self.in_proj_ba, ctx.capabilities)?,
         };
         if let Some(aux) = side {
             ctx.exec.wait_for(aux)?;
@@ -260,54 +308,35 @@ impl Qwen3GatedDeltaNet<'_> {
         frame.put(A, a);
         Ok(())
     }
+}
 
-    /// The batch's state binding and sequence boundaries for this layer: the slot
-    /// table, this layer's pools, and the attention batch's query `indptr` as the
-    /// `cu_seqlens` the kernels take.
-    fn binding<'i>(
-        &self,
-        inputs: &'i Inputs<'i>,
-        tokens: usize,
-    ) -> Result<(&'i LinearAttnInputs<'i>, &'i LinearLayerState<'i>, GatedDeltaRagged<'i>)> {
-        const OP: &str = "qwen3_gated_deltanet";
-        let linear_in = inputs.linear.as_ref().ok_or_else(|| KernelError::InvalidArgument {
-            op: OP,
-            detail: "a linear-attention layer needs `Inputs::linear`".into(),
-        })?;
-        let pools = linear_in.layers.get(self.state_index).ok_or_else(|| KernelError::InvalidArgument {
-            op: OP,
-            detail: format!(
-                "state_index {} out of range for {} linear-attention layers",
-                self.state_index,
-                linear_in.layers.len()
-            ),
-        })?;
-        let cu = inputs.ragged.qo_indptr_host;
-        let ragged = GatedDeltaRagged {
-            cu_seqlens_host: cu,
-            cu_seqlens: inputs.ragged.qo_indptr,
-            num_sequences: cu.len().saturating_sub(1) as u32,
-            total_tokens: tokens as u32,
-        };
-        Ok((linear_in, pools, ragged))
+struct Conv<'w> {
+    cfg: GatedDeltaNetConfig,
+    state_index: usize,
+    conv1d: TensorRef<'w>,
+}
+
+impl Segment for Conv<'_> {
+    fn capture_profile(&self) -> SegmentCaptureProfile {
+        SegmentCaptureProfile { requires_query_len_bound: true, ..Default::default() }
     }
 
     /// Depthwise causal conv (+SiLU) over the packed `q|k|v`, seeded from and
     /// writing back to each sequence's rolling window. The slots are zeroed on
     /// allocation, so seeding is always right — a fresh request's window is all
     /// zeros.
-    fn conv<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
         let tokens = h.desc().shape.dims[0];
         let dtype = h.desc().dtype;
         let GdnWidths { key_size, value_size, .. } = self.cfg.widths(ctx.spec);
-        let (linear_in, pools, ragged) = self.binding(inputs, tokens)?;
+        let (linear_in, pools, ragged) = binding(self.state_index, inputs, tokens)?;
         let qkv = frame.take(QKV)?;
         // The convolved `q | k | v` goes straight into three tensors, so nothing has to cut
         // them out of one afterwards.
         let (mut q, mut k, mut v) =
             (frame.tensor(dtype, &[tokens, key_size]), frame.tensor(dtype, &[tokens, key_size]), frame.tensor(dtype, &[tokens, value_size]));
         let out = CausalConv1dOut::Split { q: q.as_mut(), k: k.as_mut(), v: v.as_mut() };
-        let data = CausalConv1dData { x: qkv.as_ref(), weight: self.weights.conv1d, out };
+        let data = CausalConv1dData { x: qkv.as_ref(), weight: self.conv1d, out };
         let state = CausalConv1dState {
             pool: pool_mut(pools.conv),
             state_indices: linear_in.slots,
@@ -317,18 +346,28 @@ impl Qwen3GatedDeltaNet<'_> {
         let mut opts = CausalConv1dOpts::default();
         opts.use_initial_state = true;
         opts.silu = true;
+        opts.max_seq_len_bound = inputs.query_len_bound();
         ctx.exec.causal_conv1d(&ragged, &data, state, &opts)?;
         frame.put(Q, q);
         frame.put(K, k);
         frame.put(V, v);
         Ok(())
     }
+}
 
+struct Prepare<'w> {
+    cfg: GatedDeltaNetConfig,
+    state_index: usize,
+    a_log: TensorRef<'w>,
+    dt_bias: TensorRef<'w>,
+}
+
+impl Segment for Prepare<'_> {
     /// Views the conv's `q`, `k`, `v` per head, normalises `q` and `k`, and — when the
     /// scan will be the chunked prefill kernel — forms its gates. Every launch is
     /// elementwise over tokens: nothing here reads the batch's lengths.
-    fn prepare<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
-        let (cfg, w) = (self.cfg, self.weights);
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let cfg = self.cfg;
         let tokens = h.desc().shape.dims[0];
         let (kd, vd) = (cfg.key_head_dim, cfg.value_head_dim);
         let GdnWidths { key_heads, value_heads, .. } = cfg.widths(ctx.spec);
@@ -348,7 +387,7 @@ impl Qwen3GatedDeltaNet<'_> {
         }
 
         let (a, b) = (frame.take(A)?, frame.take(B)?);
-        let (_, _, ragged) = self.binding(inputs, tokens)?;
+        let (_, _, ragged) = binding(self.state_index, inputs, tokens)?;
         if tokens == ragged.num_sequences as usize {
             // One token per sequence (decode, or a one-token chunk — the same
             // step): the recurrent update takes the raw `a`/`b` and forms the
@@ -362,8 +401,8 @@ impl Qwen3GatedDeltaNet<'_> {
             let gating = GdnGatingData {
                 a: a.as_ref(),
                 b: b.as_ref(),
-                a_log: w.a_log,
-                dt_bias: w.dt_bias,
+                a_log: self.a_log,
+                dt_bias: self.dt_bias,
                 g: g.as_mut(),
                 beta: beta.as_mut(),
             };
@@ -376,16 +415,29 @@ impl Qwen3GatedDeltaNet<'_> {
         frame.put(V, v);
         Ok(())
     }
+}
+
+struct Scan<'w> {
+    cfg: GatedDeltaNetConfig,
+    state_index: usize,
+    a_log: TensorRef<'w>,
+    dt_bias: TensorRef<'w>,
+}
+
+impl Segment for Scan<'_> {
+    fn capture_profile(&self) -> SegmentCaptureProfile {
+        SegmentCaptureProfile { requires_query_len_bound: true, ..Default::default() }
+    }
 
     /// The gated delta rule, seeded from and writing back to each sequence's
     /// recurrent state.
-    fn scan<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
-        let (cfg, w) = (self.cfg, self.weights);
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let cfg = self.cfg;
         let tokens = h.desc().shape.dims[0];
         let dtype = h.desc().dtype;
         let (kd, vd) = (cfg.key_head_dim, cfg.value_head_dim);
         let GdnWidths { key_heads, value_heads, .. } = cfg.widths(ctx.spec);
-        let (linear_in, pools, ragged) = self.binding(inputs, tokens)?;
+        let (linear_in, pools, ragged) = binding(self.state_index, inputs, tokens)?;
         let (q, k, v) = (frame.take(Q)?, frame.take(K)?, frame.take(V)?);
 
         let shape = GatedDeltaShape {
@@ -411,8 +463,8 @@ impl Qwen3GatedDeltaNet<'_> {
                 out: core.as_mut(),
                 a: a.as_ref(),
                 b: b.as_ref(),
-                a_log: w.a_log,
-                dt_bias: w.dt_bias,
+                a_log: self.a_log,
+                dt_bias: self.dt_bias,
             };
             ctx.exec.gated_delta_decode(&shape, &data, state)?;
         } else {
@@ -427,15 +479,24 @@ impl Qwen3GatedDeltaNet<'_> {
             };
             let mut opts = GatedDeltaPrefillOpts::default();
             opts.use_initial_state = true;
+            opts.max_seq_len_bound = inputs.query_len_bound();
             let ws = scratch(frame, ctx.exec.gated_delta_prefill_workspace_size(&shape, q.desc().dtype, tokens));
             ctx.exec.gated_delta_prefill(&shape, &ragged, &data, state, &opts, ws)?;
         }
         frame.put(CORE, core);
         Ok(())
     }
+}
 
-    fn project_out<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>) -> Result<()> {
-        let (cfg, w) = (self.cfg, self.weights);
+struct ProjectOut<'w> {
+    cfg: GatedDeltaNetConfig,
+    norm: TensorRef<'w>,
+    out_proj: Weight<'w>,
+}
+
+impl Segment for ProjectOut<'_> {
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, _inputs: &Inputs<'_>) -> Result<()> {
+        let cfg = self.cfg;
         let dims = h.desc().shape;
         let (tokens, hidden) = (dims.dims[0], dims.dims[1]);
         let vd = cfg.value_head_dim;
@@ -449,13 +510,13 @@ impl Qwen3GatedDeltaNet<'_> {
         {
             let gate = head_rows(&z, value_heads, vd);
             let (o, x) = core.as_inout();
-            ctx.exec.rms_norm_gated(o, x, gate, w.norm, cfg.eps)?;
+            ctx.exec.rms_norm_gated(o, x, gate, self.norm, cfg.eps)?;
         }
 
         // out_proj: `[tokens, value_size]` back to the residual width.
         // Row-parallel, so the ranks' partials are summed by the all-reduce.
         let flat = redescribe(&core, &[tokens, value_size]);
-        let out = linear(ctx.exec, frame, gemm_ws, flat, w.out_proj, ctx.capabilities)?;
+        let out = linear(ctx.exec, frame, gemm_ws, flat, self.out_proj, ctx.capabilities)?;
         debug_assert_eq!(
             out.desc().shape.dims[1],
             hidden,
@@ -487,7 +548,7 @@ mod tests {
 
     use crate::nn::blocks::{contiguous, TransformerLayer, TokenMixer};
     use crate::config::DecoderConfig;
-    use crate::nn::blocks::{MlpModule, MlpWeights};
+    use crate::nn::blocks::MlpWeights;
     use crate::nn::{ForwardBatch, LinearAttnInputs, LinearLayerState};
     use crate::tensor_mem::DeviceArena;
     use crate::testutil::{download, download_bf16, placeholder_fp8_weight, tiny_moe, upload, upload_bf16, upload_i32, view};
@@ -659,8 +720,8 @@ mod tests {
 
         let mlp_norm = staged_bf16(&[h], &|_| 0.0);
         let moe = tiny_moe(&|d| staged_bf16(d, &|i| ((i as f32) * 0.013).sin() * 0.02), h);
-        let layer = Qwen3GatedDeltaNet {
-            weights: LinearAttentionWeights {
+        let layer = Qwen3GatedDeltaNet::new(
+            LinearAttentionWeights {
                 input_norm: view(&input_norm),
                 in_proj_qkvz: placeholder_fp8_weight(&pf, wd.conv_dim + wd.value_size, h),
                 in_proj_ba: Weight::Float(view(&ba_w)),
@@ -670,17 +731,16 @@ mod tests {
                 norm: view(&norm),
                 out_proj: placeholder_fp8_weight(&pf, h, wd.value_size),
             },
-            cfg: c,
-            state_index: 0,
-        };
+            c,
+            0,
+        );
         // Either the bare mixer, or the whole decoder layer (mixer + residual +
         // MLP + residual) around it.
         let decoder_layer;
         let module: &dyn Module = if with_mlp {
-            decoder_layer = TransformerLayer {
-                mixer: Some(TokenMixer::Linear(layer)),
-                mlp: MlpModule { weights: MlpWeights { norm: view(&mlp_norm), moe }, cfg: decoder(), top_k: 1 },
-            };
+            decoder_layer = TransformerLayer::new(
+                Some(TokenMixer::Linear(layer)), MlpWeights { norm: view(&mlp_norm), moe }, decoder(), 1,
+            );
             &decoder_layer
         } else {
             &layer
@@ -1061,8 +1121,8 @@ mod tests {
         upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
         let input = bf(&[T, h], &x);
 
-        let layer = Qwen3GatedDeltaNet {
-            weights: LinearAttentionWeights {
+        let layer = Qwen3GatedDeltaNet::new(
+            LinearAttentionWeights {
                 input_norm: view(&input_norm),
                 in_proj_qkvz: Weight::Float(view(&qkvz_w)),
                 in_proj_ba: Weight::Float(view(&ba_w)),
@@ -1072,9 +1132,9 @@ mod tests {
                 norm: view(&norm),
                 out_proj: Weight::Float(view(&out_w)),
             },
-            cfg: c,
-            state_index: 0,
-        };
+            c,
+            0,
+        );
         let states = [LinearLayerState { conv: view(&conv_pool), ssm: view(&ssm_pool) }];
         let slots_host = [0i32];
         let linear_in = LinearAttnInputs { slots_host: &slots_host, slots: slots.ptr(), pool_size: 1, layers: &states };
@@ -1096,10 +1156,10 @@ mod tests {
                 let batch =
                     ForwardBatch::stub_single_request(frame, cx, &decoder(), pos, len)?.with_linear(linear_in);
                 let inputs = batch.inputs(cx)?;
-                // A step that is not graph-stable keeps only the two launches
+                // A ragged strategy keeps only the two launches
                 // that walk the batch's lengths out of any graph.
-                let replay: Vec<_> = (0..layer.segments()).map(|i| layer.replay(i, &inputs)).collect();
-                assert_eq!(replay, [Replay::Yes, Replay::No, Replay::Yes, Replay::No, Replay::Yes]);
+                let replay: Vec<_> = layer.segments().iter().map(|segment| inputs.segment_replayable(&segment.capture_profile())).collect();
+                assert_eq!(replay, [true, false, true, false, true]);
                 let out = layer.forward(&hidden, frame, cx, &inputs)?;
                 let bytes = len * h * 2;
                 let pin = frame.pinned_scratch(bytes);

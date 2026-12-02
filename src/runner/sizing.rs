@@ -33,7 +33,7 @@
 
 use hal_api::error::Result;
 
-use super::{ForwardMode, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepBatch, StepRows};
+use super::{StepForward, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepBatch, StepRows};
 use crate::kv_cache::{KvCacheManager, KvPageTable};
 use crate::tensor_mem::DeviceArena;
 
@@ -100,19 +100,10 @@ impl<'w> ModelRunner<'w> {
     pub(super) fn size_arena(&mut self, kv: &KvCacheManager) -> Result<()> {
         self.exec.set_sizing(true);
         let eager = self.worst_step(kv);
-        let graph = self.size_graph();
+        let (graph_bytes, graph_pinned) = self.size_recordings();
         self.exec.set_sizing(false);
-        let (mut bytes, mut pinned) = eager?;
-        match graph {
-            Ok((b, p)) => (bytes, pinned) = (bytes.max(b), pinned.max(p)),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not size the decode graph step; decode runs eagerly");
-                if let Some(g) = self.graphs.as_mut() {
-                    g.turn_off();
-                }
-            }
-        }
-        self.arena = Some(DeviceArena::with_pinned(self.ctx.clone(), bytes, pinned)?);
+        let (bytes, pinned) = eager?;
+        self.arena = Some(DeviceArena::with_pinned(self.ctx.clone(), bytes.max(graph_bytes), pinned.max(graph_pinned))?);
         Ok(())
     }
 
@@ -163,10 +154,20 @@ impl<'w> ModelRunner<'w> {
             .enumerate()
             .map(|(i, _)| SeqStep { table: &tables[i], tokens: &tokens[i], sample: params.get(i).copied() })
             .collect();
-        let rows = StepRows::build(&StepBatch { seqs: &seqs }, self.instance.cache())?;
+        let rows = StepRows::build(&StepBatch { kv, seqs: &seqs }, &self.instance)?;
         let counting = self.sizing_arena();
         let frame = counting.frame();
-        self.forward_and_sample(&counting, &frame, &rows, ForwardMode::Eager)?;
+        let meta = self.instance.prepare_cache_step(&rows.cache, &self.instance.layout(&rows.cache), None)?;
+        self.forward_and_sample(
+            &counting,
+            &frame,
+            &rows,
+            &StepForward {
+                slot: None,
+                meta: &meta,
+                segment_policy: crate::nn::replay_none,
+            },
+        )?;
         drop(frame);
         Ok((counting.high_water(), counting.pinned_high_water()))
     }

@@ -8,8 +8,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use hal_api::error::{KernelError, Result};
+use hal_api::shape::{Layout as TensorLayout, MAX_RANK, Shape};
 use hal_api::stream::Stream;
-use hal_api::tensor::DevicePtr;
+use hal_api::tensor::{DevicePtr, TensorDesc, TensorRef};
 
 use super::cache_spec::{CacheSpec, Family, LayoutKind, Page, PartSpec};
 use super::vmm::VmmManager;
@@ -45,6 +46,38 @@ pub struct Operand {
     pub page_stride: usize,
 }
 
+/// Address of slot zero of page zero for one layer part. Both strides are bytes.
+/// The pool owns the reservation throughout the lifetime of its bound model.
+#[derive(Clone, Debug)]
+pub struct CachePartAddress<'a> {
+    pub base: DevicePtr,
+    pub device: hal_api::device::DeviceId,
+    pub page_stride: usize,
+    pub slot_stride: usize,
+    pub capacity: usize,
+    pub units_per_page: usize,
+    pub shape: &'a [usize],
+    pub dtype: hal_api::dtype::DType,
+}
+
+impl CachePartAddress<'_> {
+    /// Build a tensor descriptor at the part's base. The caller supplies dimensions and strides
+    /// valid for this reservation and keeps its manager alive while in use.
+    pub(crate) fn tensor(&self, dims: &[usize], page_stride_elements: isize) -> TensorRef<'static> {
+        let mut shape = Shape { rank: dims.len() as u8, dims: [0; MAX_RANK] };
+        shape.dims[..dims.len()].copy_from_slice(dims);
+        let mut strides = hal_api::shape::Strides::row_major(&shape);
+        let layout = if strides.strides[0] == page_stride_elements {
+            TensorLayout::Contiguous
+        } else {
+            strides.strides[0] = page_stride_elements;
+            TensorLayout::Strided(strides)
+        };
+        let desc = TensorDesc { dtype: self.dtype, shape, layout };
+        TensorRef { ptr: self.base, desc, device: self.device, lifetime: core::marker::PhantomData }
+    }
+}
+
 /// How pages deploy across the reservation — ONE implementation per
 /// arrangement; the concrete type IS the layout kind (the CacheSpec
 /// principle applied to geometry: all differences below this trait, the
@@ -62,6 +95,9 @@ pub trait Layout: Send + Sync {
     /// one record) — consumers' single-copy fast path is just
     /// `len() == 1`, no variant to match on.
     fn slices(&self, page: Page) -> Vec<Range<usize>>;
+
+    /// Enqueues a zero fill for every byte of one page on the caller's stream.
+    fn clear_page(&self, stream: &dyn Stream, base: DevicePtr, page: Page) -> Result<()>;
 
     /// The addressing facts for one (layer, part) (see [`Operand`]) — what
     /// the ModelRunner composes kernel operands from.
@@ -157,6 +193,22 @@ impl Layout for LayerMajorLayout {
         self.regions.iter().map(|r| r.offset + q * r.stride..r.offset + (q + 1) * r.stride).collect()
     }
 
+    fn clear_page(&self, stream: &dyn Stream, base: DevicePtr, page: Page) -> Result<()> {
+        let layers = self.regions.len() / self.parts_per_layer;
+        // Each layer repeats the same part regions over the pool's full capacity.
+        let layer_pitch = self.regions.get(self.parts_per_layer).map(|region| region.offset);
+        for part in &self.regions[..self.parts_per_layer] {
+            let offset = part.offset + page as usize * part.stride;
+            let dst = DevicePtr { byte_offset: base.byte_offset + offset, ..base };
+            if let Some(pitch) = layer_pitch {
+                stream.memset_d8_2d(dst, pitch, 0, part.stride, layers)?;
+            } else {
+                stream.memset_d8(dst, 0, part.stride)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `(offset, stride)` straight from the region table.
     fn operand(&self, layer: usize, part: usize) -> Operand {
         let r = &self.regions[layer * self.parts_per_layer + part];
@@ -212,6 +264,11 @@ impl Layout for TokenMajorLayout {
     fn slices(&self, page: Page) -> Vec<Range<usize>> {
         let q = page as usize;
         vec![q * self.page_bytes..(q + 1) * self.page_bytes]
+    }
+
+    fn clear_page(&self, stream: &dyn Stream, base: DevicePtr, page: Page) -> Result<()> {
+        let dst = DevicePtr { byte_offset: base.byte_offset + page as usize * self.page_bytes, ..base };
+        stream.memset_d8(dst, 0, self.page_bytes)
     }
 
     /// `(in-record offset, page_bytes)` for every part.
@@ -363,6 +420,33 @@ impl KvCachePool {
     /// operands (an owned Arc — no borrow conflicts).
     pub fn layout(&self) -> Arc<dyn Layout> {
         self.layout.clone()
+    }
+
+    /// Returns the static address facts for one layer part. The layout kind is
+    /// resolved here, so callers only combine this result with a page id and
+    /// an in-page unit slot.
+    pub(crate) fn part_address(&self, layer: usize, part: usize) -> Result<CachePartAddress<'_>> {
+        let spec = self.spec.parts().get(part).ok_or_else(|| KernelError::InvalidArgument {
+            op: "kv_cache.part_address",
+            detail: format!("part {part} is outside the {}-part pool", self.spec.parts().len()),
+        })?;
+        if layer >= self.spec.layers() {
+            return Err(KernelError::InvalidArgument {
+                op: "kv_cache.part_address",
+                detail: format!("layer {layer} is outside the {}-layer pool", self.spec.layers()),
+            });
+        }
+        let op = self.layout.operand(layer, part);
+        Ok(CachePartAddress {
+            base: self.ptr(op.offset),
+            device: self.vmm.device(),
+            page_stride: op.page_stride,
+            slot_stride: unit_bytes(spec),
+            capacity: self.capacity,
+            units_per_page: self.spec.units_per_page(),
+            shape: &spec.shape,
+            dtype: spec.dtype,
+        })
     }
 
     /// Bytes of one page, over all of its slices: the unit a capacity is counted in.
@@ -730,6 +814,12 @@ mod tests {
         }
         fn copy_h2d(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
             self.inner.copy_h2d(dst, src, len)
+        }
+        fn memset_d8(&self, dst: DevicePtr, value: u8, len: usize) -> Result<()> {
+            self.inner.memset_d8(dst, value, len)
+        }
+        fn memset_d8_2d(&self, dst: DevicePtr, pitch: usize, value: u8, width: usize, height: usize) -> Result<()> {
+            self.inner.memset_d8_2d(dst, pitch, value, width, height)
         }
         fn copy_d2h(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
             self.inner.copy_d2h(dst, src, len)

@@ -90,15 +90,12 @@ pub fn weights(cfg: &ModelConfig, extra: &Qwen35Config) -> Qwen35Weights {
             input_norm: norm("input_layernorm"),
             mixer: match kind {
                 LayerKind::FullAttention => Mixer::Full(FullAttention::new(d, quant)),
-                LayerKind::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
-                    h,
-                    la.key_heads,
-                    la.key_head_dim,
-                    la.value_heads,
-                    la.value_head_dim,
-                    la.conv_kernel,
-                    quant,
-                )),
+                LayerKind::LinearAttention => {
+                    let la = la.as_ref().expect("linear layers have a parsed GDN config");
+                    Mixer::Linear(GatedDeltaNet::new(
+                        h, la.key_heads, la.key_head_dim, la.value_heads, la.value_head_dim, la.conv_kernel, quant,
+                    ))
+                }
             },
             post_norm: norm("post_attention_layernorm"),
             ffn: SparseMoe::new(

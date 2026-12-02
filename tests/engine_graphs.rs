@@ -1,10 +1,11 @@
-//! The engine with `decode_graphs` on must generate what it does with them off.
+//! Graph and eager startup modes must generate the same tokens.
 //!
 //! Four greedy requests of different lengths share a decode batch, so the graph
 //! engine's decode steps run on padded buckets (4 requests on bucket 4, then
 //! fewer as they finish). Both engines load the same random weights. Without a
-//! backend that records graphs the flag is a no-op and the test still holds.
+//! backend that records graphs both modes execute eagerly.
 
+use velos_infer::runner::ExecutionMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,11 +44,11 @@ fn runnable() -> bool {
 
 /// Generates `lens.len()` greedy requests to completion, returning each one's
 /// tokens and the wall time.
-fn generate(decode_graphs: bool, lens: &[usize], outputs: usize) -> (HashMap<u64, Vec<u32>>, Duration) {
+fn generate(mode: ExecutionMode, lens: &[usize], outputs: usize) -> (HashMap<u64, Vec<u32>>, Duration) {
     let mut cfg = EngineConfig::new(fixture());
     cfg.max_num_seqs = 8;
     cfg.max_model_len = Some(256);
-    cfg.decode_graphs = decode_graphs;
+    cfg.mode = mode;
     cfg.kv_premap_fraction = 0.0;
     let (commands, commands_rx) = mpsc::channel();
     let (events_tx, events) = mpsc::channel();
@@ -88,8 +89,8 @@ fn decode_graphs_generate_what_eager_decode_does() {
         return;
     }
     let lens = [5, 17, 3, 30];
-    let (eager, t_eager) = generate(false, &lens, 24);
-    let (graph, t_graph) = generate(true, &lens, 24);
+    let (eager, t_eager) = generate(ExecutionMode::Eager, &lens, 24);
+    let (graph, t_graph) = generate(ExecutionMode::Graph, &lens, 24);
     eprintln!("generated {} tokens per request: eager {t_eager:?}, graphs {t_graph:?}", 24);
     assert_eq!(eager.len(), lens.len());
     for id in 0..lens.len() as u64 {
@@ -98,10 +99,8 @@ fn decode_graphs_generate_what_eager_decode_does() {
     }
 }
 
-/// The graphs' padding row keeps a page and a state slot of every pool for the
-/// engine's life. The pools are sized to hold them besides the requests, so a cache
-/// that fits exactly one request of the longest context, with no spare state slot,
-/// still starts and serves it.
+/// Graph padding owns a private K/V page. A request can use the entire
+/// configured token budget and the only recurrent state slot.
 #[test]
 fn decode_graphs_leave_the_whole_cache_to_the_requests() {
     if !runnable() {
@@ -113,7 +112,7 @@ fn decode_graphs_leave_the_whole_cache_to_the_requests() {
     cfg.max_model_len = Some(32);
     cfg.kv_cache_tokens = Some(32); // two pages: one request of 32 tokens, nothing spare
     cfg.prefix_state_slots = Some(0); // one state slot: that request's
-    cfg.decode_graphs = true;
+    cfg.mode = ExecutionMode::Graph;
     cfg.kv_premap_fraction = 0.0;
     let (commands, commands_rx) = mpsc::channel();
     let (events_tx, events) = mpsc::channel();

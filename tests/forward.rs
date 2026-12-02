@@ -251,7 +251,7 @@ fn load_weights(r: &Rank, family: &dyn ModelFamily, ckpt: Option<&Checkpoint>) -
 /// over it.
 fn build_model<'w>(r: &Rank, family: &dyn ModelFamily, slab: &'w WeightSlab) -> Model<'w> {
     family.check_weight_meta(&r.at, slab).unwrap();
-    let model = family.build_model(slab).unwrap();
+    let model = family.build_model(slab, r.at).unwrap();
     assert_eq!(model.n_layers(), family.config().n_layers());
     model
 }

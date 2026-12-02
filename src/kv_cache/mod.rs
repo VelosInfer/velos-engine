@@ -28,14 +28,14 @@ mod prefix_cache;
 mod vmm;
 
 pub use cache_spec::{
-    AppendCacheSpec, CacheSpec, CacheSpecCore, Family, LayoutKind, PartSpec, RollingCacheSpec, Page,
+    AppendCacheSpec, CacheSlot, CacheSpec, CacheSpecCore, Family, LayoutKind, PartSpec, RollingCacheSpec, Page, PoolId,
 };
 pub use context::{
     AllocateOutcome, CacheConstraints, CacheError, CacheResult, ContextCache, KvContext, PrefixHit, Span,
 };
 pub use kv_cache_manager::{KvCacheManager, KvPageTable, PrefixSegment, ReuseFrontier};
 pub use kv_cache_pool::{
-    build_layout, KvCachePool, LayerMajorLayout, Layout, Operand, TokenMajorLayout,
+    build_layout, CachePartAddress, KvCachePool, LayerMajorLayout, Layout, Operand, TokenMajorLayout,
 };
 pub use prefix_cache::{PrefixCache, PrefixMatch};
 pub use vmm::VmmManager;
@@ -43,7 +43,7 @@ pub use vmm::VmmManager;
 /// Opens the selected backend's first device for kv_cache tests, or `None`
 /// (with a note) when this host has no device or the device offers no VMM.
 #[cfg(test)]
-fn test_ctx() -> Option<std::sync::Arc<dyn hal_api::backend::DeviceContext>> {
+pub(crate) fn test_ctx() -> Option<std::sync::Arc<dyn hal_api::backend::DeviceContext>> {
     crate::register();
     let backend = hal_api::Registry::global().select_best().ok()?;
     let device = *backend.devices().unwrap_or_default().first()?;
@@ -55,5 +55,4 @@ fn test_ctx() -> Option<std::sync::Arc<dyn hal_api::backend::DeviceContext>> {
     Some(ctx)
 }
 
-// State bindings must use the same byte packing as the pools.
-pub(crate) use kv_cache_pool::unit_bytes as part_bytes;
+pub(crate) use kv_cache_manager::extend_alignment;

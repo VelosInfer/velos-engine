@@ -37,7 +37,8 @@ pub trait ModelFamily: Send + Sync {
     fn check_weight_meta(&self, at: &Placement, w: &dyn WeightLookup) -> WeightResult<()>;
 
     /// Looks the whole model up in the resident weights `w` and assembles it
-    /// from the shared block pool ([`crate::nn::blocks`]). Expects `w` to have
+    /// from the shared block pool ([`crate::nn::blocks`]), declaring this rank’s
+    /// cache operands from the model config and resident weights. Expects `w` to have
     /// passed [`check_weight_meta`](Self::check_weight_meta) for this rank.
-    fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>>;
+    fn build_model<'w>(&self, w: &'w dyn WeightLookup, at: Placement) -> WeightResult<Model<'w>>;
 }

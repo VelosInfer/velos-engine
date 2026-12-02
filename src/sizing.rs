@@ -51,6 +51,7 @@ mod tests {
 
     fn cfg() -> ModelConfig {
         ModelConfig {
+            activation_dtype: Some(DType::Bf16),
             layers: vec![LayerKind::FullAttention; 3],
             decoder: DecoderConfig {
                 hidden: H,
@@ -101,7 +102,11 @@ mod tests {
             lm_head: crate::testutil::placeholder_fp8_weight(frame, vocab, H),
             eps: c.decoder.eps,
         };
-        Model::new(crate::testutil::view(&frame.tensor(DType::Bf16, &[vocab, H])), layers, post)
+        let config = crate::nn::InstanceConfig {
+            decoder: c.decoder, placement: crate::nn::Placement { spec, tp_rank: 0, ep_rank: 0 }, act: DType::Bf16,
+        };
+        Model::new(crate::testutil::view(&frame.tensor(DType::Bf16, &[vocab, H])), layers, post, config,
+            Vec::new(), Default::default(), crate::models::qwen3_5::kv_binding::Qwen35CacheBinder::default())
     }
 
     #[test]

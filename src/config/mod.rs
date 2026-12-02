@@ -12,6 +12,7 @@ pub mod qwen3_5;
 
 use std::fmt;
 
+use hal_api::dtype::DType;
 use hal_api::ops::position::RopeParams;
 
 /// The checkpoint knobs a decoder block reads — shape, norm epsilon and the
@@ -60,6 +61,8 @@ pub enum QuantConfig {
 /// Architecture-level shape config (no data values).
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
+    /// Activation dtype declared by the text model. Older configs may omit it.
+    pub activation_dtype: Option<DType>,
     /// Kind of each decoder layer, in execution order.
     pub layers: Vec<LayerKind>,
     /// The knobs every decoder layer's blocks read.

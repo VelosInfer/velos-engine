@@ -66,7 +66,7 @@ fn loads_and_checks_the_real_four_layer_model_per_rank() {
         family.check_weight_meta(&at, &slab).unwrap();
         let err = family.check_weight_meta(&at_for_tp1(), &slab).unwrap_err().0;
         assert!(err.contains("the model expects"), "a slab loaded for 2 ranks is not one rank's: {err}");
-        let model = family.build_model(&slab).unwrap();
+        let model = family.build_model(&slab, at).unwrap();
         assert_eq!(model.n_layers(), family.config().n_layers(), "one block per layer");
         drop(model);
 

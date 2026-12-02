@@ -99,44 +99,19 @@ pub fn linear_config(
     }
 }
 
-/// An append pool plus a state pool for this rank's decoder layers.
+/// Allocate the built model's declared pools with the same small test capacity.
 pub fn cache_manager(
     ctx: &Arc<dyn DeviceContext>,
-    c: &velos_infer::config::ModelConfig,
-    lin: velos_infer::nn::blocks::GatedDeltaNetConfig,
-    spec: velos_infer::nn::ParallelSpec,
+    model: &velos_infer::nn::Model<'_>,
     pages: usize,
 ) -> velos_infer::kv_cache::KvCacheManager {
-    use hal_api::dtype::DType;
-    use velos_infer::config::LayerKind;
-    use velos_infer::kv_cache::{
-        AppendCacheSpec, CacheSpec, KvCacheManager, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout,
-    };
-    let count = |kind| c.layers.iter().filter(|&&k| k == kind).count();
-    let d = c.decoder;
-    let kv = PartSpec { shape: vec![spec.shard(d.kv_heads as usize), d.head_dim as usize], dtype: DType::Bf16 };
-    let w = lin.widths(spec);
-    let specs: Vec<Arc<dyn CacheSpec>> = vec![
-        Arc::new(AppendCacheSpec::new(1, d.page_size as usize, count(LayerKind::FullAttention), vec![kv.clone(), kv])),
-        Arc::new(RollingCacheSpec::new(
-            1,
-            1,
-            count(LayerKind::LinearAttention),
-            vec![
-                PartSpec { shape: vec![w.conv_dim, lin.conv_kernel - 1], dtype: DType::Bf16 },
-                PartSpec { shape: vec![w.value_heads, lin.value_head_dim, lin.key_head_dim], dtype: DType::F32 },
-            ],
-            0,
-        )),
-    ];
-    KvCacheManager::new(
-        specs
-            .into_iter()
-            .map(|s| {
-                let bytes = build_layout(s.layout(), s.layers(), s.parts(), s.units_per_page(), 1).page_bytes();
-                let vmm = VmmManager::new(ctx.clone(), pages * bytes, 1).unwrap();
-                KvCachePool::new(s, vmm, ctx.default_stream().clone()).unwrap()
-            })
-            .collect(),
-    )
+    use velos_infer::kv_cache::{KvCacheManager, KvCachePool, VmmManager, build_layout};
+    let mut pools = Vec::new();
+    for pool in model.cache_pools() {
+        let spec = pool.clone().with_checkpoint_gap(0);
+        let bytes = build_layout(spec.layout(), spec.layers(), spec.parts(), spec.units_per_page(), 1).page_bytes();
+        let vmm = VmmManager::new(ctx.clone(), pages * bytes, 1).unwrap();
+        pools.push(KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap());
+    }
+    KvCacheManager::new(pools)
 }

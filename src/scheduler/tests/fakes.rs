@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::kv_cache::{
-    AllocateOutcome, CacheConstraints, CacheResult, ContextCache, KvPageTable, PrefixHit, Span,
+    AllocateOutcome, CacheConstraints, CacheResult, ContextCache, KvCacheManager, KvPageTable, PrefixHit, Span,
 };
 use crate::runner::{StepBatch, StepError, StepOutput, StepRunner, TokenLogprobs};
 use crate::scheduler::types::{CacheNamespace, RequestId, TokenId};
@@ -38,6 +38,7 @@ pub struct CacheState {
 }
 
 pub struct FakeCache {
+    manager: KvCacheManager,
     pub state: Arc<Mutex<CacheState>>,
     /// 页表本身（只有 token 数，没有页）；`CacheState::tables` 是同一份的计数。
     tables: HashMap<u64, KvPageTable>,
@@ -45,7 +46,7 @@ pub struct FakeCache {
 
 impl FakeCache {
     pub fn new(state: Arc<Mutex<CacheState>>) -> Self {
-        Self { state, tables: HashMap::new() }
+        Self { state, tables: HashMap::new(), manager: KvCacheManager::new(Vec::new()) }
     }
 }
 
@@ -111,6 +112,10 @@ impl ContextCache for FakeCache {
         }
         s.pending = spans.to_vec();
         Ok(())
+    }
+
+    fn manager(&self) -> &KvCacheManager {
+        &self.manager
     }
 
     fn table(&self, key: u64) -> Option<&KvPageTable> {

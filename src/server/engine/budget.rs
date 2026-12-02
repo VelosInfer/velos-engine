@@ -4,7 +4,7 @@
 //! The order, which `serve` follows, is the point:
 //!
 //! 1. weights, then the activation arena (sized once for the step limits) and the
-//!    decode graphs' fixed buffers: all allocated up front;
+//!    resident plan and graph buffers: all allocated up front;
 //! 2. the KV pools reserve address space only, so their size is a *cap on the
 //!    physical they may map*, not memory held: what the device still has free, times
 //!    `gpu_memory_utilization`, shared out over the pools ([`derive_limits`]);
@@ -34,6 +34,7 @@ pub(crate) struct PoolFacts {
     pub limit: usize,
     /// Pages one request of the longest context holds.
     pub for_longest: usize,
+    pub reserved: usize,
 }
 
 pub(crate) fn pool_facts(manager: &KvCacheManager, limits: &[usize], max_model_len: usize) -> Vec<PoolFacts> {
@@ -42,6 +43,7 @@ pub(crate) fn pool_facts(manager: &KvCacheManager, limits: &[usize], max_model_l
         .iter()
         .zip(limits)
         .map(|(pool, &limit)| PoolFacts {
+            reserved: pool.allocated(),
             rolling: pool.spec().family() == Family::Rolling,
             page_bytes: pool.page_bytes(),
             limit,
@@ -86,13 +88,13 @@ pub(crate) fn premap_bytes(pools: &[PoolFacts], limits: &[usize], total: Option<
 }
 
 /// The caps must hold one request of the longest context in every pool (and, when
-/// decode graphs are on, the page their padding rows write), and the budget must
+/// graphs are on, the page their padding rows write), and the budget must
 /// hold all the pools' share of it at once. Otherwise the engine could be started
 /// and then refuse its largest request.
-pub(crate) fn check(pools: &[PoolFacts], limits: &[usize], max_model_len: usize, reserved: usize, budget: Option<u64>) -> EngineResult<()> {
+pub(crate) fn check(pools: &[PoolFacts], limits: &[usize], max_model_len: usize, budget: Option<u64>) -> EngineResult<()> {
     let mut together = 0u64;
     for (i, (p, &limit)) in pools.iter().zip(limits).enumerate() {
-        let need = p.for_longest + reserved;
+        let need = p.for_longest + p.reserved;
         if limit < need {
             return Err(EngineError(format!(
                 "kv cache pool {i}: the memory budget allows {limit} pages ({:.0} MiB), one request of max_model_len={max_model_len} \
@@ -141,7 +143,7 @@ impl fmt::Display for Report {
         writeln!(f, "rank {} device memory plan (total {}):", self.rank, opt(self.total))?;
         writeln!(f, "  free before the arena        {}", opt(self.free_before_arena))?;
         writeln!(f, "  activation arena             {} device + {} pinned", mib(self.arena.0 as u64), mib(self.arena.1 as u64))?;
-        writeln!(f, "  decode graph buffers         {} device + {} pinned", mib(self.graphs.0 as u64), mib(self.graphs.1 as u64))?;
+        writeln!(f, "  plan and graph buffers       {} device + {} pinned", mib(self.graphs.0 as u64), mib(self.graphs.1 as u64))?;
         writeln!(f, "  free after the fixed parts   {}", opt(self.free_after_fixed))?;
         writeln!(f, "  kv budget                    {} ({:.0}% of that)", opt(self.budget), self.utilization * 100.0)?;
         for (i, (p, cap, mapped)) in self.pools.iter().enumerate() {
@@ -169,8 +171,8 @@ mod tests {
 
     fn pools() -> Vec<PoolFacts> {
         vec![
-            PoolFacts { rolling: false, page_bytes: 2 << 20, limit: 100_000, for_longest: 256 },
-            PoolFacts { rolling: true, page_bytes: 64 << 20, limit: 40, for_longest: 1 },
+            PoolFacts { rolling: false, page_bytes: 2 << 20, limit: 100_000, for_longest: 256, reserved: 0 },
+            PoolFacts { rolling: true, page_bytes: 64 << 20, limit: 40, for_longest: 1, reserved: 0 },
         ]
     }
 
@@ -190,17 +192,19 @@ mod tests {
     #[test]
     fn the_caps_must_hold_one_longest_request() {
         let p = pools();
-        assert!(check(&p, &[256, 40], 4096, 0, None).is_ok());
-        let err = check(&p, &[256, 40], 4096, 1, None).unwrap_err(); // the graph padding page
+        assert!(check(&p, &[256, 40], 4096, None).is_ok());
+        let mut padded = p.clone();
+        padded[0].reserved = 1;
+        let err = check(&padded, &[256, 40], 4096, None).unwrap_err(); // the graph padding page
         assert!(err.0.contains("pool 0") && err.0.contains("257"), "{err}");
-        assert!(check(&p, &[300, 0], 4096, 0, None).is_err(), "the state pool needs a slot");
+        assert!(check(&p, &[300, 0], 4096, None).is_err(), "the state pool needs a slot");
     }
 
     #[test]
     fn the_budget_must_hold_one_longest_request_over_all_pools() {
         let p = pools(); // 256 pages of 2 MiB and one slot of 64 MiB: 576 MiB
-        assert!(check(&p, &[256, 40], 4096, 0, Some(1 * GIB)).is_ok());
-        let err = check(&p, &[256, 40], 4096, 0, Some(512 << 20)).unwrap_err();
+        assert!(check(&p, &[256, 40], 4096, Some(1 * GIB)).is_ok());
+        let err = check(&p, &[256, 40], 4096, Some(512 << 20)).unwrap_err();
         assert!(err.0.contains("576 MiB") && err.0.contains("512 MiB"), "{err}");
     }
 

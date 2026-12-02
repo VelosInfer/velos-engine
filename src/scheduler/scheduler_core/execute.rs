@@ -61,7 +61,7 @@ pub(super) fn run_batch(
         });
         seqs.push(SeqStep { table, tokens, sample });
     }
-    let out = runner.execute(&StepBatch { seqs: &seqs });
+    let out = runner.execute(&StepBatch { kv: cache.manager(), seqs: &seqs });
     drop(seqs);
     match out {
         Ok(out) => report(batch, out),

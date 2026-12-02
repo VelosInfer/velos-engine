@@ -4,11 +4,13 @@
 #![allow(dead_code)]
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use hal_api::error::{KernelError, Result};
+use hal_api::stream::Stream;
 
-use super::cache_spec::{Family, Page};
-use super::kv_cache_pool::KvCachePool;
+use super::cache_spec::{CacheSlot, CacheSpec, Family, Page, PoolId};
+use super::kv_cache_pool::{CachePartAddress, KvCachePool, PageState};
 
 /// One sequence's cache state — its (sequence × type) progress, in two
 /// truths:
@@ -33,19 +35,41 @@ pub struct KvPageTable {
     tokens: usize,
     /// Owned pages per type (one Vec per pool, fill order).
     owned: Vec<Vec<Page>>,
+    specs: Arc<[Arc<dyn CacheSpec>]>,
 }
 
 impl KvPageTable {
     /// A table that claims `tokens` and owns no pages, for doubles of the cache.
     #[cfg(test)]
     pub(crate) fn detached(tokens: usize) -> Self {
-        Self { tokens, owned: Vec::new() }
+        Self { tokens, owned: Vec::new(), specs: Arc::default() }
     }
 
     /// Allocated token coverage; callers may publish it as a cached prefix only
     /// after execution completes. Also determines the rolling write cursor.
     pub fn tokens(&self) -> usize {
         self.tokens
+    }
+
+    /// Number of pool accounts in this table.
+    pub(crate) fn pool_count(&self) -> usize {
+        self.owned.len()
+    }
+
+    /// Resolve an allocated token's write location using this pool's packing or ring.
+    pub fn token_slot(&self, pool: PoolId, position: usize) -> Result<CacheSlot> {
+        let invalid = || KernelError::InvalidArgument {
+            op: "KvPageTable::token_slot",
+            detail: format!("pool {} has no slot for position {position} ({} tokens reserved)", pool.0, self.tokens),
+        };
+        if position >= self.tokens {
+            return Err(invalid());
+        }
+        let spec = self.specs.get(pool.0).ok_or_else(invalid)?;
+        let (logical_page, slot) = spec.token_location(position);
+        let page = *self.owned[pool.0].get(logical_page).ok_or_else(invalid)?;
+        let slot = u32::try_from(slot).map_err(|_| invalid())?;
+        Ok(CacheSlot { page, slot })
     }
 
     /// The pages owned in pool `pool`, in fill order — what index building
@@ -63,13 +87,16 @@ impl KvPageTable {
 /// for why the state needs neither.
 pub struct KvCacheManager {
     pools: Vec<KvCachePool>,
+    /// All request tables on this rank share the pools' immutable addressing rules.
+    specs: Arc<[Arc<dyn CacheSpec>]>,
 }
 
 impl KvCacheManager {
     /// Assembles the model's type table; each pool was built with its spec
     /// and its own `VmmManager` (same device context, separate reservations).
     pub fn new(pools: Vec<KvCachePool>) -> Self {
-        Self { pools }
+        let specs = pools.iter().map(KvCachePool::spec).collect();
+        Self { pools, specs }
     }
 
     /// The type table (one pool per cache type).
@@ -77,12 +104,90 @@ impl KvCacheManager {
         &self.pools
     }
 
+    /// Enqueues a zero fill for one privately owned page. Keep the page
+    /// allocated until the stream drains, including after a partial enqueue.
+    pub fn clear_page(&self, stream: &dyn Stream, pool: PoolId, page: Page) -> Result<()> {
+        const OP: &str = "kv_cache.clear_page";
+        let storage = self.pools.get(pool.0).ok_or_else(|| KernelError::InvalidArgument {
+            op: OP, detail: format!("pool {} is outside the cache", pool.0),
+        })?;
+        if storage.vmm.device() != stream.device() {
+            return Err(KernelError::DeviceMismatch { op: OP, expected: storage.vmm.device(), actual: stream.device() });
+        }
+        if !matches!(storage.state.get(page as usize), Some(PageState::Allocated { refs: 1 })) {
+            return Err(KernelError::InvalidArgument {
+                op: OP, detail: format!("pool {} page {page} must be allocated and privately owned", pool.0),
+            });
+        }
+        storage.layout.clear_page(stream, storage.ptr(0), page)
+    }
+
+    #[cfg(any(test, feature = "test-stubs"))]
+    pub(crate) fn page_slices(&self, pool: PoolId, page: Page) -> Vec<(hal_api::tensor::DevicePtr, usize)> {
+        let pool = &self.pools[pool.0];
+        pool.layout.slices(page).into_iter().map(|range| (pool.ptr(range.start), range.len())).collect()
+    }
+
+    /// Verify a model's declarations against these reservations before lending addresses.
+    /// Rolling checkpoint cadence is chosen by the engine when constructing the pools.
+    pub(crate) fn validate_storage(
+        &self,
+        device: hal_api::device::DeviceId,
+        declarations: &[Arc<dyn CacheSpec>],
+    ) -> Result<()> {
+        let count = declarations.len();
+        if count != self.pools.len() {
+            return Err(KernelError::InvalidArgument {
+                op: "kv_cache.validate_storage",
+                detail: format!("model declares {count} pools, cache has {}", self.pools.len()),
+            });
+        }
+        for (id, (expected, pool)) in declarations.iter().zip(&self.pools).enumerate() {
+            let actual = &pool.spec;
+            if pool.vmm.device() != device
+                || actual.family() != expected.family()
+                || actual.core() != expected.core()
+            {
+                return Err(KernelError::InvalidArgument {
+                    op: "kv_cache.validate_storage",
+                    detail: format!("pool {id} device or storage disagrees with its declaration"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns static address facts for one part of one layer. The manager
+    /// resolves the pool id, while the pool resolves its layout.
+    pub fn cache_part_address(&self, pool: PoolId, layer: usize, part: usize) -> Result<CachePartAddress<'_>> {
+        self.pools
+            .get(pool.0)
+            .ok_or_else(|| KernelError::InvalidArgument {
+                op: "kv_cache.part_address",
+                detail: format!("pool {} is outside the cache", pool.0),
+            })?
+            .part_address(layer, part)
+    }
+
     /// A fresh state: zero tokens, one empty account per pool — uniform,
     /// no family knowledge needed to open an account. (A prefix-cache hit
     /// would construct a state pre-filled with the shared prefix's tokens
     /// and pages — reserved extension point.)
     pub fn new_page_table(&self) -> KvPageTable {
-        KvPageTable { tokens: 0, owned: vec![Vec::new(); self.pools.len()] }
+        KvPageTable { tokens: 0, owned: vec![Vec::new(); self.pools.len()], specs: self.specs.clone() }
+    }
+
+    /// Reserve one scratch page in a specific pool without advancing a request.
+    pub(crate) fn reserve_pool_page(&mut self, table: &mut KvPageTable, pool: usize) -> Result<Page> {
+        if pool >= self.pools.len() || pool >= table.pool_count() {
+            return Err(KernelError::InvalidArgument {
+                op: "kv_cache.reserve_pool_page", detail: format!("padding pool {pool} is outside the cache"),
+            });
+        }
+        let pages = self.pools[pool].alloc(1)?;
+        let page = pages[0];
+        table.owned[pool].extend(pages);
+        Ok(page)
     }
 
     /// A table that names the pages a sequence of `tokens` would hold, without
@@ -90,7 +195,11 @@ impl KvCacheManager {
     /// *shape* of such a sequence for a dry run that reads no cache; handing it to
     /// anything that writes the cache corrupts page 0.
     pub fn sizing_table(&self, tokens: usize) -> KvPageTable {
-        KvPageTable { tokens, owned: self.pools.iter().map(|p| vec![0; p.pages_for(tokens)]).collect() }
+        KvPageTable {
+            tokens,
+            owned: self.pools.iter().map(|p| vec![0; p.pages_for(tokens)]).collect(),
+            specs: self.specs.clone(),
+        }
     }
 
     /// Maps physical for about `physical_budget` bytes of pool `pool`'s first pages,
@@ -368,7 +477,7 @@ impl KvCacheManager {
             let spec = pool.spec();
             if spec.family() == Family::Append {
                 let unit = spec.checkpoint_unit();
-                l = l / gcd(l, unit) * unit;
+                l = extend_alignment(l, unit).expect("cache alignment overflow");
             }
         }
         l
@@ -479,6 +588,10 @@ impl KvCacheManager {
         }
         Ok(())
     }
+}
+
+pub(crate) fn extend_alignment(alignment: usize, unit: usize) -> Option<usize> {
+    (alignment / gcd(alignment, unit)).checked_mul(unit)
 }
 
 /// Greatest common divisor (for the LCM in `segment_alignment`).
@@ -595,12 +708,104 @@ mod tests {
         KvCacheManager::new(pools)
     }
 
+    #[test]
+    fn resolves_compressed_and_rolling_slots_and_layer_addresses() {
+        let Some(ctx) = test_ctx() else { return };
+        let c4 = AppendCacheSpec::new(4, 16, 2, kv());
+        let mut c128 = AppendCacheSpec::new(128, 256, 2, kv());
+        c128.core.layout = crate::kv_cache::LayoutKind::TokenMajor;
+        let specs: [Arc<dyn CacheSpec>; 4] = [
+            Arc::new(c4), Arc::new(c128),
+            Arc::new(RollingCacheSpec::new(6, 4, 1, kv(), 0)),
+            Arc::new(RollingCacheSpec::new(1, 1, 1, kv(), 0)),
+        ];
+        let mut pools = Vec::new();
+        for spec in specs {
+            let vmm = VmmManager::new(ctx.clone(), 64 * 1024, 1).unwrap();
+            pools.push(KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap());
+        }
+        let mut manager = KvCacheManager::new(pools);
+        let mut table = manager.new_page_table();
+        manager.allocate_tokens_page(&mut table, 257).unwrap();
+        let cases = [
+            (0, 3, 0, 0), (0, 4, 0, 1), (0, 15, 0, 3), (0, 16, 1, 0),
+            (1, 127, 0, 0), (1, 128, 0, 1), (1, 255, 0, 1), (1, 256, 1, 0),
+            (2, 7, 1, 3), (2, 8, 0, 0), (3, 0, 0, 0), (3, 256, 0, 0),
+        ];
+        for (pool, position, index, slot) in cases {
+            assert_eq!(table.token_slot(PoolId(pool), position).unwrap(), CacheSlot { page: table.pages(pool)[index], slot });
+        }
+        // One unit is 16 bytes. Layer 1's V is the fourth part. LayerMajor
+        // reserves a region per part, while TokenMajor packs four parts per page.
+        let lm = &manager.pools()[0];
+        let addr = manager.cache_part_address(PoolId(0), 1, 1).unwrap();
+        assert_eq!(addr.base, lm.ptr(3 * lm.capacity() * 64));
+        assert_eq!((addr.page_stride, addr.slot_stride), (64, 16));
+        let tm = &manager.pools()[1];
+        let addr = manager.cache_part_address(PoolId(1), 1, 1).unwrap();
+        assert_eq!(addr.base, tm.ptr(3 * 32));
+        assert_eq!((addr.page_stride, addr.slot_stride), (128, 16));
+        assert!(manager.cache_part_address(PoolId(4), 0, 0).is_err());
+        assert!(manager.cache_part_address(PoolId(0), 2, 0).is_err());
+        assert!(manager.cache_part_address(PoolId(0), 0, 2).is_err());
+        assert!(table.token_slot(PoolId(4), 0).is_err());
+        assert!(table.token_slot(PoolId(0), 257).is_err());
+        manager.release_tokens_page(&mut table);
+        assert!(table.token_slot(PoolId(3), 0).is_err());
+    }
+
     fn allocated(m: &KvCacheManager) -> Vec<usize> {
         let mut out = Vec::new();
         for pool in m.pools() {
             out.push(pool.allocated());
         }
         out
+    }
+
+    #[test]
+    fn clear_page_zeros_only_the_selected_pool_and_page() {
+        use crate::kv_cache::LayoutKind;
+        use crate::testutil::{download, upload};
+
+        let Some(ctx) = test_ctx() else { return };
+        let stream = ctx.create_stream(ctx.default_stream().priority()).unwrap();
+        let parts = vec![
+            PartSpec { shape: vec![2], dtype: DType::F32 },
+            PartSpec { shape: vec![5], dtype: DType::F32 },
+        ];
+        let mut pools = Vec::new();
+        for layout in [LayoutKind::LayerMajor, LayoutKind::TokenMajor] {
+            let mut spec = AppendCacheSpec::new(1, 4, 3, parts.clone());
+            spec.core.layout = layout;
+            let vmm = VmmManager::new(ctx.clone(), 16 * 1024, 1).unwrap();
+            pools.push(KvCachePool::new(Arc::new(spec), vmm, ctx.default_stream().clone()).unwrap());
+        }
+        let mut manager = KvCacheManager::new(pools);
+        let mut table = manager.new_page_table();
+        manager.allocate_tokens_page(&mut table, 12).unwrap();
+        for target in [PoolId(0), PoolId(1)] {
+            for pool in [PoolId(0), PoolId(1)] {
+                for &page in table.pages(pool.0) {
+                    for (dst, bytes) in manager.page_slices(pool, page) {
+                        upload(&ctx, &*stream, dst, &vec![7.0; bytes / 4]);
+                    }
+                }
+            }
+            let middle = table.pages(target.0)[1];
+            manager.clear_page(&*stream, target, middle).unwrap();
+            for pool in [PoolId(0), PoolId(1)] {
+                for &page in table.pages(pool.0) {
+                    let want = if pool == target && page == middle { 0.0 } else { 7.0 };
+                    for (src, bytes) in manager.page_slices(pool, page) {
+                        assert_eq!(download(&ctx, &*stream, src, bytes / 4), vec![want; bytes / 4]);
+                    }
+                }
+            }
+        }
+        let page = table.pages(0)[0];
+        manager.release_tokens_page(&mut table);
+        assert!(manager.clear_page(&*stream, PoolId(0), page).is_err());
+        assert!(manager.clear_page(&*stream, PoolId(2), page).is_err());
     }
 
     /// Append grows without bound; swa saturates at its window's pages;

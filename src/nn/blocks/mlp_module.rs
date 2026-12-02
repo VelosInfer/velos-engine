@@ -40,7 +40,7 @@ use hal_api::{Capabilities, Executor};
 
 use super::{all_reduce, gemm_workspace, gemma_rms_norm, linear, quantize_activation, residual_add, scratch, MlpWeights, Weight};
 use crate::config::DecoderConfig;
-use crate::nn::{Ctx, Inputs, Module, OUT, Replay};
+use crate::nn::{Ctx, Inputs, Module, OUT, Segment};
 use crate::tensor_mem::{Frame, Tensor};
 use crate::weights::components::GatedMlpWeights;
 
@@ -54,10 +54,19 @@ pub const SHARED_STREAM_TOKENS: usize = 256;
 /// Post-attention sparse MoE sub-layer: pre-norm, routed experts, optional
 /// sigmoid-gated shared expert.
 pub struct MlpModule<'w> {
-    pub weights: MlpWeights<'w>,
-    pub cfg: DecoderConfig,
-    /// Experts each token is routed to (`num_experts_per_tok`).
-    pub top_k: usize,
+    segment: Box<dyn Segment + 'w>,
+}
+
+impl<'w> MlpModule<'w> {
+    pub fn new(weights: MlpWeights<'w>, cfg: DecoderConfig, top_k: usize) -> Self {
+        Self { segment: Box::new(SparseMoe { weights, cfg, top_k }) }
+    }
+}
+
+pub(super) struct SparseMoe<'w> {
+    pub(super) weights: MlpWeights<'w>,
+    pub(super) cfg: DecoderConfig,
+    pub(super) top_k: usize,
 }
 
 /// `(experts, intermediate)` from the stacked gate_up weight `[E, 2I, H]`.
@@ -133,22 +142,8 @@ fn shared_expert<'f>(
 // @@MLP_HELPERS@@
 
 impl Module for MlpModule<'_> {
-    /// The whole block is one segment: its router, permutation, grouped GEMMs and
-    /// the shared expert on the second stream are launched with fixed addresses and
-    /// shapes, and the stream fork and join must not straddle a graph boundary.
-    fn segments(&self) -> usize {
-        1
-    }
-
-    fn replay(&self, _segment: usize, _inputs: &Inputs<'_>) -> Replay {
-        Replay::Yes
-    }
-
-    fn run_segment<'f>(&self, _segment: usize, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
-        let mask = padding_mask(inputs, h.desc().shape.dims[0], h.as_ref().device);
-        let out = self.apply(h, frame, ctx, mask, None)?;
-        frame.put(OUT, out);
-        Ok(())
+    fn segments(&self) -> &[Box<dyn Segment + '_>] {
+        std::slice::from_ref(&self.segment)
     }
 
     fn name(&self) -> &str {
@@ -156,36 +151,44 @@ impl Module for MlpModule<'_> {
     }
 }
 
-/// `[tokens]` `i32`, negative for the rows of a graph step that are padding, for
-/// [`MlpModule::apply`]; `None` when the step has none to name.
+// Keep the shared expert's stream fork and join in the same segment.
+impl Segment for SparseMoe<'_> {
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, inputs: &Inputs<'_>) -> Result<()> {
+        let out = self.apply(h, frame, ctx, inputs, None)?;
+        frame.put(OUT, out);
+        Ok(())
+    }
+}
+
+/// A negative entry in this `[tokens]` mask excludes a padding row from expert routing.
 ///
 /// A graph bucket pads the batch with one-token sequences that own no recurrent
 /// state ([`hal_api::ops::gated_delta::PAD_STATE_SLOT`]), so a decode step's state slots (one per token) say
 /// which rows are padding. Left to route, those rows would activate experts of
 /// their own, and the grouped GEMMs read those experts' weights for nothing
 /// (0.5 ms of a 6 ms step at a batch of 3 in a bucket of 4).
-pub(crate) fn padding_mask<'i>(inputs: &Inputs<'i>, tokens: usize, device: DeviceId) -> Option<TensorRef<'i>> {
-    let linear = inputs.linear.filter(|l| inputs.graph_stable() && l.slots_host.len() == tokens)?;
+fn padding_mask<'i>(inputs: &Inputs<'i>, tokens: usize, device: DeviceId) -> Option<TensorRef<'i>> {
+    let linear = inputs
+        .linear
+        .filter(|l| inputs.graph.is_some() && l.slots_host.len() == tokens)?;
     let mut shape = Shape { rank: 1, dims: [0; MAX_RANK] };
     shape.dims[0] = tokens;
     let desc = TensorDesc { dtype: DType::I32, shape, layout: Layout::Contiguous };
     Some(TensorRef { ptr: linear.slots, desc, device, lifetime: PhantomData })
 }
 
-impl MlpModule<'_> {
-    /// The block over `h`, for callers (a decoder layer) whose input is not the
-    /// layer's own. `padding` (see [`padding_mask`]) names the rows that are
-    /// padding: they route to no expert. With a `residual` the result is
-    /// `residual + block(h)`: folded into the combine kernel, or, when the block's
-    /// output is all-reduced first, added after the reduction.
-    pub(crate) fn apply<'f>(
+impl SparseMoe<'_> {
+    /// Computes the MoE output over `h`. The combine kernel adds the optional
+    /// residual, or the layer adds it after the all-reduce under TP.
+    pub(super) fn apply<'f>(
         &self,
         h: &Tensor<'f>,
         frame: &'f Frame<'f>,
         ctx: &Ctx<'_>,
-        padding: Option<TensorRef<'_>>,
+        inputs: &Inputs<'_>,
         residual: Option<&Tensor<'_>>,
     ) -> Result<Tensor<'f>> {
+        let padding = padding_mask(inputs, h.desc().shape.dims[0], h.as_ref().device);
         let (moe, k) = (self.weights.moe, self.top_k);
         let exec = ctx.exec;
         let gemm_ws = gemm_workspace(exec, frame);
@@ -481,8 +484,8 @@ mod tests {
         let hidden = staged(&[T, H], &h);
         let positions = pf.tensor(DType::I32, &[T]);
         upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
-        let module = MlpModule {
-            weights: MlpWeights {
+        let module = MlpModule::new(
+            MlpWeights {
                 norm: view(&norm),
                 moe: MoeWeights {
                     router: Weight::Float(view(&router)),
@@ -494,9 +497,9 @@ mod tests {
                     shared_expert_gate: Some(Weight::Float(view(&shared_gate))),
                 },
             },
-            cfg: decoder(),
-            top_k: K,
-        };
+            decoder(),
+            K,
+        );
         let mut exec = Executor::new(ctx.clone(), stream.clone());
         let ops = Arc::new(Ops::default());
         exec.add_post_hook(ops.clone());
@@ -676,8 +679,8 @@ mod tests {
         let hidden = staged(&[T, FH], &h);
         let positions = pf.tensor(DType::I32, &[T]);
         upload_i32(&ctx, &*stream, positions.ptr(), &(0..T as i32).collect::<Vec<_>>());
-        let module = MlpModule {
-            weights: MlpWeights {
+        let module = MlpModule::new(
+            MlpWeights {
                 norm: view(&norm_t),
                 moe: MoeWeights {
                     router: Weight::Float(view(&router_t)),
@@ -686,9 +689,9 @@ mod tests {
                     shared_expert_gate: None,
                 },
             },
-            cfg: DecoderConfig { hidden: FH, ..decoder() },
-            top_k: K,
-        };
+            DecoderConfig { hidden: FH, ..decoder() },
+            K,
+        );
         let mut exec = Executor::new(ctx.clone(), stream.clone());
         let ops = Arc::new(Ops::default());
         exec.add_post_hook(ops.clone());

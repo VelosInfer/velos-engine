@@ -91,8 +91,16 @@ mod tests {
         let at = Placement { spec: ParallelSpec::tp(1), tp_rank: 0, ep_rank: 0 };
         let weights = load(ctx, &*family, at, None).unwrap();
         // The lookup resolves the whole model — build_model is the real proof.
-        let model = family.build_model(&*weights).unwrap();
+        let model = family.build_model(&*weights, at).unwrap();
         assert_eq!(model.n_layers(), family.config().n_layers());
+        assert_eq!(family.config().activation_dtype, None);
+        assert_eq!(model.config.act, model.embed().desc.dtype);
+
+        let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture_config()).unwrap()).unwrap();
+        doc["text_config"]["dtype"] = "float16".into();
+        let family = crate::models::family_for(&doc.to_string()).unwrap();
+        let error = family.build_model(&*weights, at).err().expect("FP16 config with a BF16 embedding");
+        assert!(error.0.contains("F16") && error.0.contains("embed_tokens.weight dtype Bf16"), "{error}");
     }
 
     /// Attached: a slab published in-process is mapped back by `load`.
@@ -119,7 +127,7 @@ mod tests {
         loaded.publish(&dir).unwrap();
 
         let weights = load(ctx, &*family, at, Some(&dir)).unwrap();
-        let model = family.build_model(&*weights).unwrap();
+        let model = family.build_model(&*weights, at).unwrap();
         assert_eq!(model.n_layers(), family.config().n_layers());
 
         drop(model);

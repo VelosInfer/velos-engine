@@ -1,5 +1,5 @@
 //! `vllm-server <model_dir> [--host H] [--port P] [--served-model-name N]
-//! [--api-key K] [--chat]`: the OpenAI-compatible API (`/v1/chat/completions`,
+//! [--api-key K] [--chat] [--mode eager|graph]`: the OpenAI-compatible API (`/v1/chat/completions`,
 //! `/v1/models`, `/health`), serving until killed — or, with `--chat`, a
 //! console chat over the same pipeline, for debugging.
 

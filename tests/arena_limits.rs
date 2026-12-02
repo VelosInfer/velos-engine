@@ -8,13 +8,12 @@ use std::path::Path;
 
 use hal_api::Registry;
 use hal_api::device::OpGroup;
-use hal_api::dtype::DType;
 
-use common::{Rng, cache_manager, linear_config};
+use common::{Rng, cache_manager};
 use velos_infer::kv_cache::KvPageTable;
 use velos_infer::models::family_from_file;
 use velos_infer::nn::ParallelSpec;
-use velos_infer::runner::{GraphConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits, StepRunner};
+use velos_infer::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, StepBatch, StepLimits, StepRunner};
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::nn::{Groups, Placement};
 use velos_infer::weights::store_random;
@@ -44,17 +43,17 @@ fn run(graphs: bool) {
     let family = family_from_file(&path).unwrap();
     let c = family.config();
     let spec = ParallelSpec::single();
-    let lin = linear_config(&path, &c.decoder);
     let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
     let layout = family.get_weights_meta(&at).unwrap();
     let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
     store_random(&layout, &mut weights, 0x5eed).unwrap();
     weights.finish_loading();
 
-    let mut kv = cache_manager(&ctx, c, lin, spec, 64);
-    let graph = graphs.then(|| GraphConfig { buckets: GraphConfig::buckets_up_to(LIMITS.max_seqs), warm: true, eager_attention: false });
+    let model = family.build_model(&weights, at).unwrap();
+    let mut kv = cache_manager(&ctx, &model, 64);
+    let mode = if graphs { ExecutionMode::Graph } else { ExecutionMode::Eager };
     let mut runner =
-        ModelRunner::new(ctx.clone(), family.build_model(&weights).unwrap(), c, &mut kv, RunnerConfig { placement: at, act: DType::Bf16, groups: Groups::default(), limits: LIMITS, graph }).unwrap();
+        ModelRunner::new(ctx.clone(), model, &mut kv, RunnerConfig { groups: Groups::default(), limits: LIMITS, strategies: StrategyConfig::for_mode(mode, LIMITS) }).unwrap();
     let arena = runner.footprint().arena.0;
     assert!(arena > 0);
 
@@ -64,11 +63,11 @@ fn run(graphs: bool) {
     let ids = vec![1u32; LIMITS.max_tokens + 1];
     let greedy = Some(SamplingParams::greedy());
     let too_many_tokens = [SeqStep { table: &table, tokens: &ids, sample: greedy }];
-    assert!(runner.execute(&StepBatch { seqs: &too_many_tokens }).is_err(), "more tokens than max_tokens");
+    assert!(runner.execute(&StepBatch { kv: &kv, seqs: &too_many_tokens }).is_err(), "more tokens than max_tokens");
     let mut long = kv.new_page_table();
     kv.allocate_tokens_page(&mut long, LIMITS.max_context + 1).unwrap();
     let too_long = [SeqStep { table: &long, tokens: &ids[..1], sample: greedy }];
-    assert!(runner.execute(&StepBatch { seqs: &too_long }).is_err(), "a context beyond max_context");
+    assert!(runner.execute(&StepBatch { kv: &kv, seqs: &too_long }).is_err(), "a context beyond max_context");
     let few: Vec<KvPageTable> = (0..LIMITS.max_seqs + 1)
         .map(|_| {
             let mut t = kv.new_page_table();
@@ -77,7 +76,7 @@ fn run(graphs: bool) {
         })
         .collect();
     let too_many_seqs: Vec<SeqStep<'_>> = few.iter().map(|t| SeqStep { table: t, tokens: &ids[..1], sample: greedy }).collect();
-    assert!(runner.execute(&StepBatch { seqs: &too_many_seqs }).is_err(), "more sequences than max_seqs");
+    assert!(runner.execute(&StepBatch { kv: &kv, seqs: &too_many_seqs }).is_err(), "more sequences than max_seqs");
 
     // Random steps within the limits: prefill chunks, decodes, and mixes of them,
     // every row sampling or not, some asking for logprobs.
@@ -126,7 +125,7 @@ fn run(graphs: bool) {
             .zip(&samples)
             .map(|(&(i, new), &sample)| SeqStep { table: &live[i].table, tokens: &live[i].ids[live[i].ids.len() - new..], sample })
             .collect();
-        let out = runner.execute(&StepBatch { seqs: &seqs }).unwrap();
+        let out = runner.execute(&StepBatch { kv: &kv, seqs: &seqs }).unwrap();
         for (sample, token) in samples.iter().zip(&out.sampled) {
             assert_eq!(sample.is_some(), token.is_some());
         }

@@ -10,14 +10,26 @@
 #![allow(dead_code)]
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use hal_api::dtype::DType;
+
+/// The index of a pool in both the model declaration and the rank's cache manager.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolId(pub usize);
 
 /// The pool's internal currency (design step 2): one cache page's id. The
 /// page is the pool's allocation and accounting unit — `KvPageTable` holds
 /// page ids, the index table maps them; its token coverage is
 /// [`CacheSpecCore::page_tokens`].
 pub type Page = u32;
+
+/// Physical address indices for one semantic unit in a pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheSlot {
+    pub page: Page,
+    pub slot: u32,
+}
 
 /// One part of one layer's entry — 【K, V】, 【ck,cV】.
 ///
@@ -64,6 +76,7 @@ pub enum LayoutKind {
 /// — different shapes or different granularities — is expressed by splitting
 /// into separate specs / pools, which the granularity-separation rule
 /// requires anyway (parts with different quanta cannot share an entry).
+#[derive(Clone, PartialEq, Eq)]
 pub struct CacheSpecCore {
     /// The SEMANTIC granularity, in TOKENS. Its meaning is fixed by the
     /// family: Append = tokens per compression unit, the materialisation
@@ -148,6 +161,16 @@ pub enum Family {
 /// out to whoever derives facts (kernel operand shapes, budgets) without
 /// borrow conflicts.
 pub trait CacheSpec: Send + Sync {
+    /// Storage geometry shared by the model declaration and the allocated pool.
+    fn core(&self) -> &CacheSpecCore;
+
+    /// Apply the engine's checkpoint cadence when deploying this storage.
+    fn with_checkpoint_gap(self: Arc<Self>, gap: usize) -> Arc<dyn CacheSpec>;
+
+    /// Logical page and in-page unit for a token position (including a partial
+    /// compression unit). The request's page table supplies the physical page.
+    fn token_location(&self, position: usize) -> (usize, usize);
+
     /// The conversion behaviour: pages a sequence of `seq_len` tokens
     /// needs. `seq_len` is the CUMULATIVE length (target state), not a
     /// delta — the tail-page case makes delta arithmetic wrong (a 16-token
@@ -163,10 +186,14 @@ pub trait CacheSpec: Send + Sync {
     /// granularity (ratio): co-allocated, co-freed, co-addressed; parts with
     /// DIFFERENT granularities (fine KV vs compressed history) are different
     /// CacheSpecs / different pools.
-    fn parts(&self) -> &[PartSpec];
+    fn parts(&self) -> &[PartSpec] {
+        self.core().parts()
+    }
 
     /// How many layers this type covers.
-    fn layers(&self) -> usize;
+    fn layers(&self) -> usize {
+        self.core().layers()
+    }
 
     /// Semantic units packed per page — the layout's packing density
     /// (what `build_layout` needs; the raw `page_tokens`/`ratio` pair is
@@ -206,13 +233,16 @@ pub trait CacheSpec: Send + Sync {
     fn get_segment_payload(&self, span: Range<usize>, tokens: usize) -> (Range<usize>, bool);
 
     /// How the composition is arranged in memory (see [`LayoutKind`]).
-    fn layout(&self) -> LayoutKind;
+    fn layout(&self) -> LayoutKind {
+        self.core().layout()
+    }
 }
 
 /// The growing family: data is history — append-only, prefix-cacheable
 /// as-is, its checkpoint unit fixed at one page. `ratio` is the compression
 /// granularity (semantic, the materialisation boundary): 1 = full, 4/128 =
 /// csa; `page_tokens` the allocation granularity (k × ratio).
+#[derive(Clone)]
 pub struct AppendCacheSpec {
     /// Shared data (composition).
     pub core: CacheSpecCore,
@@ -225,6 +255,7 @@ pub struct AppendCacheSpec {
 /// re-prefill). `ratio` is the eviction window in tokens: 1 = state
 /// (whole-sequence cell), W = swa's window size; the ring spans
 /// `ceil(ratio / page_tokens)` pages.
+#[derive(Clone)]
 pub struct RollingCacheSpec {
     /// Shared data (composition).
     pub core: CacheSpecCore,
@@ -269,14 +300,18 @@ impl RollingCacheSpec {
 }
 
 impl CacheSpec for AppendCacheSpec {
+    fn with_checkpoint_gap(self: Arc<Self>, _gap: usize) -> Arc<dyn CacheSpec> {
+        self
+    }
+    fn core(&self) -> &CacheSpecCore {
+        &self.core
+    }
+    fn token_location(&self, position: usize) -> (usize, usize) {
+        let page_tokens = self.core.page_tokens;
+        (position / page_tokens, (position % page_tokens) / self.core.ratio)
+    }
     fn pages_for(&self, seq_len: usize) -> usize {
         seq_len.div_ceil(self.core.page_tokens)
-    }
-    fn parts(&self) -> &[PartSpec] {
-        self.core.parts()
-    }
-    fn layers(&self) -> usize {
-        self.core.layers()
     }
     fn units_per_page(&self) -> usize {
         self.core.page_tokens / self.core.ratio
@@ -293,20 +328,23 @@ impl CacheSpec for AppendCacheSpec {
         let valid = span.end > 0 && span.end % pt == 0;
         (span.start / pt..span.end / pt, valid)
     }
-    fn layout(&self) -> LayoutKind {
-        self.core.layout()
-    }
 }
 
 impl CacheSpec for RollingCacheSpec {
+    fn with_checkpoint_gap(mut self: Arc<Self>, gap: usize) -> Arc<dyn CacheSpec> {
+        Arc::make_mut(&mut self).checkpoint_gap = gap;
+        self
+    }
+    fn core(&self) -> &CacheSpecCore {
+        &self.core
+    }
+    fn token_location(&self, position: usize) -> (usize, usize) {
+        let page_tokens = self.core.page_tokens;
+        let ring_pages = self.core.ratio.div_ceil(page_tokens);
+        ((position / page_tokens) % ring_pages, position % page_tokens)
+    }
     fn pages_for(&self, seq_len: usize) -> usize {
         seq_len.min(self.core.ratio).div_ceil(self.core.page_tokens)
-    }
-    fn parts(&self) -> &[PartSpec] {
-        self.core.parts()
-    }
-    fn layers(&self) -> usize {
-        self.core.layers()
     }
     fn units_per_page(&self) -> usize {
         // swa (token entries) and state (page_tokens == 1 by convention) unify on it.
@@ -326,9 +364,6 @@ impl CacheSpec for RollingCacheSpec {
         } else {
             (0..0, false)
         }
-    }
-    fn layout(&self) -> LayoutKind {
-        self.core.layout()
     }
 }
 

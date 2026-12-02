@@ -8,14 +8,17 @@
 //! [`PostProcess`] sit outside it: the runner drives them around
 //! [`Model::forward`], and a CUDA graph records the stack alone.
 
+use std::sync::Arc;
+
 use hal_api::error::Result;
 use hal_api::tensor::TensorRef;
 
-use crate::tensor_mem::{DeviceArena, Tensor};
+use crate::kv_cache::{CacheSpec, PoolId};
+use crate::tensor_mem::{DeviceArena, Frame, Tensor};
 
 use super::blocks::Weight;
 use super::module::{Ctx, Inputs, Module};
-use super::segment::{Eager, Enter, ExecuteType, OUT, Replay};
+use super::segment::{OUT, Segment};
 
 /// What follows the layer stack: the final norm and the vocabulary projection
 /// (`lm_head`) that turn the last hidden states into logits.
@@ -37,14 +40,35 @@ pub struct Model<'w> {
     embed: TensorRef<'w>,
     layers: Vec<Box<dyn Module + 'w>>,
     post: PostProcess<'w>,
+    pub(crate) pools: Vec<Arc<dyn CacheSpec>>,
+    pub(crate) step_cache: super::StepCacheSpec,
+    pub(crate) binder: Box<dyn super::ModelCacheBinder>,
+    pub(crate) config: super::InstanceConfig,
 }
 
 impl<'w> Model<'w> {
     /// A model from its token embedding table `[vocab, hidden]` (a rank's slice of
     /// the rows under TP), its layer modules in execution order, and its
     /// post-processing.
-    pub fn new(embed: TensorRef<'w>, layers: Vec<Box<dyn Module + 'w>>, post: PostProcess<'w>) -> Self {
-        Self { embed, layers, post }
+    pub fn new(
+        embed: TensorRef<'w>,
+        layers: Vec<Box<dyn Module + 'w>>,
+        post: PostProcess<'w>,
+        config: super::InstanceConfig,
+        pools: Vec<Arc<dyn CacheSpec>>,
+        step_cache: super::StepCacheSpec,
+        binder: impl super::ModelCacheBinder + 'static,
+    ) -> Self {
+        Self { embed, layers, post, config, pools, step_cache, binder: Box::new(binder) }
+    }
+
+    /// Private pages requested by the model for graph padding.
+    pub(crate) fn padding_pools(&self) -> &[PoolId] {
+        &self.step_cache.padding_pages
+    }
+
+    pub fn cache_pools(&self) -> &[Arc<dyn CacheSpec>] {
+        &self.pools
     }
 
     /// The token embedding table `[vocab, hidden]`.
@@ -77,46 +101,32 @@ impl<'w> Model<'w> {
         ctx: &Ctx<'_>,
         inputs: &Inputs<'_>,
     ) -> Result<Tensor<'f>> {
-        self.forward_with(h, arena, ctx, inputs, &mut Eager)
+        for segments in self.layer_segments() {
+            let frame = arena.frame();
+            for segment in segments {
+                segment.run(&h, &frame, ctx, inputs)?;
+            }
+        }
+        Ok(h)
     }
 
-    /// [`forward`](Self::forward) with an [`ExecuteType`] deciding, for every
-    /// segment and every layer's closing copy, whether it runs. This is the one
-    /// walk over the model: eager execution runs everything, a recording captures
-    /// the replayable stretches into graphs, and a replay launches those graphs and
-    /// runs only what is not replayable, with the layer frame and ports restored
-    /// to what the recording had.
-    ///
-    /// The walk covers the layer stack only: `h` (the embedded tokens) comes in
-    /// ready, and `h` goes out as the last layer's output, for the caller to run
-    /// the post-processing on. The execute type's [`end`](ExecuteType::end) is called
-    /// once the last layer is done.
-    pub fn forward_with<'f>(
-        &self,
-        h: Tensor<'f>,
-        arena: &DeviceArena,
-        ctx: &Ctx<'_>,
-        inputs: &Inputs<'_>,
-        execute_type: &mut dyn ExecuteType,
-    ) -> Result<Tensor<'f>> {
+    /// Each layer's launches in order, including the copy back into the hidden
+    /// buffer before its frame is released.
+    pub(crate) fn layer_segments(&self) -> impl Iterator<Item = impl Iterator<Item = &dyn Segment>> {
+        self.layers.iter().map(|layer| {
+            let segments = layer.segments().iter().map(Box::as_ref);
+            segments.chain(std::iter::once(&StoreOutput as &dyn Segment))
+        })
+    }
+}
+
+struct StoreOutput;
+
+impl Segment for StoreOutput {
+    fn run<'f>(&self, h: &Tensor<'f>, frame: &'f Frame<'f>, ctx: &Ctx<'_>, _: &Inputs<'_>) -> Result<()> {
         let desc = h.desc();
         let bytes = desc.shape.dims[..desc.shape.rank as usize].iter().product::<usize>() * desc.dtype.size_bytes();
-        for (index, layer) in self.layers.iter().enumerate() {
-            let inner = execute_type.layer_frame(arena, index)?;
-            for segment in 0..layer.segments() {
-                inner.checkpoint(segment);
-                if execute_type.enter(layer.replay(segment, inputs))? == Enter::Run {
-                    inner.resume(segment)?;
-                    layer.run_segment(segment, &h, &inner, ctx, inputs)?;
-                }
-            }
-            if execute_type.enter(Replay::Yes)? == Enter::Run {
-                let out = inner.take(OUT)?;
-                ctx.exec.copy_d2d(h.ptr(), out.ptr(), bytes)?;
-            }
-            execute_type.layer_done(index, &inner);
-        }
-        execute_type.end()?;
-        Ok(h)
+        let out = frame.take(OUT)?;
+        ctx.exec.copy_d2d(h.ptr(), out.ptr(), bytes)
     }
 }

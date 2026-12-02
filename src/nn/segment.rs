@@ -2,18 +2,16 @@
 //!
 //! A [`Module`](super::Module) is a list of **segments** run in order over one
 //! layer [`Frame`]. Splitting a layer this way costs nothing in eager execution,
-//! and it is what lets a CUDA graph cover *part* of a step: each segment says
-//! whether it can be recorded and replayed ([`Replay`]), and an [`ExecuteType`]
-//! decides, unit by unit, whether the walk over the model runs it, skips it because
-//! a recorded graph already covers it, or records it.
+//! and lets a strategy capture part of a step. The strategy's capture decision
+//! tells the recorder where to start and end each captured stretch.
 //!
-//! # What `Replay::Yes` promises
+//! # Capture requirements
 //!
 //! Every launch the segment issues takes only addresses and shapes that are the
 //! same on every step of the same shape: it never bakes in a value computed on the
 //! host from this step's batch (a length, a slot, a token id). A segment that does,
 //! such as a prefill attention planned for this step's ragged lengths, is
-//! [`Replay::No`] and runs every step.
+//! run directly between captured stretches.
 //!
 //! # One frame per layer
 //!
@@ -32,69 +30,41 @@
 
 use hal_api::error::Result;
 
-use crate::tensor_mem::{DeviceArena, Frame, Tensor};
+use crate::tensor_mem::{Frame, Tensor};
 
 use super::{Ctx, Inputs, Module};
 
-/// Whether a segment's launches can be recorded into a graph and replayed. See the
-/// [module docs](self) for what `Yes` promises.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Replay {
-    /// Replayable: only fixed addresses and shapes, no per-step host values.
-    Yes,
-    /// Runs every step, outside any graph.
-    No,
+/// What must stay stable across replays, beyond the bucket's tensor shapes and addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentCaptureProfile {
+    /// The launch consumes a per-step plan whose captured arguments must survive re-planning.
+    pub requires_stable_plan: bool,
+    /// Per-request query lengths determine the launch geometry.
+    pub requires_query_len_bound: bool,
+}
+
+/// An executable part of a module. Its weights and capture requirements live
+/// with the code that issues its launches.
+pub trait Segment {
+    /// Additional requirements for replay beyond fixed tensor shapes and addresses.
+    fn capture_profile(&self) -> SegmentCaptureProfile {
+        SegmentCaptureProfile::default()
+    }
+
+    /// Execute this segment against the layer frame.
+    fn run<'f>(
+        &self,
+        h: &Tensor<'f>,
+        frame: &'f Frame<'f>,
+        ctx: &Ctx<'_>,
+        inputs: &Inputs<'_>,
+    ) -> Result<()>;
 }
 
 /// The name under which a module's last segment files its output.
 pub const OUT: &str = "out";
 
-/// What an [`ExecuteType`] tells the walk to do with a unit of work.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Enter {
-    /// Run it.
-    Run,
-    /// Do not: a recorded graph covers it.
-    Skip,
-}
-
-/// How a walk over the layer stack executes its units: eagerly ([`Eager`]), as a
-/// recording or as a replay. For each unit of the stack's forward, in order, it
-/// decides whether the unit runs. A unit is a layer segment or the copy that ends
-/// each layer. What comes before the stack (the embedding) and after it (the
-/// post-processing) is not a unit: the caller runs it every step, outside whatever
-/// the execute type records.
-pub trait ExecuteType {
-    fn enter(&mut self, replay: Replay) -> Result<Enter>;
-
-    /// Called once, after the last unit of the walk and before anything the caller
-    /// runs next. A recording closes the stretch it has open here, so the launches
-    /// that follow the stack are not captured.
-    fn end(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    /// The frame layer `layer` runs in. A recording hands out frames that note
-    /// their layer's steps, a replay frames that can bring them back.
-    fn layer_frame<'a>(&mut self, arena: &'a DeviceArena, _layer: usize) -> Result<Frame<'a>> {
-        Ok(arena.frame())
-    }
-
-    /// Layer `layer` is done; `frame` is its frame, about to drop.
-    fn layer_done(&mut self, _layer: usize, _frame: &Frame<'_>) {}
-}
-
-/// Runs every unit: ordinary eager execution.
-pub struct Eager;
-
-impl ExecuteType for Eager {
-    fn enter(&mut self, _: Replay) -> Result<Enter> {
-        Ok(Enter::Run)
-    }
-}
-
-/// Runs every segment of `module` in order over `frame` and returns what it filed
-/// under [`OUT`]: the default [`Module::forward`].
+/// Runs the module's segments in order on the shared frame.
 pub fn run_segments<'f, M: Module + ?Sized>(
     module: &M,
     h: &Tensor<'f>,
@@ -102,8 +72,8 @@ pub fn run_segments<'f, M: Module + ?Sized>(
     ctx: &Ctx<'_>,
     inputs: &Inputs<'_>,
 ) -> Result<Tensor<'f>> {
-    for i in 0..module.segments() {
-        module.run_segment(i, h, frame, ctx, inputs)?;
+    for segment in module.segments() {
+        segment.run(h, frame, ctx, inputs)?;
     }
     frame.take(OUT)
 }

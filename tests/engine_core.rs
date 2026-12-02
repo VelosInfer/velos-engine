@@ -154,6 +154,35 @@ fn chunked_prefill_then_decode_to_length_and_stop() {
     shutdown(rig);
 }
 
+/// Each one-layer model must bring up only its own pool and keep its cache
+/// across a chunk boundary and a subsequent decode.
+#[test]
+fn single_cache_models_prefill_and_decode() {
+    if !runnable() {
+        return;
+    }
+    for kind in ["full_attention", "linear_attention"] {
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(fixture()).unwrap()).unwrap();
+        let decoder = &mut config["text_config"];
+        decoder["layer_types"] = serde_json::json!([kind]);
+        decoder["num_hidden_layers"] = 1.into();
+        if kind == "full_attention" {
+            decoder.as_object_mut().unwrap().retain(|field, _| !field.starts_with("linear_"));
+        }
+        let path = std::env::temp_dir().join(format!("velos-single-cache-{}-{kind}.json", std::process::id()));
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut cfg = EngineConfig::new(path.clone());
+        cfg.max_model_len = Some(32);
+        cfg.max_num_seqs = 1;
+        cfg.max_num_batched_tokens = 16;
+        let rig = rig(cfg);
+        std::fs::remove_file(path).unwrap();
+        submit(&rig, 1, 19, 3, &[]);
+        assert_length(&collect(&rig, 1).0, 1, 3);
+        shutdown(rig);
+    }
+}
+
 #[test]
 fn a_full_cache_preempts_and_an_oversized_context_fails() {
     if !runnable() {
@@ -429,6 +458,7 @@ fn real_worker_reuses_hybrid_prefix_and_isolates_namespaces() {
     let mut cfg = EngineConfig::new(fixture());
     cfg.max_num_seqs = 1;
     cfg.prefix_state_slots = Some(2);
+    cfg.prefix_state_interval = 32; // The 40-token prompt crosses this checkpoint.
     let rig = rig(cfg);
     let (cold, cold_work) = measured_request(&rig, 1, "a");
     let (warm, warm_work) = measured_request(&rig, 2, "a");
@@ -521,6 +551,7 @@ fn tensor_parallel_engine_reuses_prefixes_and_replays_seeds() {
     let mut cfg = tp_config(2);
     cfg.max_num_seqs = 1;
     cfg.prefix_state_slots = Some(2);
+    cfg.prefix_state_interval = 32;
     let rig = rig(cfg);
     let (cold, cold_work) = measured_request(&rig, 1, "a");
     let (warm, warm_work) = measured_request(&rig, 2, "a");

@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Sender};
 
+use crate::runner::ExecutionMode;
 use crate::chat_template::ChatTemplate;
 use crate::nn::ParallelSpec;
 use crate::scheduler::types::{CacheNamespace, TokenId};
@@ -55,7 +56,7 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
-/// [--prefix-state-slots N] [--prefix-state-interval N] [--decode-graphs]`.
+/// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -91,8 +92,8 @@ pub struct ServerConfig {
     /// `--prefix-state-interval`: tokens between a request's state snapshots and
     /// the rolling state's checkpoint gap (see [`EngineConfig::prefix_state_interval`]).
     pub prefix_state_interval: usize,
-    /// `--decode-graphs`: replay recorded CUDA graphs for decode steps.
-    pub decode_graphs: bool,
+    /// Startup strategy catalog selected by `--mode`.
+    pub mode: ExecutionMode,
 }
 
 impl ServerConfig {
@@ -106,7 +107,7 @@ impl ServerConfig {
         let mut prefix_state_slots = defaults.prefix_state_slots;
         let mut prefix_state_interval = defaults.prefix_state_interval;
         let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
-        let mut decode_graphs = defaults.decode_graphs;
+        let mut mode = defaults.mode;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
@@ -137,7 +138,11 @@ impl ServerConfig {
                     gpu_memory_utilization = fraction(value("--gpu-memory-utilization")?, "--gpu-memory-utilization")?
                 }
                 "--kv-premap-fraction" => kv_premap_fraction = fraction(value("--kv-premap-fraction")?, "--kv-premap-fraction")?,
-                "--decode-graphs" => decode_graphs = true,
+                "--mode" => mode = match value("--mode")?.as_str() {
+                    "eager" => ExecutionMode::Eager,
+                    "graph" => ExecutionMode::Graph,
+                    other => return Err(ServerError(format!("--mode expects eager or graph, got `{other}`"))),
+                },
                 "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
                 "--prefix-state-interval" => {
                     prefix_state_interval = size(value("--prefix-state-interval")?, "--prefix-state-interval")?
@@ -174,7 +179,7 @@ impl ServerConfig {
             kv_premap_fraction,
             prefix_state_slots,
             prefix_state_interval,
-            decode_graphs,
+            mode,
         })
     }
 
@@ -192,7 +197,7 @@ impl ServerConfig {
             kv_premap_fraction: self.kv_premap_fraction,
             prefix_state_slots: self.prefix_state_slots,
             prefix_state_interval: self.prefix_state_interval,
-            decode_graphs: self.decode_graphs,
+            mode: self.mode,
         }
     }
 }
@@ -663,14 +668,18 @@ mod tests {
     fn from_args_parses_flags() {
         let args = ["m", "--port", "9000", "--served-model-name", "q", "--api-key", "k"].into_iter().map(String::from);
         let cfg = ServerConfig::from_args(args).unwrap();
-        assert!(!cfg.decode_graphs && !cfg.engine().decode_graphs, "graphs are opt-in");
+        assert_eq!(cfg.engine().mode, ExecutionMode::Eager);
         assert_eq!((cfg.model_dir, cfg.host.as_str(), cfg.port), (PathBuf::from("m"), "127.0.0.1", 9000));
         assert_eq!((cfg.served_model_name.as_deref(), cfg.api_key.as_deref()), (Some("q"), Some("k")));
         assert!(!cfg.chat);
         assert_eq!((cfg.weights_dir, cfg.spec.tp, cfg.spec.ep), (None, 1, 1));
         assert!(ServerConfig::from_args(["m", "--chat"].into_iter().map(String::from)).unwrap().chat);
-        let graphs = ServerConfig::from_args(["m", "--decode-graphs"].into_iter().map(String::from)).unwrap();
-        assert!(graphs.decode_graphs && graphs.engine().decode_graphs);
+        let graphs = ServerConfig::from_args(["m", "--mode", "graph"].into_iter().map(String::from)).unwrap();
+        assert_eq!(graphs.engine().mode, ExecutionMode::Graph);
+        let eager = ServerConfig::from_args(["m", "--mode", "eager"].into_iter().map(String::from)).unwrap();
+        assert_eq!(eager.engine().mode, ExecutionMode::Eager);
+        assert!(ServerConfig::from_args(["m", "--mode", "decode"].into_iter().map(String::from)).is_err());
+        assert!(ServerConfig::from_args(["m", "--decode-graphs"].into_iter().map(String::from)).is_err());
         // The KV cache may map 90% of what is free, and 2% of the device is mapped ahead per pool.
         assert_eq!((cfg.gpu_memory_utilization, cfg.kv_premap_fraction), (0.9, 0.02));
         let tuned = ServerConfig::from_args(["m", "--gpu-memory-utilization", "0.8", "--kv-premap-fraction", "0"].into_iter().map(String::from)).unwrap();

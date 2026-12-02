@@ -68,7 +68,7 @@ fn spawns_the_daemon_and_attaches_across_processes() {
 
     // Attach across processes and build the model over the daemon's memory.
     let imported = attach(ctx, &*family, at, &dir).unwrap();
-    let model = family.build_model(&imported).unwrap();
+    let model = family.build_model(&imported, at).unwrap();
     assert_eq!(model.n_layers(), family.config().n_layers());
 
     drop(model);

@@ -4,6 +4,7 @@
 //! [`family_for`](crate::models::family_for) selects, its weights
 //! ([`weights`]) and how they become a model ([`model`]).
 
+pub(crate) mod kv_binding;
 pub mod model;
 pub mod weights;
 
@@ -72,12 +73,12 @@ impl ModelFamily for Qwen35 {
         weights.lookup_weights(w).map(|_| ())
     }
 
-    fn build_model<'w>(&self, w: &'w dyn WeightLookup) -> WeightResult<Model<'w>> {
-        Ok(model::build_model(
-            &self.common.decoder,
-            &self.extra.linear_attention,
-            self.extra.moe.experts_per_token,
+    fn build_model<'w>(&self, w: &'w dyn WeightLookup, at: Placement) -> WeightResult<Model<'w>> {
+        model::build_model(
+            &self.common,
+            &self.extra,
             &self.weights().lookup_weights(w)?,
-        ))
+            at,
+        )
     }
 }
