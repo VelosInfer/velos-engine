@@ -194,17 +194,13 @@ impl Layout for LayerMajorLayout {
     }
 
     fn clear_page(&self, stream: &dyn Stream, base: DevicePtr, page: Page) -> Result<()> {
-        let layers = self.regions.len() / self.parts_per_layer;
-        // Each layer repeats the same part regions over the pool's full capacity.
-        let layer_pitch = self.regions.get(self.parts_per_layer).map(|region| region.offset);
-        for part in &self.regions[..self.parts_per_layer] {
-            let offset = part.offset + page as usize * part.stride;
+        // Only this page's slices are guaranteed to be mapped. A pitched CUDA
+        // fill can reject the rectangle spanning unmapped gaps between layers,
+        // even when its pitch is below the device's advertised maximum.
+        for region in &self.regions {
+            let offset = region.offset + page as usize * region.stride;
             let dst = DevicePtr { byte_offset: base.byte_offset + offset, ..base };
-            if let Some(pitch) = layer_pitch {
-                stream.memset_d8_2d(dst, pitch, 0, part.stride, layers)?;
-            } else {
-                stream.memset_d8(dst, 0, part.stride)?;
-            }
+            stream.memset_d8(dst, 0, region.stride)?;
         }
         Ok(())
     }

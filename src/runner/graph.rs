@@ -186,13 +186,19 @@ impl Recorded {
                 None => arena.frame(),
             };
             for (index, segment) in segments.enumerate() {
+                // Captured segments also have allocation checkpoints. Restore
+                // their anchors so the next eager segment can skip the bytes
+                // allocated by the intervening graph without hiding drift in
+                // a segment that actually ran. Full-stack graphs have no trace.
+                if !self.traces.is_empty() {
+                    frame.resume(index)?;
+                }
                 match (roles.next(), inputs.segment_replayable(&segment.capture_profile())) {
                     (Some(Role::Launch(graph)), true) => {
                         self.graphs.get(*graph).ok_or_else(mismatch)?.launch(stream)?;
                     }
                     (Some(Role::Skip), true) => {}
                     (Some(Role::Run), false) => {
-                        frame.resume(index)?;
                         segment.run(&h, &frame, cx, inputs)?;
                     }
                     _ => return Err(mismatch()),
