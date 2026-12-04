@@ -102,8 +102,13 @@ pub struct EngineConfig {
     /// pool's cap), so the first requests find physical behind their pages. The
     /// rest of a pool is mapped when a request needs it.
     pub kv_premap_fraction: f64,
+    /// Look up and retain prefixes between requests. `false` bypasses prefix
+    /// caching and reserves no snapshot slots; active KV/GDN state still works.
+    pub enable_prefix_caching: bool,
     /// GDN prefix checkpoint slots in addition to active states. `None` uses
     /// `max_num_seqs`; `Some(0)` disables state snapshots but keeps Append dedup.
+    /// This does not disable prefix caching; use `enable_prefix_caching = false`
+    /// to bypass the whole prefix index. Ignored when prefix caching is disabled.
     pub prefix_state_slots: Option<usize>,
     /// Tokens between a request's GDN state snapshots in the prefix index. This is
     /// also the rolling state's `checkpoint_gap`; a larger value spares decoding
@@ -127,6 +132,7 @@ impl EngineConfig {
             kv_cache_tokens: None,
             gpu_memory_utilization: 0.9,
             kv_premap_fraction: 0.02,
+            enable_prefix_caching: true,
             prefix_state_slots: None,
             prefix_state_interval: 512,
             mode: ExecutionMode::Eager,
@@ -308,7 +314,11 @@ fn serve(
             None => cfg.max_num_seqs.checked_mul(max_model_len).ok_or_else(|| EngineError("kv cache size overflow".into()))?,
         },
         seqs: cfg.max_num_seqs,
-        snapshots: cfg.prefix_state_slots.unwrap_or(cfg.max_num_seqs),
+        snapshots: if cfg.enable_prefix_caching {
+            cfg.prefix_state_slots.unwrap_or(cfg.max_num_seqs)
+        } else {
+            0
+        },
         padding_pools: &padding_pools,
     };
     // The KV pools reserve address space only. What they may map is settled below,
@@ -380,7 +390,8 @@ fn serve(
     };
     let kv = KvContext::new(manager, page_limits, sizing.seqs, sizing.snapshots)
         .with_max_context(max_model_len)
-        .with_state_interval(cfg.prefix_state_interval);
+        .with_state_interval(cfg.prefix_state_interval)
+        .with_prefix_caching(cfg.enable_prefix_caching);
     let core = SchedulerCore::new(
         SchedulerConfig::default(),
         Box::new(kv),
@@ -394,6 +405,7 @@ fn serve(
         max_model_len,
         kv_tokens = sizing.tokens,
         max_num_seqs = cfg.max_num_seqs,
+        prefix_cache = cfg.enable_prefix_caching,
         prefix_state_slots = sizing.snapshots,
         source = if cfg.weights_dir.is_some() {
             "attached"

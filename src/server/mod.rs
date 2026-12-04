@@ -56,6 +56,7 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// [--api-key K] [--chat] [--weights-dir D] [--tp N] [--ep N]
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
+/// [--enable-prefix-caching|--no-enable-prefix-caching]
 /// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
@@ -88,6 +89,11 @@ pub struct ServerConfig {
     pub gpu_memory_utilization: f64,
     /// `--kv-premap-fraction`: the share of the device mapped ahead in each KV pool.
     pub kv_premap_fraction: f64,
+    /// Enable prefix lookup and retention; disabling it preserves active KV/GDN
+    /// state for inference but bypasses the prefix index and its snapshots.
+    pub enable_prefix_caching: bool,
+    /// Extra rolling/GDN snapshots. `--prefix-state-slots 0` only disables
+    /// snapshots; it does not disable prefix caching or Append page deduplication.
     pub prefix_state_slots: Option<usize>,
     /// `--prefix-state-interval`: tokens between a request's state snapshots and
     /// the rolling state's checkpoint gap (see [`EngineConfig::prefix_state_interval`]).
@@ -104,6 +110,7 @@ impl ServerConfig {
         let defaults = EngineConfig::new(PathBuf::new());
         let (mut max_model_len, mut max_num_seqs) = (defaults.max_model_len, defaults.max_num_seqs);
         let (mut max_num_batched_tokens, mut kv_cache_tokens) = (defaults.max_num_batched_tokens, defaults.kv_cache_tokens);
+        let mut enable_prefix_caching = defaults.enable_prefix_caching;
         let mut prefix_state_slots = defaults.prefix_state_slots;
         let mut prefix_state_interval = defaults.prefix_state_interval;
         let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
@@ -144,6 +151,8 @@ impl ServerConfig {
                     other => return Err(ServerError(format!("--mode expects eager or graph, got `{other}`"))),
                 },
                 "--prefix-state-slots" => prefix_state_slots = Some(size(value("--prefix-state-slots")?, "--prefix-state-slots")?),
+                "--enable-prefix-caching" => enable_prefix_caching = true,
+                "--no-enable-prefix-caching" => enable_prefix_caching = false,
                 "--prefix-state-interval" => {
                     prefix_state_interval = size(value("--prefix-state-interval")?, "--prefix-state-interval")?
                 }
@@ -177,6 +186,7 @@ impl ServerConfig {
             kv_cache_tokens,
             gpu_memory_utilization,
             kv_premap_fraction,
+            enable_prefix_caching,
             prefix_state_slots,
             prefix_state_interval,
             mode,
@@ -195,6 +205,7 @@ impl ServerConfig {
             kv_cache_tokens: self.kv_cache_tokens,
             gpu_memory_utilization: self.gpu_memory_utilization,
             kv_premap_fraction: self.kv_premap_fraction,
+            enable_prefix_caching: self.enable_prefix_caching,
             prefix_state_slots: self.prefix_state_slots,
             prefix_state_interval: self.prefix_state_interval,
             mode: self.mode,
@@ -712,5 +723,32 @@ mod tests {
         assert_eq!(args(&["m", "--prefix-state-interval", "1056"]).unwrap().engine().prefix_state_interval, 1056);
         assert_eq!(args(&["m"]).unwrap().engine().prefix_state_interval, 512);
         assert!(args(&["m", "--prefix-state-interval", "x"]).is_err());
+    }
+
+    #[test]
+    fn prefix_cache_flags_toggle_reuse_without_consuming_values() {
+        let parse = |args: &[&str]| ServerConfig::from_args(args.iter().map(|s| s.to_string())).unwrap();
+        for (args, enabled) in [
+            (vec!["m"], true),
+            (vec!["m", "--enable-prefix-caching"], true),
+            (vec!["m", "--no-enable-prefix-caching"], false),
+            (vec!["m", "--no-enable-prefix-caching", "--enable-prefix-caching"], true),
+            (vec!["m", "--enable-prefix-caching", "--no-enable-prefix-caching"], false),
+        ] {
+            let cfg = parse(&args);
+            assert_eq!(cfg.enable_prefix_caching, enabled, "{args:?}");
+            assert_eq!(cfg.engine().enable_prefix_caching, enabled, "{args:?}");
+        }
+        let cfg = parse(&[
+            "m", "--no-enable-prefix-caching", "--max-num-seqs", "3",
+            "--prefix-state-slots", "7",
+        ]);
+        let engine = cfg.engine();
+        assert!(!engine.enable_prefix_caching);
+        assert_eq!((engine.max_num_seqs, engine.prefix_state_slots), (3, Some(7)));
+        // A rolling snapshot budget is independent of the prefix index switch.
+        let snapshots_off = parse(&["m", "--prefix-state-slots", "0"]);
+        assert!(snapshots_off.engine().enable_prefix_caching);
+        assert_eq!(snapshots_off.engine().prefix_state_slots, Some(0));
     }
 }

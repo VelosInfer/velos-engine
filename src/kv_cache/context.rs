@@ -51,6 +51,9 @@ pub struct PrefixHit {
     pub handle: Box<dyn Any>,
 }
 
+/// A miss produced without consulting the prefix index.
+struct DisabledPrefix;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocateOutcome {
     /// `[0, end)` all have slots.
@@ -91,7 +94,8 @@ pub trait ContextCache {
     /// (evicting prefix nodes and reclaiming if that helps); when short, it returns
     /// `NoCapacity` or `Unsatisfiable` without leaving the adopted prefix behind or
     /// touching what other requests computed.
-    fn allocate(&mut self, key: u64, hit: Option<PrefixHit>, end: usize) -> CacheResult<AllocateOutcome>;
+    fn allocate(&mut self, key: u64, hit: Option<PrefixHit>, end: usize,
+    ) -> CacheResult<AllocateOutcome>;
 
     /// Checks that a step may run: every span's table exists and covers exactly up
     /// to the span's end. Allocates nothing.
@@ -107,7 +111,8 @@ pub trait ContextCache {
     /// later lookups to reuse (captures rolling snapshots, replaces duplicate pages
     /// with shared ones). When the index is actually written is up to the cache: for
     /// instance only after crossing a whole page.
-    fn cache_computed(&mut self, key: u64, namespace: &str, tokens: &[u32], computed: usize) -> CacheResult<()>;
+    fn cache_computed(&mut self, key: u64, namespace: &str, tokens: &[u32], computed: usize,
+    ) -> CacheResult<()>;
 
     /// Gives up the request's page table (finished, preempted). Shared prefix nodes
     /// keep their own pages. A no-op for a request without a table.
@@ -144,6 +149,7 @@ pub struct KvContext {
     published: HashMap<u64, usize>,
     poisoned: bool,
     prefixes: PrefixCache,
+    prefix_caching: bool,
     alignment: usize,
     /// The token spacing of rolling-state snapshots: a request's state is copied into
     /// the prefix index only at a multiple of this (always of `alignment`). Each copy
@@ -156,9 +162,17 @@ pub struct KvContext {
 }
 
 impl KvContext {
-    pub fn new(manager: KvCacheManager, page_limits: Vec<usize>, max_active_requests: usize, max_snapshot_slots: usize) -> Self {
+    pub fn new(
+        manager: KvCacheManager,
+        page_limits: Vec<usize>,
+        max_active_requests: usize,
+        max_snapshot_slots: usize,
+    ) -> Self {
         let alignment = manager.segment_alignment().max(1);
-        let has_state = manager.pools().iter().any(|p| p.spec().family() == Family::Rolling);
+        let has_state = manager
+            .pools()
+            .iter()
+            .any(|p| p.spec().family() == Family::Rolling);
         let held = manager.pools().iter().map(|p| p.allocated()).collect();
         Self {
             manager: ManuallyDrop::new(manager),
@@ -169,6 +183,7 @@ impl KvContext {
             published: HashMap::new(),
             poisoned: false,
             prefixes: PrefixCache::new(alignment),
+            prefix_caching: true,
             alignment,
             state_interval: alignment,
             has_state,
@@ -194,6 +209,21 @@ impl KvContext {
         self
     }
 
+    /// Enables or disables the prefix index while retaining ordinary KV storage.
+    ///
+    /// Intended for startup configuration. Disabling drops any indexed prefix
+    /// references, and skips matching, publication, Append dedup and rolling
+    /// snapshots. Live request tables keep their own pages.
+    pub fn with_prefix_caching(mut self, enabled: bool) -> Self {
+        if !enabled && self.prefix_caching && !self.poisoned {
+            self.prefixes.release_all(&mut self.manager);
+            self.prefixes = PrefixCache::new(self.alignment);
+            self.published.clear();
+        }
+        self.prefix_caching = enabled;
+        self
+    }
+
     fn drop_entry(&mut self, key: u64) {
         if self.poisoned {
             return;
@@ -213,8 +243,13 @@ impl KvContext {
     }
 
     fn evict_one(&mut self, protected: Option<&PrefixMatch>) -> usize {
+        if !self.prefix_caching {
+            return 0;
+        }
         match protected {
-            Some(hit) => self.prefixes.evict_lru_leaves_excluding(&mut self.manager, 1, hit),
+            Some(hit) => self
+                .prefixes
+                .evict_lru_leaves_excluding(&mut self.manager, 1, hit),
             None => self.prefixes.evict_lru_leaves(&mut self.manager, 1),
         }
     }
@@ -249,18 +284,27 @@ impl KvContext {
             .manager
             .pools()
             .iter()
-            .map(|p| if p.spec().family() == Family::Rolling { p.pages_for(hit.reuse_tokens()) } else { 0 })
+            .map(|p| {
+                if p.spec().family() == Family::Rolling {
+                    p.pages_for(hit.reuse_tokens())
+                } else {
+                    0
+                }
+            })
             .collect();
         if !self.make_room(&additional, Some(hit)) {
             return Ok(None);
         }
-        let attempts = self.prefixes.num_nodes() + 2;
-        for attempt in 0..attempts {
+        let mut retry_limit = None;
+        let mut failures = 0;
+        loop {
             match self.prefixes.restore_from_match(&mut self.manager, hit) {
                 Ok(Some(table)) => return Ok(Some(table)),
                 Ok(None) => return Err("prefix match became stale before adoption".into()),
                 Err(KernelError::OutOfMemory { .. }) => {
-                    if attempt + 1 == attempts || !self.recover_physical(Some(hit), attempt > 0)? {
+                    let limit = *retry_limit.get_or_insert_with(|| self.allocation_retry_limit());
+                    failures += 1;
+                    if failures >= limit || !self.recover_physical(Some(hit), failures > 1)? {
                         return Ok(None);
                     }
                 }
@@ -270,7 +314,6 @@ impl KvContext {
                 }
             }
         }
-        unreachable!()
     }
 
     fn grow(&mut self, table: &mut KvPageTable, end: usize) -> CacheResult<AllocateOutcome> {
@@ -287,12 +330,18 @@ impl KvContext {
         if !self.make_room(&additional, None) {
             return Ok(AllocateOutcome::NoCapacity);
         }
-        let attempts = self.prefixes.num_nodes() + 2;
-        for attempt in 0..attempts {
-            match self.manager.allocate_tokens_page(table, end - table.tokens()) {
+        let mut retry_limit = None;
+        let mut failures = 0;
+        loop {
+            match self
+                .manager
+                .allocate_tokens_page(table, end - table.tokens())
+            {
                 Ok(()) => return Ok(AllocateOutcome::Ready),
                 Err(KernelError::OutOfMemory { .. }) => {
-                    if attempt + 1 == attempts || !self.recover_physical(None, attempt > 0)? {
+                    let limit = *retry_limit.get_or_insert_with(|| self.allocation_retry_limit());
+                    failures += 1;
+                    if failures >= limit || !self.recover_physical(None, failures > 1)? {
                         return Ok(AllocateOutcome::NoCapacity);
                     }
                 }
@@ -302,7 +351,15 @@ impl KvContext {
                 }
             }
         }
-        unreachable!()
+    }
+
+    /// Compute the finite retry budget only after physical allocation failed.
+    fn allocation_retry_limit(&self) -> usize {
+        if self.prefix_caching {
+            self.prefixes.num_nodes().saturating_add(2)
+        } else {
+            2
+        }
     }
 
     /// Rolling pages are private: pool occupancy minus active tables is the
@@ -360,29 +417,69 @@ impl ContextCache for KvContext {
     fn constraints(&self) -> CacheConstraints {
         CacheConstraints {
             prefill_chunk_alignment: self.alignment,
-            state_checkpoint_alignment: (self.has_state && self.max_snapshot_slots > 0).then_some(self.alignment),
+            state_checkpoint_alignment: (self.prefix_caching
+                && self.has_state
+                && self.max_snapshot_slots > 0)
+                .then_some(self.alignment),
         }
     }
 
     fn lookup(&mut self, _key: u64, namespace: &str, tokens: &[u32], max: usize) -> PrefixHit {
-        let matched = self.prefixes.find_prefix(&self.manager, namespace, tokens, max);
+        if !self.prefix_caching || self.poisoned {
+            return PrefixHit {
+                tokens: 0,
+                checkpoint_hint: None,
+                handle: Box::new(DisabledPrefix),
+            };
+        }
+        let matched = self
+            .prefixes
+            .find_prefix(&self.manager, namespace, tokens, max);
         let reused = matched.reuse_tokens();
         let checkpoint_hint =
-            (self.has_state && self.max_snapshot_slots > 0 && matched.matched_tokens() > reused).then_some(matched.matched_tokens());
-        tracing::debug!(matched = matched.matched_tokens(), reused, "kv prefix lookup");
-        PrefixHit { tokens: reused, checkpoint_hint, handle: Box::new(matched) }
+            (self.has_state && self.max_snapshot_slots > 0 && matched.matched_tokens() > reused)
+                .then_some(matched.matched_tokens());
+        tracing::debug!(
+            matched = matched.matched_tokens(),
+            reused,
+            "kv prefix lookup"
+        );
+        PrefixHit {
+            tokens: reused,
+            checkpoint_hint,
+            handle: Box::new(matched),
+        }
     }
 
-    fn allocate(&mut self, key: u64, hit: Option<PrefixHit>, end: usize) -> CacheResult<AllocateOutcome> {
+    fn allocate(
+        &mut self,
+        key: u64,
+        hit: Option<PrefixHit>,
+        end: usize,
+    ) -> CacheResult<AllocateOutcome> {
         if self.poisoned {
             return Err("cannot allocate KV after device completion failed".into());
+        }
+        if !self.prefix_caching
+            && hit.as_ref().is_some_and(|hit| {
+                hit.tokens != 0
+                    || hit.checkpoint_hint.is_some()
+                    || !hit.handle.is::<DisabledPrefix>()
+            })
+        {
+            return Err(
+                "prefix caching is disabled: only this cache's miss handle may be supplied".into(),
+            );
         }
         // What no waiting or preempting can fix: a context past the length served, or
         // past what a pool could ever give one request once what is held for good
         // is out of it.
         if end > self.max_context
             || self.manager.pools().iter().enumerate().any(|(i, p)| {
-                p.pages_for(end) > self.page_limits[i].min(p.capacity()).saturating_sub(self.held[i])
+                p.pages_for(end)
+                    > self.page_limits[i]
+                        .min(p.capacity())
+                        .saturating_sub(self.held[i])
             })
         {
             return Ok(AllocateOutcome::Unsatisfiable);
@@ -399,8 +496,13 @@ impl ContextCache for KvContext {
         if self.entries.len() >= self.max_active_requests {
             return Ok(AllocateOutcome::NoCapacity);
         }
-        let mut table = if let Some(hit) = hit {
-            let matched = hit.handle.downcast::<PrefixMatch>().map_err(|_| "foreign prefix hit")?;
+        let mut table = if !self.prefix_caching {
+            self.manager.new_page_table()
+        } else if let Some(hit) = hit {
+            let matched = hit
+                .handle
+                .downcast::<PrefixMatch>()
+                .map_err(|_| "foreign prefix hit")?;
             if matched.reuse_tokens() != hit.tokens || hit.tokens > end {
                 return Err("prefix hit does not match the planned range".into());
             }
@@ -443,26 +545,76 @@ impl ContextCache for KvContext {
         self.entries.get(&key)
     }
 
-    fn cache_computed(&mut self, key: u64, namespace: &str, tokens: &[u32], computed: usize) -> CacheResult<()> {
+    fn cache_computed(
+        &mut self,
+        key: u64,
+        namespace: &str,
+        tokens: &[u32],
+        computed: usize,
+    ) -> CacheResult<()> {
+        if self.poisoned {
+            return Err("cannot publish KV after device completion failed".into());
+        }
+        if !self.prefix_caching {
+            let table = self
+                .entries
+                .get(&key)
+                .ok_or_else(|| format!("request {key}: missing computed cache table"))?;
+            return if computed != table.tokens() || computed > tokens.len() {
+                Err(format!(
+                    "request {key}: computed {computed}, allocated {}, known {}",
+                    table.tokens(),
+                    tokens.len()
+                )
+                .into())
+            } else {
+                Ok(())
+            };
+        }
         let frontier = computed / self.alignment * self.alignment;
-        if self.published.get(&key) == Some(&frontier) && self.entries.get(&key).is_some_and(|t| t.tokens() == computed) && computed <= tokens.len() {
+        if self.published.get(&key) == Some(&frontier)
+            && self
+                .entries
+                .get(&key)
+                .is_some_and(|t| t.tokens() == computed)
+            && computed <= tokens.len()
+        {
             return Ok(());
         }
-        let mut table = self.entries.remove(&key).ok_or_else(|| format!("request {key}: missing computed cache table"))?;
+        let mut table = self
+            .entries
+            .remove(&key)
+            .ok_or_else(|| format!("request {key}: missing computed cache table"))?;
         let before = self.append_pages();
         let result = if computed != table.tokens() || computed > tokens.len() {
-            Err(format!("request {key}: computed {computed}, allocated {}, known {}", table.tokens(), tokens.len()).into())
+            Err(format!(
+                "request {key}: computed {computed}, allocated {}, known {}",
+                table.tokens(),
+                tokens.len()
+            )
+            .into())
         } else {
             self.save_computed(&mut table, namespace, tokens)
         };
-        if result.as_ref().err().is_some_and(|e| matches!(e.downcast_ref::<KernelError>(), Some(KernelError::DeviceLost { .. }))) {
+        if result.as_ref().err().is_some_and(|e| {
+            matches!(
+                e.downcast_ref::<KernelError>(),
+                Some(KernelError::DeviceLost { .. })
+            )
+        }) {
             self.poisoned = true;
         }
         if result.is_ok() {
             self.published.insert(key, frontier);
         }
         self.entries.insert(key, table);
-        tracing::debug!(key, computed, append_pages_before = before, append_pages_after = self.append_pages(), "kv cache committed");
+        tracing::debug!(
+            key,
+            computed,
+            append_pages_before = before,
+            append_pages_after = self.append_pages(),
+            "kv cache committed"
+        );
         result
     }
 
@@ -488,7 +640,9 @@ impl KvContext {
             self.manager.release_tokens_page(&mut table);
         }
         self.published.clear();
-        self.prefixes.release_all(&mut self.manager);
+        if self.prefix_caching {
+            self.prefixes.release_all(&mut self.manager);
+        }
     }
 }
 
@@ -509,10 +663,21 @@ impl Drop for KvContext {
 mod tests {
     use std::sync::Arc;
 
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hal_api::backend::{DeviceContext, Kernels};
+    use hal_api::device::{Capabilities, DeviceId, DeviceProperties};
     use hal_api::dtype::DType;
+    use hal_api::memory::{
+        DeviceAllocator, IpcMemory, MemoryKind, PhysicalBlock, VirtualMemory, VirtualRange,
+    };
+    use hal_api::stream::{ComputePartition, GraphCapture, Stream, StreamPriority};
+    use hal_api::tensor::DevicePtr;
 
     use super::*;
-    use crate::kv_cache::{AppendCacheSpec, CacheSpec, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout};
+    use crate::kv_cache::{AppendCacheSpec, CacheSpec, KvCachePool, PartSpec, RollingCacheSpec, VmmManager, build_layout,
+    };
 
     const NS: &str = "model";
 
@@ -522,13 +687,16 @@ mod tests {
 
     /// A cache whose pools also hold `held` pages each for good (a table taken before
     /// the cache is built, which the caller keeps), the limits counting them.
-    fn cache_holding(active: usize, snapshots: usize, append_pages: usize, held: usize) -> (KvContext, KvPageTable) {
+    fn cache_holding(active: usize, snapshots: usize, append_pages: usize, held: usize,
+    ) -> (KvContext, KvPageTable) {
         crate::register();
         let backend = hal_api::Registry::global().select_best().unwrap();
         let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
-        let part = PartSpec { shape: vec![1, 8], dtype: DType::F32 };
+        let part = PartSpec { shape: vec![1, 8], dtype: DType::F32 ,
+        };
         let specs: Vec<Arc<dyn CacheSpec>> = vec![
-            Arc::new(AppendCacheSpec::new(1, 16, 1, vec![part.clone(), part.clone()])),
+            Arc::new(AppendCacheSpec::new(1, 16, 1, vec![part.clone(), part.clone()],
+            )),
             Arc::new(RollingCacheSpec::new(1, 1, 1, vec![part.clone(), part], 16)),
         ];
         let limits = vec![append_pages + held, active + snapshots + held];
@@ -536,7 +704,8 @@ mod tests {
             .into_iter()
             .zip(&limits)
             .map(|(spec, &pages)| {
-                let bytes = build_layout(spec.layout(), spec.layers(), spec.parts(), spec.units_per_page(), 1).page_bytes();
+                let bytes = build_layout(spec.layout(), spec.layers(), spec.parts(), spec.units_per_page(), 1,
+                ).page_bytes();
                 let vmm = VmmManager::new(ctx.clone(), pages * bytes, 1).unwrap();
                 KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
             })
@@ -552,6 +721,440 @@ mod tests {
     fn commit(cache: &mut KvContext, key: u64, tokens: &[u32], end: usize) {
         assert_eq!(cache.allocate(key, None, end).unwrap(), AllocateOutcome::Ready);
         cache.cache_computed(key, NS, tokens, end).unwrap();
+    }
+
+    #[test]
+    fn disabled_prefix_caching_keeps_full_prefill_and_reuses_released_capacity() {
+        let mut cache = cache(2, 4, 4).with_prefix_caching(false);
+        let tokens: Vec<_> = (0..32).collect();
+        assert_eq!(cache.constraints().prefill_chunk_alignment, 16);
+        assert_eq!(cache.constraints().state_checkpoint_alignment, None);
+        for key in [1, 2] {
+            let hit = cache.lookup(key, NS, &tokens, tokens.len());
+            assert_eq!((hit.tokens, hit.checkpoint_hint), (0, None));
+            assert_eq!(
+                cache.allocate(key, Some(hit), 32).unwrap(),
+                AllocateOutcome::Ready
+            );
+            cache.prepare(&[(key, 0..32)]).unwrap();
+            cache.cache_computed(key, NS, &tokens, 32).unwrap();
+        }
+        assert_ne!(
+            cache.table(1).unwrap().pages(0),
+            cache.table(2).unwrap().pages(0)
+        );
+        assert_eq!(cache.manager.pools()[0].allocated(), 4);
+        assert_eq!(cache.manager.pools()[1].allocated(), 2);
+        assert_eq!(cache.prefixes.num_nodes(), 0);
+        assert!(cache.published.is_empty());
+        assert_eq!(
+            cache.allocate(3, None, 16).unwrap(),
+            AllocateOutcome::NoCapacity
+        );
+        cache.release(1).unwrap();
+        cache.release(2).unwrap();
+        assert!(cache.manager.pools().iter().all(|p| p.allocated() == 0));
+        let hit = cache.lookup(3, NS, &tokens, tokens.len());
+        assert_eq!(hit.tokens, 0);
+        assert_eq!(
+            cache.allocate(3, Some(hit), 32).unwrap(),
+            AllocateOutcome::Ready
+        );
+        assert!(
+            cache.cache_computed(3, NS, &tokens, 16).is_err(),
+            "disabled publication still validates completed work"
+        );
+        cache.cache_computed(3, NS, &tokens, 32).unwrap();
+        cache.release(3).unwrap();
+        assert!(cache.manager.pools().iter().all(|p| p.allocated() == 0));
+    }
+
+    #[test]
+    fn disabling_prefix_caching_releases_index_refs_but_keeps_live_kv() {
+        let mut cache = cache(1, 2, 4);
+        let tokens: Vec<_> = (0..32).collect();
+        commit(&mut cache, 1, &tokens, 32);
+        assert_eq!(cache.manager.pools()[1].allocated(), 2);
+        cache = cache.with_prefix_caching(false);
+        assert_eq!(cache.table(1).unwrap().tokens(), 32);
+        assert_eq!(cache.manager.pools()[1].allocated(), 1);
+        assert_eq!(cache.prefixes.num_nodes(), 0);
+        assert_eq!(cache.lookup(2, NS, &tokens, 32).tokens, 0);
+        cache.release(1).unwrap();
+        assert!(cache.manager.pools().iter().all(|p| p.allocated() == 0));
+    }
+
+    #[test]
+    fn disabled_prefix_caching_rejects_foreign_hits_and_preserves_poisoned_storage() {
+        let mut source = cache(1, 2, 4);
+        let tokens: Vec<_> = (0..32).collect();
+        commit(&mut source, 1, &tokens, 32);
+        source.release(1).unwrap();
+        let foreign = source.lookup(2, NS, &tokens, 32);
+        assert_eq!(foreign.tokens, 32);
+        let mut disabled = cache(1, 2, 4).with_prefix_caching(false);
+        assert!(disabled.allocate(2, Some(foreign), 32).is_err());
+        let forged_miss = PrefixHit {
+            tokens: 0,
+            checkpoint_hint: None,
+            handle: Box::new(()),
+        };
+        assert!(disabled.allocate(2, Some(forged_miss), 32).is_err());
+        assert!(disabled.manager.pools().iter().all(|p| p.allocated() == 0));
+        let miss = disabled.lookup(2, NS, &tokens, 32);
+        assert_eq!(
+            disabled.allocate(2, Some(miss), 32).unwrap(),
+            AllocateOutcome::Ready
+        );
+        disabled.poison();
+        assert!(disabled.cache_computed(2, NS, &tokens, 32).is_err());
+        disabled.release(2).unwrap();
+        assert_eq!(disabled.table(2).unwrap().tokens(), 32);
+    }
+
+    #[derive(Default)]
+    struct FaultPlan {
+        reserves: usize,
+        state_range: Option<DevicePtr>,
+        remaining_failures: usize,
+    }
+
+    #[derive(Default)]
+    struct FaultControl {
+        plan: Mutex<FaultPlan>,
+        failed_maps: AtomicUsize,
+        freed_blocks: AtomicUsize,
+    }
+
+    impl FaultControl {
+        fn fail_state_maps(&self, count: usize) {
+            self.plan.lock().unwrap().remaining_failures = count;
+        }
+    }
+
+    /// Delegates real storage operations, failing only selected physical maps.
+    /// Every state part is one granularity wide, so a fresh state really needs
+    /// new backing rather than sharing a previously mapped physical unit.
+    struct FaultVm {
+        inner: Arc<dyn DeviceContext>,
+        control: Arc<FaultControl>,
+    }
+
+    impl VirtualMemory for FaultVm {
+        fn device(&self) -> DeviceId {
+            self.inner.device()
+        }
+        fn granularity(&self) -> usize {
+            self.inner.virtual_memory().unwrap().granularity()
+        }
+        fn reserve(&self, size: usize, align: usize) -> hal_api::error::Result<VirtualRange> {
+            let range = self.inner.virtual_memory().unwrap().reserve(size, align)?;
+            let mut plan = self.control.plan.lock().unwrap();
+            plan.reserves += 1;
+            if plan.reserves == 2 {
+                plan.state_range = Some(range.ptr);
+            }
+            Ok(range)
+        }
+        unsafe fn release(&self, range: VirtualRange) -> hal_api::error::Result<()> {
+            unsafe { self.inner.virtual_memory().unwrap().release(range) }
+        }
+        fn allocate_physical(&self, size: usize) -> hal_api::error::Result<PhysicalBlock> {
+            self.inner.virtual_memory().unwrap().allocate_physical(size)
+        }
+        unsafe fn free_physical(&self, block: PhysicalBlock) -> hal_api::error::Result<()> {
+            unsafe {
+                self.inner.virtual_memory().unwrap().free_physical(block)?;
+            }
+            self.control.freed_blocks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        unsafe fn map(
+            &self,
+            range: VirtualRange,
+            offset: usize,
+            block: PhysicalBlock,
+        ) -> hal_api::error::Result<()> {
+            {
+                let mut plan = self.control.plan.lock().unwrap();
+                if plan.state_range == Some(range.ptr) && plan.remaining_failures > 0 {
+                    if plan.remaining_failures != usize::MAX {
+                        plan.remaining_failures -= 1;
+                    }
+                    self.control.failed_maps.fetch_add(1, Ordering::SeqCst);
+                    return Err(KernelError::OutOfMemory {
+                        device: self.device(),
+                        requested: block.size,
+                        available: 0,
+                    });
+                }
+            }
+            unsafe {
+                self.inner
+                    .virtual_memory()
+                    .unwrap()
+                    .map(range, offset, block)
+            }
+        }
+        unsafe fn unmap(
+            &self,
+            range: VirtualRange,
+            offset: usize,
+            size: usize,
+        ) -> hal_api::error::Result<()> {
+            unsafe {
+                self.inner
+                    .virtual_memory()
+                    .unwrap()
+                    .unmap(range, offset, size)
+            }
+        }
+    }
+
+    struct FaultContext {
+        inner: Arc<dyn DeviceContext>,
+        vm: FaultVm,
+    }
+
+    impl DeviceContext for FaultContext {
+        fn device(&self) -> DeviceId {
+            self.inner.device()
+        }
+        fn backend_name(&self) -> &'static str {
+            self.inner.backend_name()
+        }
+        fn properties(&self) -> &DeviceProperties {
+            self.inner.properties()
+        }
+        fn capabilities(&self) -> &Capabilities {
+            self.inner.capabilities()
+        }
+        fn allocator(&self) -> &dyn DeviceAllocator {
+            self.inner.allocator()
+        }
+        fn create_stream(
+            &self,
+            priority: StreamPriority,
+        ) -> hal_api::error::Result<Arc<dyn Stream>> {
+            self.inner.create_stream(priority)
+        }
+        fn default_stream(&self) -> &Arc<dyn Stream> {
+            self.inner.default_stream()
+        }
+        fn graph_capture(&self) -> Option<&dyn GraphCapture> {
+            self.inner.graph_capture()
+        }
+        fn virtual_memory(&self) -> Option<&dyn VirtualMemory> {
+            Some(&self.vm)
+        }
+        fn ipc_memory(&self) -> Option<&dyn IpcMemory> {
+            self.inner.ipc_memory()
+        }
+        fn root_partition(&self) -> Option<&dyn ComputePartition> {
+            self.inner.root_partition()
+        }
+        fn kernels(&self) -> &dyn Kernels {
+            self.inner.kernels()
+        }
+        fn comm_provider(&self) -> Option<&dyn hal_api::ops::collective::CommProvider> {
+            self.inner.comm_provider()
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    fn fault_cache(
+        active: usize,
+        snapshots: usize,
+        append_pages: usize,
+    ) -> (KvContext, Arc<FaultControl>, Arc<dyn DeviceContext>) {
+        crate::register();
+        let backend = hal_api::Registry::global().select_best().unwrap();
+        let inner = backend.open(backend.devices().unwrap()[0]).unwrap();
+        let control = Arc::new(FaultControl::default());
+        let ctx: Arc<dyn DeviceContext> = Arc::new(FaultContext {
+            inner: inner.clone(),
+            vm: FaultVm {
+                inner,
+                control: control.clone(),
+            },
+        });
+        let part = PartSpec {
+            shape: vec![ctx.virtual_memory().unwrap().granularity() / DType::F32.size_bytes()],
+            dtype: DType::F32,
+        };
+        let specs: Vec<Arc<dyn CacheSpec>> = vec![
+            Arc::new(AppendCacheSpec::new(
+                1,
+                16,
+                1,
+                vec![part.clone(), part.clone()],
+            )),
+            Arc::new(RollingCacheSpec::new(1, 1, 1, vec![part.clone(), part], 16)),
+        ];
+        let limits = vec![append_pages, active + snapshots];
+        let pools = specs
+            .into_iter()
+            .zip(&limits)
+            .map(|(spec, &pages)| {
+                let bytes = build_layout(
+                    spec.layout(),
+                    spec.layers(),
+                    spec.parts(),
+                    spec.units_per_page(),
+                    1,
+                )
+                .page_bytes();
+                let vmm = VmmManager::new(ctx.clone(), pages * bytes, 1).unwrap();
+                KvCachePool::new(spec, vmm, ctx.default_stream().clone()).unwrap()
+            })
+            .collect();
+        (
+            KvContext::new(KvCacheManager::new(pools), limits, active, snapshots),
+            control,
+            ctx,
+        )
+    }
+
+    fn fill_state(cache: &KvContext, ctx: &dyn DeviceContext, key: u64, byte: u8) {
+        let pool = &cache.manager.pools()[1];
+        let page = cache.table(key).unwrap().pages(1)[0];
+        for range in pool.layout().slices(page) {
+            ctx.default_stream()
+                .memset_d8(
+                    DevicePtr {
+                        base: pool.base() as u64,
+                        byte_offset: range.start,
+                    },
+                    byte,
+                    range.len(),
+                )
+                .unwrap();
+        }
+        ctx.default_stream().synchronize().unwrap();
+    }
+
+    fn read_state(cache: &KvContext, ctx: &dyn DeviceContext, key: u64) -> Vec<u8> {
+        let pool = &cache.manager.pools()[1];
+        let page = cache.table(key).unwrap().pages(1)[0];
+        let pin = ctx
+            .allocator()
+            .allocate(pool.page_bytes(), 64, MemoryKind::HostPinned)
+            .unwrap();
+        let mut offset = 0;
+        for range in pool.layout().slices(page) {
+            let dst = DevicePtr {
+                byte_offset: pin.ptr.byte_offset + offset,
+                ..pin.ptr
+            };
+            let src = DevicePtr {
+                base: pool.base() as u64,
+                byte_offset: range.start,
+            };
+            ctx.default_stream()
+                .copy_d2h(dst, src, range.len())
+                .unwrap();
+            offset += range.len();
+        }
+        ctx.default_stream().synchronize().unwrap();
+        // SAFETY: pin is host-addressable, holds every copied byte, and the
+        // stream completed above. It is freed only after copying into the Vec.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (pin.ptr.base as usize + pin.ptr.byte_offset) as *const u8,
+                offset,
+            )
+            .to_vec()
+        };
+        unsafe {
+            ctx.allocator().deallocate(pin).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn disabled_cache_reclaims_partial_backing_and_bounds_repeated_oom() {
+        let (cache, faults, _ctx) = fault_cache(1, 2, 4);
+        let mut cache = cache.with_prefix_caching(false);
+        faults.fail_state_maps(usize::MAX);
+        assert_eq!(
+            cache.allocate(1, None, 16).unwrap(),
+            AllocateOutcome::NoCapacity
+        );
+        assert_eq!(
+            faults.failed_maps.load(Ordering::SeqCst),
+            2,
+            "repeated partial progress must not make retries unbounded"
+        );
+        assert!(
+            faults.freed_blocks.load(Ordering::SeqCst) > 2,
+            "the first retry reclaimed real unused Append backing"
+        );
+        assert!(cache.table(1).is_none());
+        assert!(cache.manager.pools().iter().all(|p| p.allocated() == 0));
+        assert!(!cache.poisoned());
+        faults.fail_state_maps(0);
+        assert_eq!(cache.allocate(1, None, 16).unwrap(), AllocateOutcome::Ready);
+        cache.prepare(&[(1, 0..16)]).unwrap();
+        cache.release(1).unwrap();
+    }
+
+    #[test]
+    fn prefix_restore_oom_evicts_other_leaves_and_preserves_its_state_source() {
+        let (mut cache, faults, ctx) = fault_cache(1, 2, 4);
+        let tokens: Vec<_> = (0..16).collect();
+        assert_eq!(cache.allocate(1, None, 16).unwrap(), AllocateOutcome::Ready);
+        fill_state(&cache, &*ctx, 1, 0x5a);
+        cache.cache_computed(1, NS, &tokens, 16).unwrap();
+        cache.release(1).unwrap();
+        assert_eq!(cache.allocate(9, None, 16).unwrap(), AllocateOutcome::Ready);
+        fill_state(&cache, &*ctx, 9, 0xa5);
+        cache.cache_computed(9, "other-model", &tokens, 16).unwrap();
+        cache.release(9).unwrap();
+        cache.manager.reclaim(usize::MAX).unwrap();
+        let hit = cache.lookup(2, NS, &tokens, 16);
+        assert_eq!(hit.tokens, 16);
+        faults.fail_state_maps(usize::MAX);
+        assert_eq!(
+            cache.allocate(2, Some(hit), 16).unwrap(),
+            AllocateOutcome::NoCapacity
+        );
+        assert_eq!(faults.failed_maps.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cache.lookup(3, "other-model", &tokens, 16).tokens,
+            0,
+            "the unrelated leaf was evicted"
+        );
+        let hit = cache.lookup(2, NS, &tokens, 16);
+        assert_eq!(
+            hit.tokens, 16,
+            "the required restore source remains indexed"
+        );
+        faults.fail_state_maps(0);
+        assert_eq!(
+            cache.allocate(2, Some(hit), 16).unwrap(),
+            AllocateOutcome::Ready
+        );
+        assert!(
+            read_state(&cache, &*ctx, 2)
+                .iter()
+                .all(|&byte| byte == 0x5a),
+            "restored data comes from the protected snapshot"
+        );
+        cache.release(2).unwrap();
+    }
+
+    #[test]
+    fn disabled_poisoned_cache_drop_keeps_physical_backing() {
+        let (cache, faults, _ctx) = fault_cache(1, 1, 4);
+        let mut cache = cache.with_prefix_caching(false);
+        assert_eq!(cache.allocate(1, None, 16).unwrap(), AllocateOutcome::Ready);
+        let before = faults.freed_blocks.load(Ordering::SeqCst);
+        cache.poison();
+        drop(cache);
+        assert_eq!(faults.freed_blocks.load(Ordering::SeqCst), before,
+            "unknown device completion must not release backing, even with the prefix index disabled");
     }
 
     #[test]

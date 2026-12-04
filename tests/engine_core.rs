@@ -484,6 +484,30 @@ fn zero_snapshot_budget_keeps_real_worker_running_without_false_hits() {
     shutdown(rig);
 }
 
+#[test]
+fn disabled_prefix_cache_recomputes_without_reserving_snapshots() {
+    if !runnable() {
+        return;
+    }
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 1;
+    cfg.max_num_batched_tokens = 16;
+    cfg.max_model_len = Some(64);
+    cfg.kv_cache_tokens = Some(64);
+    cfg.enable_prefix_caching = false;
+    // This would overflow the pool's active + snapshot reservation if the
+    // disabled cache still reserved the requested snapshots.
+    cfg.prefix_state_slots = Some(usize::MAX);
+    cfg.prefix_state_interval = 32;
+    let rig = rig(cfg);
+    let (first, first_work) = measured_request(&rig, 1, "same-model");
+    let (second, second_work) = measured_request(&rig, 2, "same-model");
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 3);
+    assert_eq!((first_work, second_work), (42, 42));
+    shutdown(rig);
+}
+
 /// Whether the backend can host `tp` ranks: a device each and collectives.
 fn tp_runnable(tp: usize) -> bool {
     if !runnable() {
