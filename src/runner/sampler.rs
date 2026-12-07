@@ -159,14 +159,8 @@ impl<'w> Sampler<'w> {
         let exec = cx.exec;
         let post = &self.post;
         let x = gemma_rms_norm(exec, frame, h, post.norm, post.eps)?;
-        let row = x.desc().shape.dims[1] * x.desc().dtype.size_bytes();
-        let g = frame.tensor(x.desc().dtype, &[rows.len(), x.desc().shape.dims[1]]);
-        for (i, &r) in rows.iter().enumerate() {
-            let (mut dst, mut src) = (g.ptr(), x.ptr());
-            dst.byte_offset += i * row;
-            src.byte_offset += r * row;
-            exec.copy_d2d(dst, src, row)?;
-        }
+        let g = select_hidden_rows(exec, frame, x, rows,
+            cx.capabilities.op_groups.contains(&OpGroup::Transform))?;
         let ws = gemm_workspace(exec, frame);
         let mut logits = linear(exec, frame, ws, g.as_ref(), post.lm_head, cx.capabilities)?;
         let (dtype, local) = (logits.desc().dtype, logits.desc().shape.dims[1]);
@@ -315,6 +309,51 @@ impl<'w> Sampler<'w> {
         .unwrap_or_else(|| vec![None; n]);
         Ok(tokens.into_iter().zip(logprobs).map(|(token, logprobs)| SampleOutput { token, logprobs }).collect())
     }
+}
+
+/// Selects normalized hidden rows in sampling order. Contiguous windows share
+/// the input's frame allocation. Other rows reuse embedding's bytewise gather.
+fn select_hidden_rows<'f>(
+    exec: &Executor,
+    frame: &'f Frame<'_>,
+    hidden: Tensor<'f>,
+    rows: &[usize],
+    can_gather: bool,
+) -> Result<Tensor<'f>> {
+    let mut desc = *hidden.desc();
+    let (total, width) = (desc.shape.dims[0], desc.shape.dims[1]);
+    if let Some(&row) = rows.iter().find(|&&row| row >= total) {
+        return Err(invalid("Sampler::select_hidden_rows",
+            format!("sample row {row} is outside {total} hidden rows")));
+    }
+    let consecutive = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    // Sizing reserves gather output and indices for contiguous fake batches too.
+    // Real ragged batches can select scattered rows from the same graph bucket.
+    if consecutive && !exec.is_sizing() {
+        let mut ptr = hidden.ptr();
+        ptr.byte_offset += rows.first().copied().unwrap_or(0) * width * desc.dtype.size_bytes();
+        desc.shape.dims[0] = rows.len();
+        return Ok(Tensor::from_parts(ptr, desc, hidden.device()));
+    }
+    let mut output = frame.tensor(desc.dtype, &[rows.len(), width]);
+    if can_gather {
+        if let Ok(indices) = rows.iter().map(|&row| i32::try_from(row))
+            .collect::<std::result::Result<Vec<_>, _>>() {
+            let (indices, _pin) = stage(frame, exec, DType::I32, &indices)?;
+            exec.embedding(output.as_mut(), hidden.as_ref(), indices.as_ref(), 0)?;
+            // Index and staging bytes belong to the frame until step synchronization.
+            return Ok(output);
+        }
+    }
+    // Preserve backends without row gather and row indices beyond its I32 ABI.
+    let row_bytes = width * desc.dtype.size_bytes();
+    for (index, &row) in rows.iter().enumerate() {
+        let (mut dst, mut src) = (output.ptr(), hidden.ptr());
+        dst.byte_offset += index * row_bytes;
+        src.byte_offset += row * row_bytes;
+        exec.copy_d2d(dst, src, row_bytes)?;
+    }
+    Ok(output)
 }
 
 /// The TP group's communicator, which a rank projecting a slice of the vocabulary
@@ -790,6 +829,111 @@ mod tests {
     use super::{
         DType, GreedySampler, SamplingOp, SamplingParams, SequenceRng, TemperedSampler, cuts, tempered_op, knobs, token_logprobs,
     };
+
+    #[test]
+    fn hidden_rows_preserve_bytes_and_sampling_order() {
+        use super::select_hidden_rows;
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::trace::{OpCall, OpTrace};
+        use hal_api::{Executor, Registry};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Calls(Mutex<Vec<&'static str>>);
+        impl OpTrace for Calls {
+            fn on_launch(&self, call: &OpCall<'_>) {
+                self.0.lock().unwrap().push(call.op);
+            }
+        }
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        let stream = ctx.default_stream().clone();
+        let mut exec = Executor::new(ctx.clone(), stream);
+        let calls = Arc::new(Calls::default());
+        let _hook = exec.add_post_hook(calls.clone());
+        let arena = DeviceArena::with_pinned(ctx, 8192, 8192).unwrap();
+        let cases: &[(&[usize], bool)] = &[
+            (&[], true), (&[0, 1, 2, 3, 4], true), (&[4], true),
+            (&[2, 3, 4], true), (&[1, 3], false), (&[4, 1, 4, 0], false),
+        ];
+        for dtype in [DType::Bf16, DType::F16, DType::F32] {
+            for can_gather in [false, true] {
+                for &(rows, view) in cases {
+                    let frame = arena.frame();
+                    let mut input = frame.tensor(dtype, &[5, 7]);
+                    let row_bytes = 7 * dtype.size_bytes();
+                    let bytes = (0..5 * row_bytes).map(|i| (i * 37 + 11) as u8).collect::<Vec<_>>();
+                    let pin = frame.pinned_scratch(bytes.len());
+                    exec.stage_h2d(input.as_mut(), pin.workspace(), |host| {
+                        host.copy_from_slice(&bytes);
+                        Ok(())
+                    }).unwrap();
+                    exec.synchronize().unwrap();
+                    let source = input.ptr();
+                    calls.0.lock().unwrap().clear();
+                    let selected = select_hidden_rows(&exec, &frame, input, rows, can_gather).unwrap();
+                    exec.synchronize().unwrap();
+                    assert_eq!(&selected.desc().shape.dims[..2], &[rows.len(), 7]);
+                    let ops = calls.0.lock().unwrap().clone();
+                    if view {
+                        assert!(ops.is_empty(), "view submitted {ops:?}");
+                        let mut expected = source;
+                        expected.byte_offset += rows.first().copied().unwrap_or(0) * row_bytes;
+                        assert_eq!(selected.ptr(), expected);
+                    } else if can_gather {
+                        assert_eq!(ops.iter().filter(|&&op| op == "embedding").count(), 1);
+                        assert!(!ops.contains(&"copy_d2d"));
+                    } else {
+                        assert_eq!(ops.iter().filter(|&&op| op == "copy_d2d").count(), rows.len());
+                    }
+                    let expected = rows.iter().flat_map(|&row| bytes[row * row_bytes..(row + 1) * row_bytes].iter().copied()).collect::<Vec<_>>();
+                    if !expected.is_empty() {
+                        let pin = frame.pinned_scratch(expected.len());
+                        exec.copy_d2h(pin.workspace(), selected.ptr(), expected.len()).unwrap();
+                        exec.synchronize().unwrap();
+                        let actual = exec.read_pinned(pin.workspace(), |host| Ok(host.to_vec())).unwrap().unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_rows_sizing_reserves_gather_storage() {
+        use super::select_hidden_rows;
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        exec.set_sizing(true);
+        let arena = DeviceArena::counting(ctx.device(), ctx.allocator().preferred_alignment());
+        let frame = arena.frame();
+        let input = frame.tensor(DType::F32, &[5, 7]);
+        let ptr = input.ptr();
+        let selected = select_hidden_rows(&exec, &frame, input, &[0, 1, 2], true).unwrap();
+        assert_ne!(ptr, selected.ptr());
+        assert!(arena.high_water() >= (5 * 7 + 3 * 7 + 3) * 4);
+        assert!(arena.pinned_high_water() >= 3 * 4);
+    }
+
+    #[test]
+    fn hidden_rows_reject_out_of_bounds_indices() {
+        use super::select_hidden_rows;
+        use crate::tensor_mem::DeviceArena;
+        use hal_api::{Executor, Registry};
+        crate::register();
+        let backend = Registry::global().select_best().unwrap();
+        let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+        let exec = Executor::new(ctx.clone(), ctx.default_stream().clone());
+        let arena = DeviceArena::with_pinned(ctx, 4096, 4096).unwrap();
+        let frame = arena.frame();
+        let input = frame.tensor(DType::F32, &[5, 7]);
+        assert!(select_hidden_rows(&exec, &frame, input, &[5], true).is_err());
+    }
 
     #[test]
     fn knobs_clamp_top_k_into_the_vocabulary() {
