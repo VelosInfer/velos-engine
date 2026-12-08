@@ -256,6 +256,92 @@ fn lockstep(eager_attention: bool) {
     assert!(out.sampled.iter().all(|t| t.is_some_and(|t| (t as usize) < c.vocab_size)), "{:?}", out.sampled);
 }
 
+/// A single-request prefill graph updates its ragged plan as query and context
+/// lengths change, then leaves the same KV and recurrent state as eager decode.
+#[test]
+fn graph_prefill_matches_eager_with_changing_query_and_context() {
+    let _ = tracing_subscriber::fmt().with_test_writer().with_env_filter("warn,velos_infer=info").try_init();
+    velos_infer::register();
+    let Ok(backend) = Registry::global().select_best() else { return };
+    let Some(device) = backend.devices().unwrap().first().copied() else { return };
+    if device.kind != hal_api::device::DeviceKind::Cuda {
+        eprintln!("FA3 prefill needs CUDA; skipping");
+        return;
+    }
+    let ctx = backend.open(device).unwrap();
+    if ctx.properties().arch != "sm90" {
+        eprintln!("FA3 prefill needs sm90; skipping");
+        return;
+    }
+    if !ctx.capabilities().features.graph_capture || ctx.virtual_memory().is_none() {
+        eprintln!("backend cannot record graphs; skipping");
+        return;
+    }
+    for group in [OpGroup::Norm, OpGroup::Matmul, OpGroup::Quant, OpGroup::Attention, OpGroup::Position, OpGroup::Transform, OpGroup::LinearAttention, OpGroup::Elementwise, OpGroup::Moe] {
+        if !ctx.capabilities().op_groups.contains(&group) {
+            eprintln!("backend missing {group:?}; skipping");
+            return;
+        }
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen3.5-tiny-bf16/config.json");
+    let family = family_from_file(&path).unwrap();
+    let vocab = family.config().vocab_size as u32;
+    assert_eq!(vocab, 64);
+    let spec = ParallelSpec::single();
+    let at = Placement { spec, tp_rank: 0, ep_rank: 0 };
+    let layout = family.get_weights_meta(&at).unwrap();
+    let mut weights = WeightSlab::allocate_for_weights(ctx.clone(), &layout).unwrap();
+    store_random(&layout, &mut weights, 0x5eed).unwrap();
+    weights.finish_loading();
+
+    let eager_model = family.build_model(&weights, at).unwrap();
+    let graph_model = family.build_model(&weights, at).unwrap();
+    let mut kv_e = cache_manager(&ctx, &eager_model, 64);
+    let mut kv_g = cache_manager(&ctx, &graph_model, 64);
+    let limits = StepLimits { max_tokens: 256, max_seqs: 2, max_context: 1024 };
+    let mut eager =
+        ModelRunner::new(ctx.clone(), eager_model, &mut kv_e, RunnerConfig { groups: Groups::default(), limits, strategies: StrategyConfig::for_mode(ExecutionMode::Eager, limits) }).unwrap();
+    let mut graphed =
+        ModelRunner::new(ctx.clone(), graph_model, &mut kv_g, RunnerConfig { groups: Groups::default(), limits, strategies: StrategyConfig::for_mode(ExecutionMode::Graph, limits) }).unwrap();
+    let ops = Arc::new(Ops::default());
+    let _hook = graphed.add_post_hook(ops.clone());
+    let mut te = vec![kv_e.new_page_table()];
+    let mut tg = vec![kv_g.new_page_table()];
+    let sample = Some(SamplingParams { logprobs: Some(3), ..SamplingParams::greedy() });
+    let mut next = [0u32; 1];
+    let mut context = 0usize;
+
+    // All three use the 256-token key: 257 captured rows and a second padding
+    // request whose query length shrinks from 128 to 2 to 1 while KV grows.
+    for q in [129usize, 255, 256] {
+        kv_e.allocate_tokens_page(&mut te[0], q).unwrap();
+        kv_g.allocate_tokens_page(&mut tg[0], q).unwrap();
+        let tokens: Vec<u32> = (0..q).map(|i| (context + i + 1) as u32 % vocab).collect();
+        ops.take();
+        let a = eager.execute(&StepBatch { kv: &kv_e, seqs: &[SeqStep { table: &te[0], tokens: &tokens, sample }] }).unwrap();
+        let b = graphed.execute(&StepBatch { kv: &kv_g, seqs: &[SeqStep { table: &tg[0], tokens: &tokens, sample }] }).unwrap();
+        assert_eq!(a.sampled, b.sampled, "prefill q={q}, context={context}");
+        let (la, lb) = (a.logprobs[0].as_ref().unwrap(), b.logprobs[0].as_ref().unwrap());
+        assert!((la.logprob - lb.logprob).abs() < 1e-2, "prefill q={q}: {} vs {}", la.logprob, lb.logprob);
+        let issued = ops.take();
+        assert_eq!(count(&issued, "paged_prefill"), 0, "prefill q={q} replayed, issued {issued:?}");
+        assert_eq!(count(&issued, "prepare_paged_prefill"), 1, "prefill q={q} re-plans in place, issued {issued:?}");
+        next[0] = a.sampled[0].unwrap();
+        context += q;
+    }
+    assert_eq!(context, 640);
+    assert_eq!(te[0].tokens(), context);
+    assert_eq!(tg[0].tokens(), context);
+
+    let live = [0usize];
+    let a = step(&mut eager, &mut kv_e, &mut te, &live, &next);
+    let b = step(&mut graphed, &mut kv_g, &mut tg, &live, &next);
+    assert_eq!(a, b, "decode after changing prefill query and context lengths");
+    let issued = ops.take();
+    assert_eq!(count(&issued, "paged_prefill"), 0, "decode replayed, issued {issued:?}");
+    assert_eq!(count(&issued, "prepare_paged_prefill"), 1, "decode re-plans in place, issued {issued:?}");
+}
+
 /// Steady-state decode latency, eager against graphs, for a batch of 4. Not a
 /// correctness test: run it with `--ignored --nocapture` on a GPU.
 #[test]
