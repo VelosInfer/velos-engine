@@ -17,7 +17,7 @@ use velos_infer::nn::ParallelSpec;
 use velos_infer::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, SamplingParams, SeqStep, SequenceRng, StepBatch, StepLimits, StepOutput, StepRunner};
 
 /// Large enough for every step these tests take (the longest context is 512).
-const LIMITS: StepLimits = StepLimits { max_tokens: 64, max_seqs: 8, max_context: 512 };
+const LIMITS: StepLimits = StepLimits { max_tokens: 256, max_seqs: 8, max_context: 512 };
 use velos_infer::weight_daemon::WeightSlab;
 use velos_infer::nn::{Groups, Placement};
 use velos_infer::weights::store_random;
@@ -226,10 +226,10 @@ fn lockstep(eager_attention: bool) {
     assert_eq!(ids(la), ids(lb));
     assert!((la.logprob - lb.logprob).abs() < 1e-2, "{} vs {}", la.logprob, lb.logprob);
 
-    // These batches replay the eight-token piecewise graph. Their request counts,
-    // padding lengths and ragged attention plans differ.
-    for lengths in [&[1usize, 4][..], &[1, 2, 4][..], &[2, 2, 4][..]] {
-        let chunks: Vec<Vec<_>> = lengths.iter().map(|&n| (1..=n as u32).collect()).collect();
+    // The small batches share the eight-token graph. A 255-row mixed batch
+    // replays the 256-row graph and appends one short request for padding.
+    for lengths in [&[1usize, 4][..], &[1, 2, 4][..], &[2, 2, 4][..], &[1, 254][..]] {
+        let chunks: Vec<Vec<_>> = lengths.iter().map(|&n| (1..=n as u32).map(|t| t % vocab).collect()).collect();
         let run = |runner: &mut ModelRunner<'_>, kv: &mut KvCacheManager, tables: &mut [KvPageTable]| {
             for (table, chunk) in tables.iter_mut().zip(&chunks) {
                 kv.allocate_tokens_page(table, chunk.len()).unwrap();
