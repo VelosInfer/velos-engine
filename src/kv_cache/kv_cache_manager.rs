@@ -39,6 +39,11 @@ pub struct KvPageTable {
 }
 
 impl KvPageTable {
+    /// A read-only address snapshot for an in-flight step. The original table
+    /// remains the sole owner of its pages and stays allocated until completion.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { tokens: self.tokens, owned: self.owned.clone(), specs: self.specs.clone() }
+    }
     /// A table that claims `tokens` and owns no pages, for doubles of the cache.
     #[cfg(test)]
     pub(crate) fn detached(tokens: usize) -> Self {
@@ -120,6 +125,18 @@ impl KvCacheManager {
             });
         }
         storage.layout.clear_page(stream, storage.ptr(0), page)
+    }
+
+    /// Snapshot the ranges of a private page for deferred initialization.
+    /// Its request stays in flight until all writes to these ranges have drained.
+    pub(crate) fn private_page_slices(&self, pool: PoolId, page: Page) -> Result<Vec<(hal_api::tensor::DevicePtr, usize)>> {
+        let storage = self.pools.get(pool.0).filter(|p| {
+            matches!(p.state.get(page as usize), Some(PageState::Allocated { refs: 1 }))
+        }).ok_or_else(|| KernelError::InvalidArgument {
+            op: "kv_cache.private_page_slices",
+            detail: format!("pool {} page {page} must be allocated and privately owned", pool.0),
+        })?;
+        Ok(storage.layout.slices(page).into_iter().map(|range| (storage.ptr(range.start), range.len())).collect())
     }
 
     #[cfg(any(test, feature = "test-stubs"))]

@@ -34,7 +34,7 @@ use crate::scheduler::types::{CacheNamespace, TokenId};
 use crate::scheduler::{SchedulerCommand, SchedulerEvent};
 use crate::tokenizer::Tokenizer;
 
-pub use engine::{EngineConfig, EngineCore};
+pub use engine::{EngineConfig, EngineCore, PdConfig, PdSmBucket};
 
 use api::{AppState, ModelInfo};
 use pipeline::{Job, OutputStage, PromptStage, Routes};
@@ -57,7 +57,9 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
 /// [--enable-prefix-caching|--no-enable-prefix-caching]
-/// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]`.
+/// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]
+/// [--pd-decode-sms N|--pd-sm-buckets BS:DECODE[/PREFILL],...] [--pd-prefill-tokens N]
+/// [--pd-prefill-batch N] [--pd-full-prefill-when-idle] [--pd-decode-on-idle-prefill]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -100,6 +102,8 @@ pub struct ServerConfig {
     pub prefix_state_interval: usize,
     /// Startup strategy catalog selected by `--mode`.
     pub mode: ExecutionMode,
+    /// Green Context prefill/decode separation. Disabled by default.
+    pub pd: Option<PdConfig>,
 }
 
 impl ServerConfig {
@@ -115,6 +119,11 @@ impl ServerConfig {
         let mut prefix_state_interval = defaults.prefix_state_interval;
         let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
         let mut mode = defaults.mode;
+        let mut pd_buckets = None;
+        let mut pd_prefill_tokens = None;
+        let mut pd_prefill_batch = None;
+        let mut pd_full_prefill_when_idle = false;
+        let mut pd_decode_on_idle_prefill = false;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
@@ -140,6 +149,31 @@ impl ServerConfig {
                 "--max-num-batched-tokens" => {
                     max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
                 }
+                "--pd-decode-sms" | "--pd-sm-buckets" => {
+                    if pd_buckets.is_some() {
+                        return Err(ServerError("specify the PD SM split once".into()));
+                    }
+                    let input = value(&arg)?;
+                    pd_buckets = Some(if arg == "--pd-decode-sms" {
+                        vec![PdSmBucket { max_decode_batch: usize::MAX, decode_sms: num(input, &arg)?, prefill_sms: None }]
+                    } else {
+                        input.split(',').map(|bucket| {
+                            let (batch, sms) = bucket.split_once(':').ok_or_else(|| {
+                                ServerError("--pd-sm-buckets expects comma-separated BS:DECODE[/PREFILL] entries".into())
+                            })?;
+                            let (decode, prefill) = sms.split_once('/').map_or((sms, None), |(d, p)| (d, Some(p)));
+                            Ok(PdSmBucket {
+                                max_decode_batch: size(batch.into(), &arg)?,
+                                decode_sms: num(decode.into(), &arg)?,
+                                prefill_sms: prefill.map(|v| num(v.into(), &arg)).transpose()?,
+                            })
+                        }).collect::<ServerResult<_>>()?
+                    });
+                }
+                "--pd-prefill-tokens" => pd_prefill_tokens = Some(size(value(&arg)?, &arg)?),
+                "--pd-prefill-batch" => pd_prefill_batch = Some(size(value(&arg)?, &arg)?),
+                "--pd-full-prefill-when-idle" => pd_full_prefill_when_idle = true,
+                "--pd-decode-on-idle-prefill" => pd_decode_on_idle_prefill = true,
                 "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
                 "--gpu-memory-utilization" => {
                     gpu_memory_utilization = fraction(value("--gpu-memory-utilization")?, "--gpu-memory-utilization")?
@@ -171,6 +205,16 @@ impl ServerConfig {
         if !(0.0..1.0).contains(&kv_premap_fraction) {
             return Err(ServerError("--kv-premap-fraction must be in [0, 1)".into()));
         }
+        if (pd_prefill_tokens.is_some() || pd_prefill_batch.is_some() || pd_full_prefill_when_idle || pd_decode_on_idle_prefill)
+            && pd_buckets.is_none()
+        {
+            return Err(ServerError("PD options require a PD SM split".into()));
+        }
+        let pd = pd_buckets.map(|decode_sm_buckets| PdConfig {
+            decode_sm_buckets, prefill_tokens: pd_prefill_tokens, prefill_batch: pd_prefill_batch.unwrap_or(1),
+            full_prefill_when_idle: pd_full_prefill_when_idle,
+            decode_on_idle_prefill: pd_decode_on_idle_prefill,
+        });
         Ok(Self {
             model_dir,
             host,
@@ -190,6 +234,7 @@ impl ServerConfig {
             prefix_state_slots,
             prefix_state_interval,
             mode,
+            pd,
         })
     }
 
@@ -209,6 +254,7 @@ impl ServerConfig {
             prefix_state_slots: self.prefix_state_slots,
             prefix_state_interval: self.prefix_state_interval,
             mode: self.mode,
+            pd: self.pd.clone(),
         }
     }
 }
@@ -723,6 +769,33 @@ mod tests {
         assert_eq!(args(&["m", "--prefix-state-interval", "1056"]).unwrap().engine().prefix_state_interval, 1056);
         assert_eq!(args(&["m"]).unwrap().engine().prefix_state_interval, 512);
         assert!(args(&["m", "--prefix-state-interval", "x"]).is_err());
+    }
+
+    #[test]
+    fn from_args_parses_green_context_pd() {
+        let parse = |args: &[&str]| ServerConfig::from_args(args.iter().map(|s| s.to_string()));
+        assert!(parse(&["m"]).unwrap().engine().pd.is_none());
+        let fixed = parse(&["m", "--pd-decode-sms", "24"]).unwrap().engine().pd.unwrap();
+        assert_eq!(fixed.decode_sm_buckets, [PdSmBucket { max_decode_batch: usize::MAX, decode_sms: 24, prefill_sms: None }]);
+        assert_eq!(fixed.prefill_batch, 1);
+        assert!(!fixed.full_prefill_when_idle);
+        assert!(!fixed.decode_on_idle_prefill);
+        let borrow = parse(&["m", "--pd-decode-sms", "8", "--pd-decode-on-idle-prefill"])
+            .unwrap().engine().pd.unwrap();
+        assert!(borrow.decode_on_idle_prefill);
+        assert!(parse(&["m", "--pd-decode-on-idle-prefill"]).is_err());
+        let buckets = parse(&["m", "--pd-sm-buckets", "0:8,8:16,32:32/32", "--pd-prefill-tokens", "16384", "--pd-prefill-batch", "2", "--pd-full-prefill-when-idle"])
+            .unwrap().engine().pd.unwrap();
+        assert_eq!(buckets.decode_sm_buckets, [
+            PdSmBucket { max_decode_batch: 0, decode_sms: 8, prefill_sms: None },
+            PdSmBucket { max_decode_batch: 8, decode_sms: 16, prefill_sms: None },
+            PdSmBucket { max_decode_batch: 32, decode_sms: 32, prefill_sms: Some(32) },
+        ]);
+        assert_eq!((buckets.prefill_tokens, buckets.prefill_batch), (Some(16384), 2));
+        assert!(buckets.full_prefill_when_idle);
+        assert!(parse(&["m", "--pd-prefill-tokens", "4096"]).is_err());
+        assert!(parse(&["m", "--pd-full-prefill-when-idle"]).is_err());
+        assert!(parse(&["m", "--pd-sm-buckets", "8:16,32"]).is_err());
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub struct SegmentCaptureProfile {
 
 /// An executable part of a module. Its weights and capture requirements live
 /// with the code that issues its launches.
-pub trait Segment {
+pub trait Segment: Send {
     /// Additional requirements for replay beyond fixed tensor shapes and addresses.
     fn capture_profile(&self) -> SegmentCaptureProfile {
         SegmentCaptureProfile::default()

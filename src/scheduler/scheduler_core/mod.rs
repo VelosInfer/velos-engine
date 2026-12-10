@@ -14,6 +14,7 @@ mod budget;
 mod builder;
 mod core_loop;
 mod execute;
+mod pd;
 mod state;
 mod step;
 
@@ -29,6 +30,7 @@ use super::{
 };
 use crate::kv_cache::ContextCache;
 use crate::runner::StepRunner;
+pub(crate) use pd::{PdRunners, PdStreams};
 use state::CoreState;
 
 /// Core 的运行模式配置。默认同步。
@@ -150,7 +152,7 @@ pub enum SchedulerEvent {
 /// （见 `docs/scheduler-design.md` §2、§8）；当前只实现同步、关投机的循环。
 pub struct SchedulerCore<'runtime> {
     cache: Box<dyn ContextCache + 'runtime>,
-    runner: Box<dyn StepRunner + 'runtime>,
+    runner: Option<Box<dyn StepRunner + 'runtime>>,
     policy: Box<dyn SchedulingPolicy + 'runtime>,
     state: CoreState,
 }
@@ -163,6 +165,22 @@ impl<'runtime> SchedulerCore<'runtime> {
         config: SchedulerConfig,
         cache: Box<dyn ContextCache + 'runtime>,
         runner: Box<dyn StepRunner + 'runtime>,
+        policy: Box<dyn SchedulingPolicy + 'runtime>,
+    ) -> InterfaceResult<Self> {
+        Self::with_runner(config, cache, Some(runner), policy)
+    }
+
+    pub(crate) fn new_partitioned(
+        cache: Box<dyn ContextCache + 'runtime>,
+        policy: Box<dyn SchedulingPolicy + 'runtime>,
+    ) -> InterfaceResult<Self> {
+        Self::with_runner(SchedulerConfig::default(), cache, None, policy)
+    }
+
+    fn with_runner(
+        config: SchedulerConfig,
+        cache: Box<dyn ContextCache + 'runtime>,
+        runner: Option<Box<dyn StepRunner + 'runtime>>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
     ) -> InterfaceResult<Self> {
         let constraints = cache.constraints();

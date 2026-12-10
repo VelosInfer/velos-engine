@@ -95,9 +95,22 @@ impl SchedulerCore<'_> {
                 .collect(),
         };
         let executing = Instant::now();
-        let report = run_batch(self.cache.as_mut(), self.runner.as_mut(), &batch)?;
+        let runner = self.runner.as_deref_mut().ok_or("scheduler has no synchronous runner")?;
+        let report = run_batch(self.cache.as_mut(), runner, &batch)?;
         let done = Instant::now();
-        validate(planned, requests, &report)?;
+        stats.schedule_time = executing - started;
+        stats.execute_time = done - executing;
+        self.commit(planned, report, stats, events)
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        planned: &[Planned],
+        report: ExecutionReport,
+        stats: &mut StepStats,
+        events: &Sender<SchedulerEvent>,
+    ) -> InterfaceResult<()> {
+        validate(planned, &self.state.requests, &report)?;
         // 本批范围的 KV 已写入：推进已计算数，并交给 Cache 登记可复用前缀（§6）。
         for p in planned {
             let req = self
@@ -113,10 +126,6 @@ impl SchedulerCore<'_> {
             self.cache
                 .cache_computed(p.request_id.0, &context.namespace.0, context.token_ids, p.end)?;
         }
-        stats.schedule_time = executing - started;
-        stats.execute_time = done - executing;
-        // 同步执行：没有单独的等待阶段。
-        stats.wait_time = Default::default();
         self.publish(planned, report, stats, events)
     }
 
@@ -176,7 +185,7 @@ impl SchedulerCore<'_> {
     }
 }
 
-fn work_item<'a>(req: &'a RequestRuntime, p: &Planned) -> WorkItem<'a> {
+pub(super) fn work_item<'a>(req: &'a RequestRuntime, p: &Planned) -> WorkItem<'a> {
     WorkItem {
         request_id: p.request_id,
         context: req.context(),

@@ -55,6 +55,29 @@ pub(super) struct StepBuilder<'a> {
     scheduled: HashSet<RequestId>,
     preempted: HashSet<RequestId>,
     out: BuildOutcome,
+    lane: Option<LaneFilter<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lane {
+    Prefill,
+    Decode,
+}
+
+pub(super) struct LaneFilter<'a> {
+    pub lane: Lane,
+    pub inflight: &'a HashSet<RequestId>,
+    pub token_budget: usize,
+}
+
+impl Lane {
+    pub(super) fn for_request(req: &RequestRuntime) -> Self {
+        if req.computed >= req.prompt_len && req.tokens.len() - req.computed == 1 {
+            Self::Decode
+        } else {
+            Self::Prefill
+        }
+    }
 }
 
 impl<'a> StepBuilder<'a> {
@@ -78,7 +101,19 @@ impl<'a> StepBuilder<'a> {
             scheduled: HashSet::new(),
             preempted: HashSet::new(),
             out: BuildOutcome::default(),
+            lane: None,
         }
+    }
+
+    pub(super) fn with_lane(mut self, lane: LaneFilter<'a>) -> Self {
+        self.lane = Some(lane);
+        self
+    }
+
+    fn running_eligible(&self, id: RequestId) -> bool {
+        self.lane.as_ref().is_none_or(|filter| {
+            !filter.inflight.contains(&id) && Lane::for_request(&self.state.requests[&id]) == filter.lane
+        })
     }
 
     pub(super) fn into_outcome(self) -> BuildOutcome {
@@ -193,7 +228,7 @@ impl BatchBuilder for StepBuilder<'_> {
         let id = loop {
             let id = *self.state.running.get(self.running_pos)?;
             self.running_pos += 1;
-            if !self.scheduled.contains(&id) {
+            if !self.scheduled.contains(&id) && self.running_eligible(id) {
                 break id;
             }
         };
@@ -201,7 +236,7 @@ impl BatchBuilder for StepBuilder<'_> {
     }
 
     fn next_admission(&mut self) -> Option<Candidate> {
-        if self.out.error.is_some() {
+        if self.out.error.is_some() || self.lane.as_ref().is_some_and(|f| f.lane == Lane::Decode) {
             return None;
         }
         // 本次被抢占的请求插在队首、位于遍历位置之前，不会再取出。
@@ -249,15 +284,21 @@ impl BatchBuilder for StepBuilder<'_> {
         } else {
             (computed, None, pending_checkpoint)
         };
-        let Some(end) = self
-            .left
-            .clamp_end(start, known, prompt, s.max_tokens, self.align)
+        let Some(end) = self.left.clamp_end(start, known, prompt, s.max_tokens, self.align)
         else {
             return ScheduleOutcome::NoBudget;
         };
+        // If the whole prefill fits an empty step, leave it for that step
+        // instead of filling the remaining budget with a partial prompt.
+        if self.lane.as_ref().is_some_and(|f| {
+            f.lane == Lane::Prefill && end < known && known - start <= f.token_budget
+        }) {
+            return ScheduleOutcome::NoBudget;
+        }
+        let whole_prefill = self.lane.as_ref().is_some_and(|f| f.lane == Lane::Prefill) && end == known;
         let end = match self.checkpoint_align {
-            Some(align) => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
-            None => end,
+            Some(align) if !whole_prefill => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
+            _ => end,
         };
         match self.cache.allocate(id.0, hit, end) {
             Err(e) => {
@@ -310,6 +351,13 @@ impl BatchBuilder for StepBuilder<'_> {
         }
         // 同步模式下规划时没有在途批次，未选入本批的 running 请求都可抢占。
         let mut ids = self.state.running.iter().rev();
+        if let Some(filter) = &self.lane {
+            // Let active work complete before preempting over memory pressure.
+            // With both lanes idle, either lane may release a waiting victim.
+            if !filter.inflight.is_empty() {
+                return None;
+            }
+        }
         ids.find(|id| !self.scheduled.contains(id)).copied()
     }
 
@@ -318,7 +366,7 @@ impl BatchBuilder for StepBuilder<'_> {
             return false;
         }
         let running = self.state.requests.get(&id).map(|r| r.queue) == Some(QueueState::Running);
-        if !running || self.scheduled.contains(&id) {
+        if !running || self.scheduled.contains(&id) || self.lane.as_ref().is_some_and(|f| f.inflight.contains(&id)) {
             self.fail(format!(
                 "policy error: preempt {id:?} which is not an unscheduled running request"
             ));

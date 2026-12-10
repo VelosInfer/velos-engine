@@ -323,7 +323,7 @@ impl ModelRunner<'_> {
         {
             let frame = arena.frame();
             let aux = self.fork_aux_exec();
-            let cx = self.build_runner_ctx(&aux);
+            let cx = self.build_runner_ctx(aux.as_ref());
             let warmup = self.forward_stack(arena, &frame, &cx, &step, None);
             self.stream.synchronize()?;
             warmup?;
@@ -342,7 +342,7 @@ impl ModelRunner<'_> {
         };
         let frame = arena.frame();
         let aux = self.fork_aux_exec();
-        let cx = self.build_runner_ctx(&aux);
+        let cx = self.build_runner_ctx(aux.as_ref());
         let capture_result = self.forward_stack(arena, &frame, &cx, &step, Some(&mut recorder));
         if let Err(error) = capture_result {
             recorder.abort();

@@ -24,6 +24,7 @@
 
 mod budget;
 mod kv_specs;
+mod pd;
 pub(crate) mod resident;
 mod tp;
 
@@ -40,7 +41,7 @@ use crate::config::ModelConfig;
 use crate::kv_cache::KvContext;
 use crate::models::{ModelFamily, family_for};
 use crate::nn::{Groups, ParallelSpec};
-use crate::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, StepLimits};
+use crate::runner::{ExecutionMode, StrategyConfig, Footprint, ModelRunner, RunnerConfig, StepLimits};
 use crate::scheduler::policy::Budget;
 use crate::scheduler::{CommandSource, FcfsPolicy, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent};
 use crate::weight_daemon::{device_for, placements};
@@ -69,6 +70,37 @@ fn err(e: impl fmt::Display) -> EngineError {
 /// The longest context served when `max_model_len` is not set: the model's
 /// own limit, capped so the default KV reservation stays modest.
 pub const DEFAULT_MAX_MODEL_LEN: usize = 4096;
+
+/// SM allocation used up to a given number of ready decode requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdSmBucket {
+    /// Inclusive upper bound on ready decode requests.
+    pub max_decode_batch: usize,
+    /// Requested SMs for decode. The driver can round the allocation up.
+    pub decode_sms: u32,
+    /// Requested SMs for prefill. Unassigned SMs are unused in this bucket.
+    /// If omitted, prefill receives the entire remainder.
+    pub prefill_sms: Option<u32>,
+}
+
+/// Opt-in single-GPU prefill/decode separation using CUDA Green Contexts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdConfig {
+    /// SM allocations ordered by increasing decode batch size.
+    /// A zero threshold can give an idle decode lane the smallest share.
+    /// Above the last threshold, the last split continues to apply.
+    pub decode_sm_buckets: Vec<PdSmBucket>,
+    /// Prefill token budget independent of the ordinary mixed-batch budget.
+    /// The default is the configured maximum model length.
+    pub prefill_tokens: Option<usize>,
+    /// Maximum concurrent requests in a prefill step. The default is one.
+    pub prefill_batch: usize,
+    /// Use the whole-device stream whenever there is no decode work.
+    pub full_prefill_when_idle: bool,
+    /// Run decode on the largest prefill partition while there is no prefill work,
+    /// when that partition has more SMs than the current decode allocation.
+    pub decode_on_idle_prefill: bool,
+}
 
 /// What the engine runs, and how big its batches and cache are. Sizes are
 /// per rank: every tensor-parallel rank reserves the same cache for its shard.
@@ -117,6 +149,8 @@ pub struct EngineConfig {
     pub prefix_state_interval: usize,
     /// The strategy catalog used for this engine.
     pub mode: ExecutionMode,
+    /// Optional two-lane eager execution on the same CUDA device.
+    pub pd: Option<PdConfig>,
 }
 
 impl EngineConfig {
@@ -136,6 +170,7 @@ impl EngineConfig {
             prefix_state_slots: None,
             prefix_state_interval: 512,
             mode: ExecutionMode::Eager,
+            pd: None,
         }
     }
 }
@@ -171,6 +206,9 @@ impl EngineCore {
         }
         if cfg.max_num_seqs == 0 || cfg.max_num_batched_tokens == 0 {
             return Err(EngineError("max_num_seqs and max_num_batched_tokens must be > 0".into()));
+        }
+        if let Some(pd) = &cfg.pd {
+            pd::validate(&cfg, pd)?;
         }
         let tp = cfg.spec.tp as usize;
         let (mut polls, mut reports, mut seats) = (Vec::new(), Vec::new(), Vec::new());
@@ -306,7 +344,8 @@ fn serve(
 
     let weights = meet.agree(resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err))?;
     let model = meet.agree(family.build_model(&*weights, at).map_err(err))?;
-    let mode = execution_mode(cfg, &*ctx);
+    let mode = if cfg.pd.is_some() { ExecutionMode::Eager } else { execution_mode(cfg, &*ctx) };
+    let streams = cfg.pd.as_ref().map(|pd| pd::streams(&*ctx, pd)).transpose()?;
     let padding_pools = if mode == ExecutionMode::Graph { model.padding_pools().to_vec() } else { Vec::new() };
     let sizing = KvSizing {
         tokens: match cfg.kv_cache_tokens {
@@ -325,8 +364,9 @@ fn serve(
     // once everything that is allocated up front is in place.
     let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, model.cache_pools(), sizing, cfg.prefix_state_interval))?;
     let align = manager.segment_alignment();
-    meet.agree(if cfg.max_num_batched_tokens < align {
-        Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)))
+    let prefill_tokens = cfg.pd.as_ref().map_or(cfg.max_num_batched_tokens, |pd| pd.prefill_tokens.unwrap_or(max_model_len));
+    meet.agree(if prefill_tokens < align && (cfg.pd.is_none() || prefill_tokens < max_model_len) {
+        Err(EngineError(format!("prefill token budget {prefill_tokens} is below the prefill alignment {align}")))
     } else {
         Ok(())
     })?;
@@ -340,7 +380,20 @@ fn serve(
         limits: step_limits,
         strategies: StrategyConfig::for_mode(mode, step_limits),
     };
-    let runner = meet.agree(ModelRunner::new(ctx.clone(), model, &mut manager, runner_cfg).map_err(err))?;
+    let (mut runner, mut pd_runners, footprint) = if let Some(streams) = streams {
+        let decode_model = family.build_model(&*weights, at).map_err(err)?;
+        let runners = pd::runners(ctx.clone(), &mut manager, model, decode_model, streams, StepLimits {
+            max_tokens: prefill_tokens, ..step_limits
+        }, cfg.pd.as_ref().expect("partition streams came from PD config"))?;
+        let a = runners.prefill.footprint();
+        let b = runners.decode.footprint();
+        let sum = |x: (usize, usize), y: (usize, usize)| (x.0 + y.0, x.1 + y.1);
+        (None, Some(runners), Footprint { arena: sum(a.arena, b.arena), graphs: sum(a.graphs, b.graphs) })
+    } else {
+        let runner = meet.agree(ModelRunner::new(ctx.clone(), model, &mut manager, runner_cfg).map_err(err))?;
+        let footprint = runner.footprint();
+        (Some(runner), None, footprint)
+    };
 
     // What the KV cache may map: the memory still free now, which is what the
     // weights, the arena and the graphs have left. Every rank takes the smallest
@@ -352,7 +405,6 @@ fn serve(
     };
     let facts = budget::pool_facts(&manager, &page_limits, max_model_len);
     let page_limits = meet.agree_min(Ok(budget::derive_limits(&facts, kv_budget)))?;
-    let footprint = runner.footprint();
     meet.agree(budget::check(&facts, &page_limits, max_model_len, kv_budget))?;
     let ahead = budget::premap_bytes(&facts, &page_limits, free_after_fixed.as_ref().map(|m| m.total), cfg.kv_premap_fraction, kv_budget);
     let premapped: Vec<usize> = ahead
@@ -392,12 +444,11 @@ fn serve(
         .with_max_context(max_model_len)
         .with_state_interval(cfg.prefix_state_interval)
         .with_prefix_caching(cfg.enable_prefix_caching);
-    let core = SchedulerCore::new(
-        SchedulerConfig::default(),
-        Box::new(kv),
-        Box::new(TpRunner::new(runner, peers)),
-        Box::new(FcfsPolicy::new(budget)),
-    );
+    let policy = Box::new(FcfsPolicy::new(budget));
+    let core = match runner.take() {
+        Some(runner) => SchedulerCore::new(SchedulerConfig::default(), Box::new(kv), Box::new(TpRunner::new(runner, peers)), policy),
+        None => SchedulerCore::new_partitioned(Box::new(kv), policy),
+    };
     let mut core = meet.agree(core.map_err(err))?;
 
     tracing::info!(
@@ -417,13 +468,18 @@ fn serve(
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(EngineInfo { max_model_len }));
     }
-    let result = core.run_from(&mut *commands, events).map_err(err);
+    let result = match pd_runners.take() {
+        Some(runners) => core.run_partitioned(&mut *commands, events, runners),
+        None => core.run_from(&mut *commands, events),
+    }.map_err(err);
     // A failed device completion check cannot establish that kernels stopped
     // reading their weights or cache. Keep those allocations quarantined; this
     // engine has stopped and must never reuse them. (The cache keeps its own pools
     // when it is dropped poisoned.)
     let poisoned = core.poisoned();
     drop(core);
+    drop(runner);
+    drop(pd_runners);
     if poisoned {
         std::mem::forget(weights);
     }

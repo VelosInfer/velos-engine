@@ -19,7 +19,7 @@ pub(super) fn send(events: &Sender<SchedulerEvent>, event: SchedulerEvent) -> In
 }
 
 /// 处理一条命令后是否继续运行。
-enum Flow {
+pub(super) enum Flow {
     Continue,
     Shutdown,
 }
@@ -58,7 +58,7 @@ impl SchedulerCore<'_> {
         }
     }
 
-    fn handle(
+    pub(super) fn handle(
         &mut self,
         command: SchedulerCommand,
         events: &Sender<SchedulerEvent>,
@@ -155,7 +155,7 @@ impl SchedulerCore<'_> {
     }
 
     /// 以 Shutdown 结束其余请求（同步模式下此时没有在途批次）。
-    fn shutdown(&mut self, events: &Sender<SchedulerEvent>) -> InterfaceResult<()> {
+    pub(super) fn shutdown(&mut self, events: &Sender<SchedulerEvent>) -> InterfaceResult<()> {
         for id in self.active_ids() {
             self.finish(id, FinishReason::Shutdown, events)?;
         }

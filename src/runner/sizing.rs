@@ -33,7 +33,7 @@
 
 use hal_api::error::Result;
 
-use super::{StepForward, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepBatch, StepRows};
+use super::{StepForward, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepRows};
 use crate::kv_cache::{KvCacheManager, KvPageTable};
 use crate::tensor_mem::DeviceArena;
 
@@ -154,7 +154,7 @@ impl<'w> ModelRunner<'w> {
             .enumerate()
             .map(|(i, _)| SeqStep { table: &tables[i], tokens: &tokens[i], sample: params.get(i).copied() })
             .collect();
-        let rows = StepRows::build(&StepBatch { kv, seqs: &seqs }, &self.instance)?;
+        let rows = StepRows::build(&seqs, &self.instance)?;
         let counting = self.sizing_arena();
         let frame = counting.frame();
         let meta = self.instance.prepare_cache_step(&rows.cache, &self.instance.layout(&rows.cache), None)?;

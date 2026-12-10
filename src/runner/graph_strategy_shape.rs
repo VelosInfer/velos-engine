@@ -63,16 +63,19 @@ pub struct ActualShape {
 impl ActualShape {
     /// Derives the shape summary from one scheduler step.
     pub fn from_batch(batch: &super::StepBatch<'_>) -> Self {
-        let query_lens = batch.seqs.iter().map(|seq| seq.tokens.len()).collect();
-        let tokens = batch.seqs.iter().map(|seq| seq.tokens.len()).sum();
-        let max_context = batch
-            .seqs
+        Self::from_seqs(batch.seqs)
+    }
+
+    pub(super) fn from_seqs(seqs: &[super::SeqStep<'_>]) -> Self {
+        let query_lens = seqs.iter().map(|seq| seq.tokens.len()).collect();
+        let tokens = seqs.iter().map(|seq| seq.tokens.len()).sum();
+        let max_context = seqs
             .iter()
             .map(|seq| seq.table.tokens())
             .max()
             .unwrap_or(0);
         Self {
-            requests: batch.seqs.len(),
+            requests: seqs.len(),
             tokens,
             max_context,
             query_lens,

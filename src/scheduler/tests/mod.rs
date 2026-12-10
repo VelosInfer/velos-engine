@@ -1,6 +1,6 @@
 //! SchedulerCore 同步、关投机闭环的单元测试。
 
-mod fakes;
+pub(super) mod fakes;
 
 use std::{
     num::NonZeroUsize,

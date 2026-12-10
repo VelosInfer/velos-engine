@@ -20,6 +20,23 @@ pub(super) fn run_batch(
     runner: &mut dyn StepRunner,
     batch: &ExecutionBatch<'_>,
 ) -> InterfaceResult<ExecutionReport> {
+    let (kv, seqs) = prepare_batch(cache, batch)?;
+    let out = runner.execute(&StepBatch { kv, seqs: &seqs });
+    match out {
+        Ok(out) => report(batch, out),
+        Err(e) => {
+            if e.device_lost() {
+                cache.poison();
+            }
+            Err(e.into())
+        }
+    }
+}
+
+pub(super) fn prepare_batch<'a>(
+    cache: &'a mut dyn ContextCache,
+    batch: &ExecutionBatch<'a>,
+) -> InterfaceResult<(&'a crate::kv_cache::KvCacheManager, Vec<SeqStep<'a>>)> {
     if batch.items.is_empty() {
         return Err("a batch needs at least one item".into());
     }
@@ -61,21 +78,11 @@ pub(super) fn run_batch(
         });
         seqs.push(SeqStep { table, tokens, sample });
     }
-    let out = runner.execute(&StepBatch { kv: cache.manager(), seqs: &seqs });
-    drop(seqs);
-    match out {
-        Ok(out) => report(batch, out),
-        Err(e) => {
-            if e.device_lost() {
-                cache.poison();
-            }
-            Err(e.into())
-        }
-    }
+    Ok((cache.manager(), seqs))
 }
 
 /// `batch` 的报告：runner 的输出按 `batch.items` 的顺序，逐项核对后转成结果。
-fn report(batch: &ExecutionBatch<'_>, out: StepOutput) -> InterfaceResult<ExecutionReport> {
+pub(super) fn report(batch: &ExecutionBatch<'_>, out: StepOutput) -> InterfaceResult<ExecutionReport> {
     if out.sampled.len() != batch.items.len() || out.logprobs.len() != batch.items.len() {
         return Err("runner output length differs from the batch".into());
     }

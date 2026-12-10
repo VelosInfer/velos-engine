@@ -195,7 +195,7 @@ pub struct LinearLayerState<'i> {
 /// new tensor, so a residual wrapper can add the output back to the hidden it read
 /// (and the type system rules out a block clobbering its input in place).
 /// Object-safe (only lifetime-generic), so pools and layers hold `Box<dyn Module>`.
-pub trait Module {
+pub trait Module: Send {
     /// The segments owned by this module, in execution order.
     fn segments(&self) -> &[Box<dyn Segment + '_>];
 

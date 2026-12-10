@@ -154,6 +154,51 @@ fn chunked_prefill_then_decode_to_length_and_stop() {
     shutdown(rig);
 }
 
+/// Run explicitly on a free GPU to validate the device path behind the CPU
+/// scheduler tests, including cuBLAS and the KV handoff between Green Contexts.
+#[test]
+#[ignore = "requires a single CUDA GPU with Green Context support"]
+fn green_context_pd_matches_eager_generation() {
+    assert!(runnable());
+    let backend = Registry::global().select_best().unwrap();
+    let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+    let root = ctx.root_partition().expect("CUDA Green Context support is required");
+    let min_sms = root.min_partition_units();
+    assert!(root.compute_units() > 4 * min_sms);
+    drop(ctx);
+
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 4;
+    cfg.max_model_len = Some(64);
+    cfg.max_num_batched_tokens = 64;
+    cfg.enable_prefix_caching = false;
+    let baseline = rig(cfg.clone());
+    submit(&baseline, 1, 8, 8, &[]);
+    let mut expected = collect(&baseline, 1).0;
+    submit(&baseline, 2, 40, 8, &[]);
+    expected.extend(collect(&baseline, 1).0);
+    shutdown(baseline);
+
+    cfg.pd = Some(velos_infer::server::PdConfig {
+        decode_sm_buckets: [(0, 2 * min_sms), (1, 3 * min_sms), (4, 4 * min_sms)].into_iter()
+            .map(|(max_decode_batch, decode_sms)| velos_infer::server::PdSmBucket {
+                max_decode_batch, decode_sms, prefill_sms: None,
+            }).collect(),
+        prefill_tokens: None,
+        prefill_batch: 1,
+        full_prefill_when_idle: true,
+        decode_on_idle_prefill: true,
+    });
+    let pd = rig(cfg);
+    submit(&pd, 1, 8, 8, &[]);
+    submit(&pd, 2, 40, 8, &[]);
+    let actual = collect(&pd, 2).0;
+    assert_length(&actual, 1, 8);
+    assert_length(&actual, 2, 8);
+    assert_eq!(actual, expected);
+    shutdown(pd);
+}
+
 /// Each one-layer model must bring up only its own pool and keep its cache
 /// across a chunk boundary and a subsequent decode.
 #[test]
