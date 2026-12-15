@@ -154,6 +154,45 @@ fn chunked_prefill_then_decode_to_length_and_stop() {
     shutdown(rig);
 }
 
+/// Run explicitly on a free GPU to validate the device path behind the CPU
+/// scheduler tests, including cuBLAS and the KV handoff between Green Contexts.
+#[test]
+#[ignore = "requires a single CUDA GPU with Green Context support and a matching PD table"]
+fn green_context_pd_matches_eager_generation() {
+    assert!(runnable());
+    let backend = Registry::global().select_best().unwrap();
+    let ctx = backend.open(backend.devices().unwrap()[0]).unwrap();
+    let root = ctx.root_partition().expect("CUDA Green Context support is required");
+    assert!(velos_infer::scheduler::policy::pd::partitions(root.compute_units()).is_some(), "missing PD table for GPU");
+    drop(ctx);
+
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.max_num_seqs = 4;
+    cfg.max_model_len = Some(64);
+    cfg.max_num_batched_tokens = 64;
+    cfg.enable_prefix_caching = false;
+    let baseline = rig(cfg.clone());
+    submit(&baseline, 1, 8, 8, &[]);
+    let mut expected = collect(&baseline, 1).0;
+    submit(&baseline, 2, 40, 8, &[]);
+    expected.extend(collect(&baseline, 1).0);
+    shutdown(baseline);
+
+    cfg.pd = true;
+    use velos_infer::runner::ExecutionMode;
+    for mode in [ExecutionMode::Eager, ExecutionMode::Graph] {
+        cfg.mode = mode;
+        let pd = rig(cfg.clone());
+        submit(&pd, 1, 8, 8, &[]);
+        submit(&pd, 2, 40, 8, &[]);
+        let actual = collect(&pd, 2).0;
+        assert_length(&actual, 1, 8);
+        assert_length(&actual, 2, 8);
+        assert_eq!(actual, expected, "PD {mode:?}");
+        shutdown(pd);
+    }
+}
+
 /// Each one-layer model must bring up only its own pool and keep its cache
 /// across a chunk boundary and a subsequent decode.
 #[test]

@@ -57,7 +57,8 @@ pub type ServerResult<T> = std::result::Result<T, ServerError>;
 /// [--max-model-len N] [--max-num-seqs N] [--max-num-batched-tokens N]
 /// [--kv-cache-tokens N] [--gpu-memory-utilization F] [--kv-premap-fraction F]
 /// [--enable-prefix-caching|--no-enable-prefix-caching]
-/// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]`.
+/// [--prefix-state-slots N] [--prefix-state-interval N] [--mode eager|graph]
+/// [--pd]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Holds `config.json`, `tokenizer.json`, the chat template and
@@ -100,6 +101,8 @@ pub struct ServerConfig {
     pub prefix_state_interval: usize,
     /// Startup strategy catalog selected by `--mode`.
     pub mode: ExecutionMode,
+    /// Green Context prefill/decode separation. Disabled by default.
+    pub pd: bool,
 }
 
 impl ServerConfig {
@@ -115,6 +118,7 @@ impl ServerConfig {
         let mut prefix_state_interval = defaults.prefix_state_interval;
         let (mut gpu_memory_utilization, mut kv_premap_fraction) = (defaults.gpu_memory_utilization, defaults.kv_premap_fraction);
         let mut mode = defaults.mode;
+        let mut pd = defaults.pd;
         let mut args = args.peekable();
         while let Some(arg) = args.next() {
             let mut value = |flag: &str| args.next().ok_or_else(|| ServerError(format!("{flag} needs a value")));
@@ -140,6 +144,7 @@ impl ServerConfig {
                 "--max-num-batched-tokens" => {
                     max_num_batched_tokens = size(value("--max-num-batched-tokens")?, "--max-num-batched-tokens")?
                 }
+                "--pd" => pd = true,
                 "--kv-cache-tokens" => kv_cache_tokens = Some(size(value("--kv-cache-tokens")?, "--kv-cache-tokens")?),
                 "--gpu-memory-utilization" => {
                     gpu_memory_utilization = fraction(value("--gpu-memory-utilization")?, "--gpu-memory-utilization")?
@@ -190,6 +195,7 @@ impl ServerConfig {
             prefix_state_slots,
             prefix_state_interval,
             mode,
+            pd,
         })
     }
 
@@ -209,6 +215,7 @@ impl ServerConfig {
             prefix_state_slots: self.prefix_state_slots,
             prefix_state_interval: self.prefix_state_interval,
             mode: self.mode,
+            pd: self.pd,
         }
     }
 }
@@ -723,6 +730,20 @@ mod tests {
         assert_eq!(args(&["m", "--prefix-state-interval", "1056"]).unwrap().engine().prefix_state_interval, 1056);
         assert_eq!(args(&["m"]).unwrap().engine().prefix_state_interval, 512);
         assert!(args(&["m", "--prefix-state-interval", "x"]).is_err());
+    }
+
+    #[test]
+    fn from_args_parses_green_context_pd() {
+        let parse = |args: &[&str]| ServerConfig::from_args(args.iter().map(|s| s.to_string()));
+        assert!(!parse(&["m"]).unwrap().engine().pd);
+        let cfg = parse(&["m", "--pd", "--max-num-seqs", "16"]).unwrap().engine();
+        assert!(cfg.pd);
+        assert_eq!(cfg.max_num_seqs, 16);
+        for suffix in ["decode-sms", "sm-buckets", "prefill-tokens", "prefill-batch", "full-prefill-when-idle", "decode-on-idle-prefill"] {
+            let flag = format!("--pd-{suffix}");
+            let error = parse(&["m", "--pd", &flag]).unwrap_err();
+            assert_eq!(error.0, format!("unknown flag `{flag}`"));
+        }
     }
 
     #[test]

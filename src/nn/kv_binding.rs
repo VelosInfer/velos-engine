@@ -38,11 +38,11 @@ impl StepCacheSpec {
     }
 }
 
-pub trait ModelCacheBinder {
+pub trait ModelCacheBinder: Send {
     fn bind(&self, config: &InstanceConfig, manager: &KvCacheManager) -> Result<Box<dyn KvBinding>>;
 }
 
-pub trait KvBinding {
+pub trait KvBinding: Send {
     /// Lend static views and this step's indices to the model's segments.
     fn bind_inputs<'a>(&'a self, inputs: &mut Inputs<'a>) -> Result<()>;
 }

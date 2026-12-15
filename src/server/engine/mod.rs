@@ -17,13 +17,12 @@
 //! others on `velos-engine-tp<rank>`. The ranks are kept in lockstep as
 //! described in [`tp`]; only rank 0 talks to the caller's channels.
 //!
-//! Nothing a rank builds is `Send` (the model borrows the weights, the cache
-//! and worker share their tables through an `Rc`), so all of it is built on
-//! that rank's thread; [`EngineCore::spawn`] returns once every rank's
-//! bring-up has succeeded, or one has failed.
+//! Each rank brings up its own resources. In partitioned mode two scoped
+//! workers borrow the weights while the rank thread coordinates requests and KV.
 
 mod budget;
 mod kv_specs;
+mod pd;
 pub(crate) mod resident;
 mod tp;
 
@@ -40,9 +39,12 @@ use crate::config::ModelConfig;
 use crate::kv_cache::KvContext;
 use crate::models::{ModelFamily, family_for};
 use crate::nn::{Groups, ParallelSpec};
-use crate::runner::{ExecutionMode, StrategyConfig, ModelRunner, RunnerConfig, StepLimits};
+use crate::runner::{ExecutionMode, StrategyConfig, Footprint, ModelRunner, RunnerConfig, StepLimits};
 use crate::scheduler::policy::Budget;
+use crate::scheduler::scheduler_core::{PdPolicies, PdRunners};
 use crate::scheduler::{CommandSource, FcfsPolicy, SchedulerCommand, SchedulerConfig, SchedulerCore, SchedulerEvent};
+use crate::device_config::DeviceConfig;
+use crate::target::{Lane, LayoutId, TargetId};
 use crate::weight_daemon::{device_for, placements};
 use crate::nn::Placement;
 
@@ -85,11 +87,10 @@ pub struct EngineConfig {
     /// Longest prompt + output; `None` → the model's limit, at most
     /// [`DEFAULT_MAX_MODEL_LEN`].
     pub max_model_len: Option<usize>,
-    /// Maximum resident requests and requests per batch. The default is vLLM's
-    /// for the API server on large GPUs; cache pools reserve address space for
-    /// it and map memory as sequences use it.
+    /// Maximum resident requests across the shared KV cache. The unified
+    /// scheduler also uses this as its per-batch request budget.
     pub max_num_seqs: usize,
-    /// Token positions per batch.
+    /// Token positions per batch, applied independently to each PD lane.
     pub max_num_batched_tokens: usize,
     /// K/V tokens to reserve across all requests; `None` → what the device has
     /// free once the weights, the activation arena and the graphs are in
@@ -117,6 +118,8 @@ pub struct EngineConfig {
     pub prefix_state_interval: usize,
     /// The strategy catalog used for this engine.
     pub mode: ExecutionMode,
+    /// Optional two-lane execution on the same CUDA device.
+    pub pd: bool,
 }
 
 impl EngineConfig {
@@ -136,6 +139,7 @@ impl EngineConfig {
             prefix_state_slots: None,
             prefix_state_interval: 512,
             mode: ExecutionMode::Eager,
+            pd: false,
         }
     }
 }
@@ -171,6 +175,9 @@ impl EngineCore {
         }
         if cfg.max_num_seqs == 0 || cfg.max_num_batched_tokens == 0 {
             return Err(EngineError("max_num_seqs and max_num_batched_tokens must be > 0".into()));
+        }
+        if cfg.pd && cfg.spec.tp != 1 {
+            return Err(EngineError("Green Context PD requires TP=1".into()));
         }
         let tp = cfg.spec.tp as usize;
         let (mut polls, mut reports, mut seats) = (Vec::new(), Vec::new(), Vec::new());
@@ -307,7 +314,29 @@ fn serve(
     let weights = meet.agree(resident::load(ctx.clone(), &*family, at, cfg.weights_dir.as_deref()).map_err(err))?;
     let model = meet.agree(family.build_model(&*weights, at).map_err(err))?;
     let mode = execution_mode(cfg, &*ctx);
-    let padding_pools = if mode == ExecutionMode::Graph { model.padding_pools().to_vec() } else { Vec::new() };
+    // The largest step, which the activation arena is sized for once and a step
+    // beyond which the runner refuses.
+    let step_limits = StepLimits { max_tokens: cfg.max_num_batched_tokens, max_seqs: cfg.max_num_seqs, max_context: max_model_len };
+    enum Plan {
+        Unified(StrategyConfig),
+        Pd(pd::Plan),
+    }
+    let plan = if cfg.pd {
+        Plan::Pd(pd::Plan::new(&*ctx, step_limits, mode)?)
+    } else {
+        let id = TargetId { lane: Lane::Unified, layout: LayoutId::Full };
+        let policy = DeviceConfig::for_sms(ctx.properties().compute_units).full.unified;
+        Plan::Unified(meet.agree(StrategyConfig::for_target(id, policy, mode, step_limits).map_err(err))?)
+    };
+    let padding_lanes = if model.step_cache.supports_graph_padding() {
+        match &plan {
+            Plan::Unified(strategies) => usize::from(strategies.has_capture(step_limits)),
+            Plan::Pd(pd) => pd.padding_lanes(),
+        }
+    } else {
+        0
+    };
+    let padding_pools = model.padding_pools().to_vec();
     let sizing = KvSizing {
         tokens: match cfg.kv_cache_tokens {
             Some(tokens) => tokens,
@@ -320,27 +349,42 @@ fn serve(
             0
         },
         padding_pools: &padding_pools,
+        padding_lanes,
     };
     // The KV pools reserve address space only. What they may map is settled below,
     // once everything that is allocated up front is in place.
     let (manager, page_limits) = meet.agree(kv_specs::build(&ctx, model.cache_pools(), sizing, cfg.prefix_state_interval))?;
     let align = manager.segment_alignment();
-    meet.agree(if cfg.max_num_batched_tokens < align {
-        Err(EngineError(format!("max_num_batched_tokens {} is below the prefill alignment {align}", cfg.max_num_batched_tokens)))
+    // Long prompts need at least one aligned chunk. PD can also run with
+    // a smaller budget if even the longest prompt always fits in one step.
+    let prefill_tokens = cfg.max_num_batched_tokens;
+    meet.agree(if prefill_tokens < align && (!cfg.pd || prefill_tokens < max_model_len) {
+        Err(EngineError(format!("prefill token budget {prefill_tokens} is below the prefill alignment {align}")))
     } else {
         Ok(())
     })?;
     let mut manager = manager;
-    // The largest step, which the activation arena is sized for once and a step
-    // beyond which the runner refuses.
-    let step_limits = StepLimits { max_tokens: cfg.max_num_batched_tokens, max_seqs: cfg.max_num_seqs, max_context: max_model_len };
     let free_before_arena = budget::memory(ctx.allocator().memory_info());
-    let runner_cfg = RunnerConfig {
-        groups: Groups { tp: comm },
-        limits: step_limits,
-        strategies: StrategyConfig::for_mode(mode, step_limits),
+    enum Setup<'w> {
+        Unified(ModelRunner<'w>),
+        Pd(PdRunners<'w>, PdPolicies<'static>),
+    }
+    let (setup, footprint) = match plan {
+        Plan::Pd(pd) => {
+            let decode_model = family.build_model(&*weights, at).map_err(err)?;
+            let (runners, policies) = pd.runners(ctx.clone(), &mut manager, model, decode_model)?;
+            let a = runners.prefill.footprint();
+            let b = runners.decode.footprint();
+            let sum = |x: (usize, usize), y: (usize, usize)| (x.0 + y.0, x.1 + y.1);
+            (Setup::Pd(runners, policies), Footprint { arena: sum(a.arena, b.arena), graphs: sum(a.graphs, b.graphs) })
+        }
+        Plan::Unified(strategies) => {
+            let runner_cfg = RunnerConfig { groups: Groups { tp: comm }, limits: step_limits, strategies };
+            let runner = meet.agree(ModelRunner::new(ctx.clone(), model, &mut manager, runner_cfg).map_err(err))?;
+            let footprint = runner.footprint();
+            (Setup::Unified(runner), footprint)
+        }
     };
-    let runner = meet.agree(ModelRunner::new(ctx.clone(), model, &mut manager, runner_cfg).map_err(err))?;
 
     // What the KV cache may map: the memory still free now, which is what the
     // weights, the arena and the graphs have left. Every rank takes the smallest
@@ -352,7 +396,6 @@ fn serve(
     };
     let facts = budget::pool_facts(&manager, &page_limits, max_model_len);
     let page_limits = meet.agree_min(Ok(budget::derive_limits(&facts, kv_budget)))?;
-    let footprint = runner.footprint();
     meet.agree(budget::check(&facts, &page_limits, max_model_len, kv_budget))?;
     let ahead = budget::premap_bytes(&facts, &page_limits, free_after_fixed.as_ref().map(|m| m.total), cfg.kv_premap_fraction, kv_budget);
     let premapped: Vec<usize> = ahead
@@ -392,12 +435,14 @@ fn serve(
         .with_max_context(max_model_len)
         .with_state_interval(cfg.prefix_state_interval)
         .with_prefix_caching(cfg.enable_prefix_caching);
-    let core = SchedulerCore::new(
-        SchedulerConfig::default(),
-        Box::new(kv),
-        Box::new(TpRunner::new(runner, peers)),
-        Box::new(FcfsPolicy::new(budget)),
-    );
+    let (core, mut pd_runners) = match { setup } {
+        Setup::Pd(runners, policies) => (SchedulerCore::new_partitioned(Box::new(kv), policies), Some(runners)),
+        Setup::Unified(runner) => {
+            let runner = TpRunner::new(runner, peers);
+            let policy = Box::new(FcfsPolicy::new(budget));
+            (SchedulerCore::new(SchedulerConfig::default(), Box::new(kv), Box::new(runner), policy), None)
+        }
+    };
     let mut core = meet.agree(core.map_err(err))?;
 
     tracing::info!(
@@ -417,13 +462,17 @@ fn serve(
     if let Some(tx) = ready.take() {
         let _ = tx.send(Ok(EngineInfo { max_model_len }));
     }
-    let result = core.run_from(&mut *commands, events).map_err(err);
+    let result = match pd_runners.take() {
+        Some(runners) => core.run_partitioned(&mut *commands, events, runners),
+        None => core.run_from(&mut *commands, events),
+    }.map_err(err);
     // A failed device completion check cannot establish that kernels stopped
     // reading their weights or cache. Keep those allocations quarantined; this
     // engine has stopped and must never reuse them. (The cache keeps its own pools
     // when it is dropped poisoned.)
     let poisoned = core.poisoned();
     drop(core);
+    drop(pd_runners);
     if poisoned {
         std::mem::forget(weights);
     }

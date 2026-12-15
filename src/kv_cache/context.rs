@@ -81,6 +81,9 @@ pub type Span = (u64, Range<usize>);
 pub trait ContextCache {
     fn constraints(&self) -> CacheConstraints;
 
+    /// Keep physical reclamation out of periods where the scheduler has work in flight.
+    fn set_inflight(&mut self, _active: bool) {}
+
     /// For request `key`, which has no table yet. Returns the prefix, no longer than
     /// `max_tokens`, that can be adopted; takes no page reference, though it may
     /// split index nodes and refresh the LRU. A failed index query is a miss.
@@ -148,6 +151,7 @@ pub struct KvContext {
     /// the rest of the host side of a step.
     published: HashMap<u64, usize>,
     poisoned: bool,
+    inflight: bool,
     prefixes: PrefixCache,
     prefix_caching: bool,
     alignment: usize,
@@ -182,6 +186,7 @@ impl KvContext {
             entries: HashMap::new(),
             published: HashMap::new(),
             poisoned: false,
+            inflight: false,
             prefixes: PrefixCache::new(alignment),
             prefix_caching: true,
             alignment,
@@ -266,6 +271,9 @@ impl KvContext {
     /// Physical pressure is separate from page-id capacity. Every retry must
     /// reclaim backing or retire a node; callers also bound the retry count.
     fn recover_physical(&mut self, protected: Option<&PrefixMatch>, evict: bool) -> CacheResult<bool> {
+        if self.inflight {
+            return Ok(false);
+        }
         let mut reclaimed = self.manager.reclaim(usize::MAX)?;
         if reclaimed > 0 && !evict {
             return Ok(true);
@@ -414,6 +422,10 @@ impl KvContext {
 }
 
 impl ContextCache for KvContext {
+    fn set_inflight(&mut self, active: bool) {
+        self.inflight = active;
+    }
+
     fn constraints(&self) -> CacheConstraints {
         CacheConstraints {
             prefill_chunk_alignment: self.alignment,

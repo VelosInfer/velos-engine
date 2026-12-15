@@ -1,6 +1,7 @@
 //! Policy 自己持有 Budget，决定取哪些请求、按什么顺序选入、切片上限与抢占（设计文档 §5）。
 
 pub mod fcfs;
+pub mod pd;
 
 use super::{
     types::{PendingTokens, RequestId},

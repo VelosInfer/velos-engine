@@ -2,7 +2,8 @@
 
 本文是本版代码的接口依据。当前已实现同步、关投机的调度循环与默认策略 `FcfsPolicy`（§9），
 真实模型执行、请求级采样与 logprobs、混合 KV 前缀复用。
-异步流水线、投机路径仍是后续设计。
+单卡 PD 也可用同一调度器驱动两个 worker，见下文的 [SM 分区配置](#单卡-pd-的-sm-分区配置)。
+单通道内的异步流水线、投机路径仍是后续设计。
 
 > **接口归属（现状）**：调度模块 `src/scheduler/` 不再自带 Cache / Worker 两个 trait 与 Engine 侧适配器，
 > 而是依赖下层模块各自给出的接口，实现也由下层模块自己提供：
@@ -20,9 +21,42 @@
 KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCacheManager` / `PrefixCache`：
 已计算 token 数由 Scheduler 持有，ContextCacheManager 只是 token 坐标到页表操作的薄转换层。
 
+## 单卡 PD 的 SM 分区配置
+
+卡内 PD 默认关闭。启动示例为 `vllm-server <model_dir> --pd --mode graph`，要求 TP=1、设备支持 Green Context 且有匹配的分区表。
+`--pd` 默认使用 eager。显式选择 graph 时，Prefill 仍用 eager，Decode 在整卡和每个分区各自录制单 token 桶，缺图时在原目标执行 eager。
+
+[Engine](../src/server/engine/pd.rs) 创建整卡和各对分区 stream，校验驱动实际分配的 SM 数。
+[设备配置](../src/device_config.rs#L51) 集中定义整卡和分区。普通模式只展开 `full.unified`，PD 展开 `full.prefill`、`full.decode` 及每个分区的两个目标。每个目标的 `GraphPolicy` 分别声明 `full` 和 `piecewise`，支持 `Disabled`、`Auto` 或 `Explicit(&[...])`。当前 P 两项都禁用，D 只启用 Full Auto。每条可录图通道在相关 KV 池各预留一页，同通道各目标复用。
+
+每条通道独立调用 `SchedulingPolicy::budget` 和 `schedule`。P 和 D 各自以 `max_num_batched_tokens` 为每步 token 总预算，没有额外的每批请求数限制。P 可以合并多个不同长度的 prompt，单个 prompt 超出整步预算时按 KV 对齐分段。D 每请求消耗 1 token。两条通道各自最多一个在途批次。
+
+`max_model_len` 限制单请求上下文，`max_num_seqs` 限制两条通道合计的活跃 KV 表数。64 个 Decode 与一个 Prefill 并发时，需至少 65 个 KV 名额及至少 64 个 Decode token 的预算。[Runner 容量](../src/server/engine/pd.rs) 按 KV 名额和 token 数能达到的最大请求数预留。
+
+[分区表](../src/device_config.rs#L57) 的每行同时声明 `decode_bs` 闭区间、`SplitId` 和 P/D 目标的 SM 数与 Graph 策略。[PlacementPolicy](../src/scheduler/policy/pd.rs#L36) 只读取区间，实际与预测 Decode BS 都按同一列匹配。编译时检查每张表从 1 到 `usize::MAX` 连续覆盖且没有重叠。
+双侧空闲时先组 Decode 并保留已选请求，再尝试组 Prefill。根据成功组出的批次绑定目标，Prefill 因 KV 不足无法准入时，Decode 仍用整卡。
+
+| 成功组出的批次 | 132 SM（P/D） | 78 SM（P/D） |
+| --- | --- | --- |
+| 只有 Decode | 0/132 | 0/78 |
+| 两侧都有，实际 Decode BS 1–63 | 100/32 | 70/8 |
+| 两侧都有，实际 Decode BS ≥64 | 100/32 | 62/16 |
+| 只有 Prefill | 132/0 | 78/0 |
+
+BS 统计真实请求数。63 条即使补齐到 64 行 Graph，仍用 70/8。单通道所有目标串行复用同一份 arena 和 attention workspace，P、D 各自独立。
+[Runner](../src/runner/targets.rs) 按 `TargetId` 一起选择 stream、executor 和策略表。一个目标的录制不能移到另一个分区重放。
+
+### 在途任务与分区切换
+
+每个通道最多一个在途批次。长 Prefill 占用分区时，Decode 始终使用配对分区。整卡 Prefill 在途时，Decode 等待。
+仅旧 Decode 在途且新 Prefill 可以先启动时，使用未取消的在途及就绪 Decode 数预测下一步需求，受通道硬上限限制。
+默认 `AllowDecodeTail` 允许新 Prefill 提前使用目标分区，旧 Decode 完成后下一步跟随新 Prefill。
+独立创建的不同布局在过渡时可能短暂争用 SM。[路由](../src/scheduler/scheduler_core/pd.rs) 中的 `TransitionMode::Strict` 会等待不兼容的旧 Decode 结束。
+取消停止计入需求，实际分区和 KV 仍保留到完成确认。Core 核对批次 ID 和目标后才提交结果。
+
 ## 1. 范围与结构
 
-当前支持单进程、单 Scheduler、单 Worker、本地同步 KV cache、普通自回归生成、chunked prefill、
+以下描述默认路径，支持单进程、单 Scheduler、单 Worker、本地同步 KV cache、普通自回归生成、chunked prefill、
 prefix reuse，以及释放 KV 后重算的抢占。Worker 内部投机解码属于后续目标。
 在途批次数由 `SchedulerConfig::max_inflight_batches` 决定：默认 1 为同步模式，逐批
 launch → wait；≥ 2 的目标是异步流水线，Core 在前一批执行期间规划并 launch 下一批（§4.5、§8），
