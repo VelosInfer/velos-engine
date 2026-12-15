@@ -214,8 +214,8 @@ impl Recorded {
 
 impl ModelRunner<'_> {
     pub(super) fn warm_graphs(&mut self) -> Result<()> {
-        let mut indices: Vec<_> = (0..self.strategies.entries.len()).collect();
-        indices.sort_by_key(|&i| std::cmp::Reverse(self.strategies.entries[i].spec.shape.max_requests));
+        let mut indices: Vec<_> = (0..self.target().strategies.entries.len()).collect();
+        indices.sort_by_key(|&i| std::cmp::Reverse(self.target().strategies.entries[i].spec.shape.max_requests));
         for index in indices {
             self.ensure_recorded(index)?;
         }
@@ -224,20 +224,20 @@ impl ModelRunner<'_> {
 
     /// Sizing installs a slot only for strategies the backend can record.
     pub(super) fn ensure_recorded(&mut self, index: usize) -> Result<()> {
-        let strategy = &self.strategies.entries[index];
+        let strategy = &self.target().strategies.entries[index];
         let Some(slot) = &strategy.slot else { return Ok(()) };
         if slot.recording.is_some() {
             return Ok(());
         }
         match self.record(slot, &strategy.spec) {
-            Ok(recording) if recording.graphs.is_empty() => self.strategies.entries[index].slot = None,
+            Ok(recording) if recording.graphs.is_empty() => self.targets[self.current].strategies.entries[index].slot = None,
             Ok(recording) => {
-                self.strategies.entries[index].slot.as_mut().unwrap().recording = Some(recording);
+                self.targets[self.current].strategies.entries[index].slot.as_mut().unwrap().recording = Some(recording);
             }
             Err(e @ KernelError::DeviceLost { .. }) => return Err(e),
             Err(e) => {
-                tracing::warn!(strategy = index, error = %e, "strategy capture failed, running its segments directly");
-                self.strategies.entries[index].slot = None;
+                tracing::warn!(target = ?self.target().id, strategy = index, error = %e, "strategy capture failed, running its segments directly");
+                self.targets[self.current].strategies.entries[index].slot = None;
             }
         }
         Ok(())
@@ -253,17 +253,17 @@ impl ModelRunner<'_> {
         let Some((_, padding)) = self.padding.as_ref() else { return (0, 0) };
         let padding = padding.clone();
         let mut peak = (0, 0);
-        for index in 0..self.strategies.entries.len() {
-            let spec = &self.strategies.entries[index].spec;
+        for index in 0..self.target().strategies.entries.len() {
+            let spec = &self.target().strategies.entries[index].spec;
             let Some(capture) = spec.capture_shape(self.limits) else {
                 continue;
             };
             match self.size_recording(spec, capture, &padding) {
                 Ok((slot, device, pinned)) => {
-                    self.strategies.entries[index].slot = Some(slot);
+                    self.targets[self.current].strategies.entries[index].slot = Some(slot);
                     peak = (peak.0.max(device), peak.1.max(pinned));
                 }
-                Err(e) => tracing::warn!(strategy = index, error = %e, "strategy sizing failed, running its segments directly"),
+                Err(e) => tracing::warn!(target = ?self.target().id, strategy = index, error = %e, "strategy sizing failed, running its segments directly"),
             }
         }
         peak
@@ -278,7 +278,7 @@ impl ModelRunner<'_> {
         let bytes = std::mem::size_of_val(meta.ints());
         let slot = GraphSlot {
             layout, attention: capture.attention, meta: DeviceBuf::new(&self.ctx, bytes)?,
-            meta_host: self.exec.pinned_scratch(bytes)?, recording: None,
+            meta_host: self.target().exec.pinned_scratch(bytes)?, recording: None,
         };
         let step = StepForward {
             meta: &meta, slot: Some(&slot), segment_policy: spec.segment_policy,
@@ -301,13 +301,13 @@ impl ModelRunner<'_> {
     fn record(&self, slot: &GraphSlot, spec: &super::StrategySpec) -> Result<Recorded> {
         let padding = &self.padding.as_ref().expect("capture has reserved padding").1;
         let meta = self.padding_meta(&slot.layout, padding)?;
-        if let Err(e) = slot.upload(&*self.stream, &meta) {
-            self.stream.synchronize()?;
+        if let Err(e) = slot.upload(&*self.target().stream, &meta) {
+            self.target().stream.synchronize()?;
             return Err(e);
         }
         let arena = self.arena.as_ref().expect("sized before recording");
         let recording = self.record_passes(arena, slot, &meta, spec.segment_policy)?;
-        tracing::info!(rows = slot.layout.rows, graphs = recording.graphs.len(), "recorded strategy");
+        tracing::info!(target = ?self.target().id, rows = slot.layout.rows, graphs = recording.graphs.len(), "recorded strategy");
         Ok(recording)
     }
 
@@ -323,9 +323,9 @@ impl ModelRunner<'_> {
         {
             let frame = arena.frame();
             let aux = self.fork_aux_exec();
-            let cx = self.build_runner_ctx(&aux);
+            let cx = self.build_runner_ctx(aux.as_ref());
             let warmup = self.forward_stack(arena, &frame, &cx, &step, None);
-            self.stream.synchronize()?;
+            self.target().stream.synchronize()?;
             warmup?;
         }
         let capture = self.ctx.graph_capture().ok_or(KernelError::Unsupported {
@@ -334,7 +334,7 @@ impl ModelRunner<'_> {
         })?;
         let mut recorder = Recorder {
             capture,
-            stream: &*self.stream,
+            stream: &*self.target().stream,
             active: false,
             graphs: Vec::new(),
             roles: Vec::new(),
@@ -342,14 +342,14 @@ impl ModelRunner<'_> {
         };
         let frame = arena.frame();
         let aux = self.fork_aux_exec();
-        let cx = self.build_runner_ctx(&aux);
+        let cx = self.build_runner_ctx(aux.as_ref());
         let capture_result = self.forward_stack(arena, &frame, &cx, &step, Some(&mut recorder));
         if let Err(error) = capture_result {
             recorder.abort();
-            let _ = self.stream.synchronize();
+            let _ = self.target().stream.synchronize();
             return Err(error);
         }
-        self.stream.synchronize()?;
+        self.target().stream.synchronize()?;
         Ok(recorder.finish())
     }
 }

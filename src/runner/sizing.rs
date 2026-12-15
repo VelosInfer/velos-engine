@@ -33,7 +33,7 @@
 
 use hal_api::error::Result;
 
-use super::{StepForward, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepBatch, StepRows};
+use super::{StepForward, ModelRunner, SamplingParams, SeqStep, SequenceRng, StepRows};
 use crate::kv_cache::{KvCacheManager, KvPageTable};
 use crate::tensor_mem::DeviceArena;
 
@@ -98,12 +98,22 @@ impl<'w> ModelRunner<'w> {
     /// graph mode, and allocates the arena for it. `kv` only supplies the shape of
     /// a page table. A graph step that cannot be measured turns graphs off.
     pub(super) fn size_arena(&mut self, kv: &KvCacheManager) -> Result<()> {
-        self.exec.set_sizing(true);
-        let eager = self.worst_step(kv);
-        let (graph_bytes, graph_pinned) = self.size_recordings();
-        self.exec.set_sizing(false);
-        let (bytes, pinned) = eager?;
-        self.arena = Some(DeviceArena::with_pinned(self.ctx.clone(), bytes.max(graph_bytes), pinned.max(graph_pinned))?);
+        // All recordings on a lane refer to this one allocation. Measure
+        // every target before fixing addresses or recording any of them.
+        let (mut bytes, mut pinned) = (0, 0);
+        for index in 0..self.targets.len() {
+            self.current = index;
+            let stream = self.target().stream.clone();
+            let _binding = stream.enter_context()?;
+            self.target().exec.set_sizing(true);
+            let eager = self.worst_step(kv);
+            let graph = self.size_recordings();
+            self.target().exec.set_sizing(false);
+            let eager = eager?;
+            bytes = bytes.max(eager.0).max(graph.0);
+            pinned = pinned.max(eager.1).max(graph.1);
+        }
+        self.arena = Some(DeviceArena::with_pinned(self.ctx.clone(), bytes, pinned)?);
         Ok(())
     }
 
@@ -154,7 +164,7 @@ impl<'w> ModelRunner<'w> {
             .enumerate()
             .map(|(i, _)| SeqStep { table: &tables[i], tokens: &tokens[i], sample: params.get(i).copied() })
             .collect();
-        let rows = StepRows::build(&StepBatch { kv, seqs: &seqs }, &self.instance)?;
+        let rows = StepRows::build(&seqs, &self.instance)?;
         let counting = self.sizing_arena();
         let frame = counting.frame();
         let meta = self.instance.prepare_cache_step(&rows.cache, &self.instance.layout(&rows.cache), None)?;

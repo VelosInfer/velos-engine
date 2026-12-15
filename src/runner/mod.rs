@@ -38,10 +38,16 @@ mod graph_strategy_shape;
 mod graph_strategy_table;
 mod sampler;
 mod sizing;
+mod targets;
+
+pub(crate) use targets::{PreparedBatch, PreparedSeq, TargetConfig};
+use targets::ExecutionTarget;
+use crate::target::{Lane, LayoutId, TargetId};
 
 pub use graph_strategy_shape::{
     fit_bounded, fit_query_key, fit_single_request, ActualShape, Fit, ShapeMatcher, StepShape,
 };
+pub use crate::device_config::{Buckets, GraphPolicy};
 pub use graph_strategy_table::{
     CaptureShape, ExecutionMode, Strategy, StrategyConfig, StrategySpec, StrategyTable,
 };
@@ -140,6 +146,10 @@ impl StepError {
         }
     }
 
+    pub(crate) fn unconfirmed(message: &str) -> Self {
+        Self { message: message.into(), device_lost: true }
+    }
+
     /// The device could not be shown to have finished the step: whatever the step
     /// may still have been reading or writing must be treated as in use for good.
     pub fn device_lost(&self) -> bool {
@@ -198,12 +208,13 @@ impl StepRunner for ModelRunner<'_> {
 /// pool reservations back the instance’s tensor views and the recordings.
 pub struct ModelRunner<'w> {
     ctx: Arc<dyn DeviceContext>,
-    /// The stream every launch and cache write of a step is ordered on.
-    stream: Arc<dyn Stream>,
-    exec: Executor,
+    /// Exactly one target runs at a time. Only these target-local objects
+    /// change together when a lane moves between full and split execution.
+    targets: Vec<ExecutionTarget>,
+    current: usize,
     /// A second stream for work a module overlaps with `stream` (the MoE shared
     /// expert); each step forks `exec` onto it, events order the two.
-    aux_stream: Arc<dyn Stream>,
+    aux_stream: Option<Arc<dyn Stream>>,
     placement: Placement,
     groups: Groups,
     /// The model bound to this rank: its cache binding, step inputs, embedding and
@@ -213,9 +224,6 @@ pub struct ModelRunner<'w> {
     /// resident allocation, while the plan shape is refreshed for the current
     /// batch before the forward starts.
     resident_plans: Vec<ResidentPlan>,
-    /// Shape policy used to choose the execution strategy for each step.
-    /// Each entry owns its fixed metadata and recording when capture is available.
-    strategies: StrategyTable,
     /// The activation arena, sized once for `limits` right after construction (see
     /// [`sizing`]) and never regrown: a step beyond the limits is refused. Kept as
     /// an `Option` only because [`size_arena`](Self::size_arena) needs `&mut self`
@@ -244,16 +252,38 @@ impl<'w> ModelRunner<'w> {
         kv: &mut KvCacheManager,
         cfg: RunnerConfig,
     ) -> Result<Self> {
+        let stream = ctx.default_stream().clone();
+        let aux_stream = ctx.create_stream(stream.priority())?;
+        let target = TargetConfig {
+            id: TargetId { lane: Lane::Unified, layout: LayoutId::Full },
+            stream,
+            strategies: cfg.strategies,
+        };
+        Self::build(ctx, model, kv, cfg.limits, cfg.groups, vec![target], Some(aux_stream))
+    }
+
+    pub(crate) fn request_pools(&self) -> impl Iterator<Item = crate::kv_cache::PoolId> + '_ {
+        self.instance.request_pools()
+    }
+
+    fn build(
+        ctx: Arc<dyn DeviceContext>,
+        model: Model<'w>,
+        kv: &mut KvCacheManager,
+        limits: StepLimits,
+        groups: Groups,
+        configs: Vec<TargetConfig>,
+        aux_stream: Option<Arc<dyn Stream>>,
+    ) -> Result<Self> {
         let placement = model.config.placement;
         let spec = placement.spec;
-        if spec.tp > 1 && cfg.groups.tp.is_none() {
+        if spec.tp > 1 && groups.tp.is_none() {
             return Err(invalid(
                 "ModelRunner::new",
                 format!("tp={} needs a communicator", spec.tp),
             ));
         }
-        if let Some(comm) = cfg
-            .groups
+        if let Some(comm) = groups
             .tp
             .as_deref()
             .filter(|c| c.world_size() != spec.tp as i32)
@@ -265,8 +295,7 @@ impl<'w> ModelRunner<'w> {
             );
             return Err(invalid("ModelRunner::new", detail));
         }
-        if let Some(comm) = cfg
-            .groups
+        if let Some(comm) = groups
             .tp
             .as_deref()
             .filter(|c| c.rank() as usize != placement.tp_rank)
@@ -278,14 +307,11 @@ impl<'w> ModelRunner<'w> {
             );
             return Err(invalid("ModelRunner::new", detail));
         }
-        let stream = ctx.default_stream().clone();
-        let exec = Executor::new(ctx.clone(), stream.clone());
-        let aux_stream = ctx.create_stream(stream.priority())?;
-        let l = cfg.limits;
+        let targets = ExecutionTarget::build(&ctx, configs)?;
+        let l = limits;
         let can_record = spec.tp == 1 && ctx.capabilities().features.graph_capture && model.step_cache.supports_graph_padding();
         let instance = ModelInstance::bind(&ctx, model, kv)?;
-        let strategies = StrategyTable::from_config(cfg.strategies);
-        let captures: Vec<_> = strategies.entries.iter()
+        let captures: Vec<_> = targets.iter().flat_map(|t| &t.strategies.entries)
             .filter(|_| can_record)
             .filter_map(|s| s.spec.capture_shape(l))
             .collect();
@@ -298,7 +324,8 @@ impl<'w> ModelRunner<'w> {
             context = context.max(c.rows);
         }
         let fixed: Vec<_> = captures.iter().filter_map(|c| Some((c.rows, c.requests, c.attention?))).collect();
-        let resident_plans = instance.reserve_attention_plans(&ctx, &exec, rows, seqs, context, &fixed)?;
+        // The HAL workspace query is device-wide. Include all target shapes.
+        let resident_plans = instance.reserve_attention_plans(&ctx, &targets[0].exec, rows, seqs, context, &fixed)?;
 
         // Recordings share the private pages declared by the model.
         let padding = if !captures.is_empty() {
@@ -316,16 +343,15 @@ impl<'w> ModelRunner<'w> {
         let sampler = Sampler::new(*instance.post(), spec, vocab);
         let mut runner = Self {
             ctx,
-            stream,
-            exec,
+            targets,
+            current: 0,
             aux_stream,
             placement,
-            groups: cfg.groups,
+            groups,
             instance,
             resident_plans,
-            strategies,
             arena: None,
-            limits: cfg.limits,
+            limits,
             sampler,
             padding,
         };
@@ -335,7 +361,13 @@ impl<'w> ModelRunner<'w> {
             }
             return Err(error);
         }
-        runner.warm_graphs()?;
+        for index in 0..runner.targets.len() {
+            runner.current = index;
+            let stream = runner.target().stream.clone();
+            let _binding = stream.enter_context()?;
+            runner.warm_graphs()?;
+        }
+        runner.current = 0;
         Ok(runner)
     }
 
@@ -345,7 +377,7 @@ impl<'w> ModelRunner<'w> {
     /// the integration tests, which count the ops a step launches.
     #[cfg(any(test, feature = "test-stubs"))]
     pub fn add_post_hook(&mut self, hook: Arc<dyn OpTrace>) -> HookGate {
-        self.exec.add_post_hook(hook)
+        self.targets[self.current].exec.add_post_hook(hook)
     }
 
     /// Recurrent state operands for comparing two execution paths in integration tests.
@@ -368,7 +400,7 @@ impl<'w> ModelRunner<'w> {
                 .as_ref()
                 .map_or((0, 0), |a| (a.capacity(), a.pinned_capacity())),
             graphs: {
-                self.strategies.entries.iter().filter_map(|entry| entry.slot.as_ref())
+                self.targets.iter().flat_map(|t| &t.strategies.entries).filter_map(|entry| entry.slot.as_ref())
                     .map(graph::GraphSlot::bytes)
                     .chain(self.resident_plans.iter().map(ResidentPlan::bytes))
                     .fold((0, 0), |(device, pinned), (d, p)| (device + d, pinned + p))
@@ -392,16 +424,34 @@ impl<'w> ModelRunner<'w> {
     /// forward uploads through is released at its end, and sampling will read
     /// the logits back anyway.
     fn run(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput> {
+        self.run_seqs(batch.seqs, |runner| {
+            for seq in batch.seqs {
+                if seq.table.tokens() == seq.tokens.len() {
+                    for pool in runner.instance.request_pools() {
+                        let page = seq.table.token_slot(pool, 0)?.page;
+                        batch.kv.clear_page(&*runner.target().stream, pool, page)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn run_seqs(
+        &mut self,
+        seqs: &[SeqStep<'_>],
+        clear_state: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<StepOutput> {
         // Short sequences (decode rows, short chunks) go ahead of long ones, so an
         // attention backend can run the two groups as two contiguous launches. The
         // sort is stable and internal: the output is in the caller's order.
-        let mut order: Vec<usize> = (0..batch.seqs.len()).collect();
-        order.sort_by_key(|&i| batch.seqs[i].tokens.len());
+        let mut order: Vec<usize> = (0..seqs.len()).collect();
+        order.sort_by_key(|&i| seqs[i].tokens.len());
         if order.iter().enumerate().all(|(at, &i)| at == i) {
-            return self.execute_inner(batch);
+            return self.execute_inner(seqs, clear_state);
         }
-        let sorted: Vec<SeqStep<'_>> = order.iter().map(|&i| batch.seqs[i]).collect();
-        let out = self.execute_inner(&StepBatch { seqs: &sorted, ..*batch })?;
+        let sorted: Vec<SeqStep<'_>> = order.iter().map(|&i| seqs[i]).collect();
+        let out = self.execute_inner(&sorted, clear_state)?;
         let mut sampled = vec![None; order.len()];
         let mut logprobs = vec![None; order.len()];
         for ((&at, token), lp) in order.iter().zip(out.sampled).zip(out.logprobs) {
@@ -411,25 +461,26 @@ impl<'w> ModelRunner<'w> {
         Ok(StepOutput { sampled, logprobs })
     }
 
-    fn execute_inner(&mut self, batch: &StepBatch<'_>) -> Result<StepOutput> {
-        let rows = StepRows::build(batch, &self.instance)?;
-        self.check_limits(batch)?;
+    fn execute_inner(&mut self, seqs: &[SeqStep<'_>], clear_state: impl FnOnce(&Self) -> Result<()>) -> Result<StepOutput> {
+        let rows = StepRows::build(seqs, &self.instance)?;
+        let shape = ActualShape::from_seqs(seqs);
+        self.check_limits(&shape)?;
         self.instance
             .check_tokens(rows.cache.token_ids(), self.placement.spec)?;
 
-        let shape = ActualShape::from_batch(batch);
-        let index = self.strategies.select(&shape).ok_or_else(|| {
+        let index = self.target().strategies.select(&shape).ok_or_else(|| {
             invalid("ModelRunner::execute", format!("no strategy matches step {shape:?}"))
         })?;
         let layout = self.instance.layout(&rows.cache);
-        let strategy = &self.strategies.entries[index];
+        let strategy = &self.target().strategies.entries[index];
         let slot = strategy.slot.as_ref().filter(|slot| slot.fits(&layout, &shape.query_lens));
-        let ran = self.run_strategy(batch, &rows, layout, slot, &strategy.spec);
+        tracing::trace!(target = ?self.target().id, requests = shape.requests, rows = shape.tokens,
+            bucket = slot.map(|s| s.layout.rows), graph = slot.is_some(), "selected step strategy");
+        let ran = self.run_strategy(&rows, layout, slot, &strategy.spec, clear_state);
 
         // One drawn token per sampling sequence, in batch order.
         let mut drawn = ran?.into_iter();
-        let (sampled, logprobs) = batch
-            .seqs
+        let (sampled, logprobs) = seqs
             .iter()
             .map(|s| match s.sample.and_then(|_| drawn.next()) {
                 Some(out) => (Some(out.token), out.logprobs),
@@ -443,11 +494,11 @@ impl<'w> ModelRunner<'w> {
 
     fn run_strategy(
         &self,
-        batch: &StepBatch<'_>,
         rows: &StepRows<'_>,
         actual: StepLayout,
         slot: Option<&graph::GraphSlot>,
         spec: &StrategySpec,
+        clear_state: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Vec<SampleOutput>> {
         let arena = self.arena.as_ref().expect("sized when the runner was built");
         let layout = slot.map_or(&actual, |s| &s.layout);
@@ -457,21 +508,14 @@ impl<'w> ModelRunner<'w> {
             slot, meta: &meta, segment_policy: spec.segment_policy,
         };
         let prepared = (|| {
-            for seq in batch.seqs {
-                if seq.table.tokens() == seq.tokens.len() {
-                    for pool in self.instance.request_pools() {
-                        let page = seq.table.token_slot(pool, 0)?.page;
-                        batch.kv.clear_page(&*self.stream, pool, page)?;
-                    }
-                }
-            }
+            clear_state(self)?;
             if let Some(slot) = slot {
-                slot.upload(&*self.stream, &meta)?;
+                slot.upload(&*self.target().stream, &meta)?;
             }
             Ok(())
         })();
         if let Err(error) = prepared {
-            self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
+            self.target().stream.synchronize().map_err(|e| KernelError::DeviceLost {
                 device: self.ctx.device(), detail: format!("step preparation did not drain: {e}"),
             })?;
             return Err(error);
@@ -487,7 +531,7 @@ impl<'w> ModelRunner<'w> {
     fn drive_step(&self, arena: &DeviceArena, rows: &StepRows<'_>, step: &StepForward<'_>) -> Result<Vec<SampleOutput>> {
         let frame = arena.frame();
         let ran = self.forward_and_sample(arena, &frame, rows, step);
-        let synced = self.stream.synchronize().map_err(|e| KernelError::DeviceLost {
+        let synced = self.target().stream.synchronize().map_err(|e| KernelError::DeviceLost {
             device: self.ctx.device(),
             detail: format!("step synchronization failed: {e}"),
         });
@@ -496,21 +540,14 @@ impl<'w> ModelRunner<'w> {
     }
 
     /// Refuses a step beyond [`StepLimits`]: the arena would not hold it.
-    fn check_limits(&self, batch: &StepBatch<'_>) -> Result<()> {
+    fn check_limits(&self, shape: &ActualShape) -> Result<()> {
         let l = self.limits;
-        let tokens: usize = batch.seqs.iter().map(|s| s.tokens.len()).sum();
-        let longest = batch
-            .seqs
-            .iter()
-            .map(|s| s.table.tokens())
-            .max()
-            .unwrap_or(0);
-        if batch.seqs.len() > l.max_seqs || tokens > l.max_tokens || longest > l.max_context {
+        let ActualShape { requests, tokens, max_context: longest, .. } = *shape;
+        if requests > l.max_seqs || tokens > l.max_tokens || longest > l.max_context {
             return Err(invalid(
                 "ModelRunner::execute",
                 format!(
-                    "step of {} sequences, {tokens} tokens, longest context {longest} exceeds the limits ({} sequences, {} tokens, context {})",
-                    batch.seqs.len(),
+                    "step of {requests} sequences, {tokens} tokens, longest context {longest} exceeds the limits ({} sequences, {} tokens, context {})",
                     l.max_seqs,
                     l.max_tokens,
                     l.max_context
@@ -539,7 +576,7 @@ impl<'w> ModelRunner<'w> {
         step: &StepForward<'_>,
     ) -> Result<Vec<SampleOutput>> {
         let aux = self.fork_aux_exec();
-        let cx = self.build_runner_ctx(&aux);
+        let cx = self.build_runner_ctx(aux.as_ref());
         let h = self.forward_stack(arena, frame, &cx, step, None)?;
         if rows.sample.sample_rows.is_empty() {
             return Ok(Vec::new());
@@ -565,7 +602,7 @@ impl<'w> ModelRunner<'w> {
         let (ptr, attention, recording) = match step.slot {
             Some(slot) => (slot.meta.ptr(), slot.attention, slot.recording.as_ref()),
             None => {
-                let (meta, _) = stage(frame, &self.exec, DType::I32, step.meta.ints())?;
+                let (meta, _) = stage(frame, &self.target().exec, DType::I32, step.meta.ints())?;
                 (meta.ptr(), None, None)
             }
         };
@@ -583,22 +620,22 @@ impl<'w> ModelRunner<'w> {
             return recorder.record_stack(model, hidden, arena, cx, &inputs);
         }
         if let Some(recording) = recording {
-            return recording.replay(model, hidden, arena, cx, &inputs, &*self.stream);
+            return recording.replay(model, hidden, arena, cx, &inputs, &*self.target().stream);
         }
         model.forward(hidden, arena, cx, &inputs)
     }
 
     /// A fork of the executor for the second stream, one per step so it carries
     /// every hook registered so far.
-    fn fork_aux_exec(&self) -> Executor {
-        self.exec.fork(self.aux_stream.clone())
+    fn fork_aux_exec(&self) -> Option<Executor> {
+        self.aux_stream.as_ref().map(|stream| self.target().exec.fork(stream.clone()))
     }
 
     /// The ambient context of one step, over `aux` from [`fork_aux_exec`](Self::fork_aux_exec).
-    fn build_runner_ctx<'a>(&'a self, aux: &'a Executor) -> Ctx<'a> {
+    fn build_runner_ctx<'a>(&'a self, aux: Option<&'a Executor>) -> Ctx<'a> {
         Ctx {
-            exec: &self.exec,
-            aux: Some(aux),
+            exec: &self.target().exec,
+            aux,
             spec: self.placement.spec,
             groups: self.groups.refs(),
             capabilities: self.ctx.capabilities(),
@@ -656,14 +693,14 @@ impl<'a> StepRows<'a> {
     /// assigned its last new token.
     ///
     /// A sequence's new tokens are its trailing ones. RoPE uses their absolute positions.
-    fn build(batch: &StepBatch<'a>, instance: &ModelInstance<'_>) -> Result<Self> {
+    fn build(batch: &[SeqStep<'a>], instance: &ModelInstance<'_>) -> Result<Self> {
         const OP: &str = "ModelRunner::execute";
         let seqs: Vec<(&KvPageTable, &[u32])> =
-            batch.seqs.iter().map(|s| (s.table, s.tokens)).collect();
+            batch.iter().map(|s| (s.table, s.tokens)).collect();
         let cache = instance.cache_rows(&seqs)?;
         let mut end = 0;
         let mut sample = SampleRows::empty();
-        for s in batch.seqs {
+        for s in batch {
             end += s.tokens.len();
             if let Some(p) = s.sample {
                 p.check().map_err(|e| invalid(OP, e))?;

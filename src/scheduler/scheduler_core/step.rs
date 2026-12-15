@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::mpsc::Sender, time::Instant};
 
 use super::{
     FinishReason, SchedulerCore, SchedulerEvent, StepStats,
-    builder::{Planned, StepBuilder},
+    builder::{LaneFilter, Planned, StepBuilder},
     core_loop::send,
     execute::run_batch,
     state::RequestRuntime,
@@ -38,34 +38,9 @@ impl SchedulerCore<'_> {
             if self.state.running.is_empty() && self.state.admission.is_empty() {
                 return Ok(StepOutcome::Idle);
             }
-            let budget = self.policy.budget();
-            if budget.total_tokens == 0 || budget.max_requests == 0 {
-                return Err(format!("policy error: invalid budget {budget:?}").into());
-            }
-            let constraints = self.cache.constraints();
-            // 投机尚未实现（`new` 拒绝开启），策略看到的草稿深度恒为 0。
-            let max_draft_tokens = 0;
-            let mut builder = StepBuilder::new(
-                &mut self.state,
-                self.cache.as_mut(),
-                budget,
-                constraints,
-                max_draft_tokens,
-            );
-            self.policy.schedule(&mut builder);
-            let out = builder.into_outcome();
-            stats.candidates_visited += out.visited;
-            stats.lookups += out.lookups;
-            stats.preemptions += out.preemptions;
-            if let Some(e) = out.error {
-                return Err(e);
-            }
-            let progressed = out.preemptions > 0 || !out.failed.is_empty();
-            for (id, reason) in out.failed {
-                self.finish(id, FinishReason::Failed(reason), events)?;
-            }
-            if !out.planned.is_empty() {
-                self.execute(&out.planned, started, &mut stats, events)?;
+            let (planned, progressed) = self.plan_lane(None, &mut stats, events)?;
+            if !planned.is_empty() {
+                self.execute(&planned, started, &mut stats, events)?;
                 return Ok(StepOutcome::Executed);
             }
             if !progressed {
@@ -75,6 +50,49 @@ impl SchedulerCore<'_> {
             }
         }
         Err("scheduler made no progress: too many planning rounds in one step".into())
+    }
+
+    /// Both loops use the same budget validation, candidate selection, allocation
+    /// and failure handling. An empty plan can still have made progress.
+    pub(super) fn plan_lane(
+        &mut self,
+        filter: Option<LaneFilter<'_>>,
+        stats: &mut StepStats,
+        events: &Sender<SchedulerEvent>,
+    ) -> InterfaceResult<(Vec<Planned>, bool)> {
+        let (policy, cap) = match (&mut self.policies, &filter) {
+            (super::Policies::Unified(policy), None) => (policy.as_mut(), None),
+            (super::Policies::Pd(pd), Some(f)) => {
+                let index = f.lane.index();
+                (pd.lanes[index].as_mut(), Some(pd.caps[index]))
+            }
+            _ => return Err("scheduling policy and lane disagree".into()),
+        };
+        let budget = policy.budget();
+        if budget.total_tokens == 0 || budget.max_requests == 0 || cap.is_some_and(|c| {
+            budget.total_tokens > c.total_tokens || budget.max_requests > c.max_requests
+                || budget.prefill_tokens > c.prefill_tokens || budget.decode_tokens > c.decode_tokens
+        }) {
+            return Err(format!("policy error: invalid budget {budget:?}").into());
+        }
+        let constraints = self.cache.constraints();
+        let mut builder = StepBuilder::new(&mut self.state, self.cache.as_mut(), budget, constraints, 0);
+        if let Some(filter) = filter {
+            builder = builder.with_lane(filter);
+        }
+        policy.schedule(&mut builder);
+        let out = builder.into_outcome();
+        stats.candidates_visited += out.visited;
+        stats.lookups += out.lookups;
+        stats.preemptions += out.preemptions;
+        if let Some(e) = out.error {
+            return Err(e);
+        }
+        let progressed = out.preemptions > 0 || !out.failed.is_empty();
+        for (id, reason) in out.failed {
+            self.finish(id, FinishReason::Failed(reason), events)?;
+        }
+        Ok((out.planned, progressed))
     }
 
     /// 交给 runner 执行 → 校验 → 推进已计算数并登记前缀 → 发布。
@@ -95,9 +113,22 @@ impl SchedulerCore<'_> {
                 .collect(),
         };
         let executing = Instant::now();
-        let report = run_batch(self.cache.as_mut(), self.runner.as_mut(), &batch)?;
+        let runner = self.runner.as_deref_mut().ok_or("scheduler has no synchronous runner")?;
+        let report = run_batch(self.cache.as_mut(), runner, &batch)?;
         let done = Instant::now();
-        validate(planned, requests, &report)?;
+        stats.schedule_time = executing - started;
+        stats.execute_time = done - executing;
+        self.commit(planned, report, stats, events)
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        planned: &[Planned],
+        report: ExecutionReport,
+        stats: &mut StepStats,
+        events: &Sender<SchedulerEvent>,
+    ) -> InterfaceResult<()> {
+        validate(planned, &self.state.requests, &report)?;
         // 本批范围的 KV 已写入：推进已计算数，并交给 Cache 登记可复用前缀（§6）。
         for p in planned {
             let req = self
@@ -113,10 +144,6 @@ impl SchedulerCore<'_> {
             self.cache
                 .cache_computed(p.request_id.0, &context.namespace.0, context.token_ids, p.end)?;
         }
-        stats.schedule_time = executing - started;
-        stats.execute_time = done - executing;
-        // 同步执行：没有单独的等待阶段。
-        stats.wait_time = Default::default();
         self.publish(planned, report, stats, events)
     }
 
@@ -176,7 +203,7 @@ impl SchedulerCore<'_> {
     }
 }
 
-fn work_item<'a>(req: &'a RequestRuntime, p: &Planned) -> WorkItem<'a> {
+pub(super) fn work_item<'a>(req: &'a RequestRuntime, p: &Planned) -> WorkItem<'a> {
     WorkItem {
         request_id: p.request_id,
         context: req.context(),

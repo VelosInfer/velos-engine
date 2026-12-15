@@ -14,6 +14,7 @@ mod budget;
 mod builder;
 mod core_loop;
 mod execute;
+mod pd;
 mod state;
 mod step;
 
@@ -29,6 +30,7 @@ use super::{
 };
 use crate::kv_cache::ContextCache;
 use crate::runner::StepRunner;
+pub(crate) use pd::{PdRunners, PdPolicies};
 use state::CoreState;
 
 /// Core 的运行模式配置。默认同步。
@@ -142,17 +144,19 @@ pub enum SchedulerEvent {
     StepStats(StepStats),
 }
 
-/// 单进程、单 runner、同步 Cache；在途批次数由 [`SchedulerConfig`] 决定（默认 1，即同步）。
-/// 依赖在执行线程创建；不要求 Engine 的 Model / Module 实现 Send。
-/// runtime 生命周期允许 runner 持有 Model<'runtime> 的权重借用。
-///
-/// 只有这一个实现，因此是具体类型而非 trait。请求表与三个队列为私有状态
-/// （见 `docs/scheduler-design.md` §2、§8）；当前只实现同步、关投机的循环。
+/// 单个调度器持有请求表、三个队列和 KV。普通模式同步执行一个批次。
+/// 单卡 PD 模式使用两个独立 worker，每个通道最多一个在途批次。
+/// 两种模式都由调度器提交结果，均关闭投机解码。
 pub struct SchedulerCore<'runtime> {
     cache: Box<dyn ContextCache + 'runtime>,
-    runner: Box<dyn StepRunner + 'runtime>,
-    policy: Box<dyn SchedulingPolicy + 'runtime>,
+    runner: Option<Box<dyn StepRunner + 'runtime>>,
+    policies: Policies<'runtime>,
     state: CoreState,
+}
+
+enum Policies<'a> {
+    Unified(Box<dyn SchedulingPolicy + 'a>),
+    Pd(PdPolicies<'a>),
 }
 
 impl<'runtime> SchedulerCore<'runtime> {
@@ -164,6 +168,22 @@ impl<'runtime> SchedulerCore<'runtime> {
         cache: Box<dyn ContextCache + 'runtime>,
         runner: Box<dyn StepRunner + 'runtime>,
         policy: Box<dyn SchedulingPolicy + 'runtime>,
+    ) -> InterfaceResult<Self> {
+        Self::with_runner(config, cache, Some(runner), Policies::Unified(policy))
+    }
+
+    pub(crate) fn new_partitioned(
+        cache: Box<dyn ContextCache + 'runtime>,
+        policies: PdPolicies<'runtime>,
+    ) -> InterfaceResult<Self> {
+        Self::with_runner(SchedulerConfig::default(), cache, None, Policies::Pd(policies))
+    }
+
+    fn with_runner(
+        config: SchedulerConfig,
+        cache: Box<dyn ContextCache + 'runtime>,
+        runner: Option<Box<dyn StepRunner + 'runtime>>,
+        policies: Policies<'runtime>,
     ) -> InterfaceResult<Self> {
         let constraints = cache.constraints();
         if constraints.prefill_chunk_alignment == 0 {
@@ -183,7 +203,7 @@ impl<'runtime> SchedulerCore<'runtime> {
         Ok(Self {
             cache,
             runner,
-            policy,
+            policies,
             state: CoreState::default(),
         })
     }

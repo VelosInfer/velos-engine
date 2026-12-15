@@ -16,8 +16,9 @@ pub(crate) struct KvSizing<'a> {
     pub seqs: usize,
     /// Additional whole-sequence states retained as prefix checkpoints.
     pub snapshots: usize,
-    /// Pool that needs one additional page for captured writes.
+    /// Pools that need a private page for each lane with captured writes.
     pub padding_pools: &'a [PoolId],
+    pub padding_lanes: usize,
 }
 
 pub(crate) fn build(
@@ -44,7 +45,7 @@ pub(crate) fn build(
             Family::Rolling => sizing.seqs.checked_add(sizing.snapshots)
                 .and_then(|slots| slots.checked_mul(spec.pages_for(usize::MAX))),
         };
-        let padding = usize::from(sizing.padding_pools.contains(&PoolId(id)));
+        let padding = if sizing.padding_pools.contains(&PoolId(id)) { sizing.padding_lanes } else { 0 };
         let pages = pages.and_then(|n| n.checked_add(padding))
             .ok_or_else(|| EngineError("cache page count overflow".into()))?.max(1);
         let page_bytes = build_layout(spec.layout(), spec.layers(), spec.parts(), spec.units_per_page(), 1).page_bytes();
@@ -80,7 +81,7 @@ mod tests {
         let mut built = model();
         let attn = built.padding_pools()[0];
         let state = PoolId(1);
-        let sizing = KvSizing { tokens: 32, seqs: 2, snapshots: 0, padding_pools: &[attn] };
+        let sizing = KvSizing { tokens: 32, seqs: 2, snapshots: 0, padding_pools: &[attn], padding_lanes: 1 };
 
         let missing = KvCacheManager::new(Vec::new());
         let error = ModelInstance::bind(&ctx, model(), &missing).err().unwrap();
@@ -137,6 +138,25 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_recording_lanes_reserve_distinct_pages_only_in_padding_pools() {
+        let Some(ctx) = crate::kv_cache::test_ctx() else { return };
+        let family = family_for(include_str!("../../../tests/fixtures/qwen3.5-tiny-bf16/config.json")).unwrap();
+        let at = Placement { spec: ParallelSpec::single(), tp_rank: 0, ep_rank: 0 };
+        let weights = super::super::resident::load(ctx.clone(), &*family, at, None).unwrap();
+        let model = family.build_model(&*weights, at).unwrap();
+        let attn = model.padding_pools()[0];
+        let sizing = KvSizing { tokens: 32, seqs: 2, snapshots: 0, padding_pools: model.padding_pools(), padding_lanes: 2 };
+        let (mut manager, limits) = build(&ctx, model.cache_pools(), sizing, 16).unwrap();
+        assert_eq!(limits, [4, 2]);
+        let instance = ModelInstance::bind(&ctx, model, &manager).unwrap();
+        let (mut p, _) = instance.reserve_padding(&mut manager).unwrap();
+        let (mut d, _) = instance.reserve_padding(&mut manager).unwrap();
+        assert_ne!(p.pages(attn.0)[0], d.pages(attn.0)[0]);
+        manager.release_tokens_page(&mut p);
+        manager.release_tokens_page(&mut d);
+    }
+
+    #[test]
     fn write_only_pool_builds_token_slots_without_history_or_plans() {
         use crate::kv_cache::PartSpec;
         use crate::nn::StepCacheSpec;
@@ -155,7 +175,7 @@ mod tests {
             if pad_writes { model.step_cache.padding_pages.push(id); }
             model.binder = Box::new(Qwen35CacheBinder::default());
             assert_eq!(model.step_cache.supports_graph_padding(), pad_writes);
-            let sizing = KvSizing { tokens: 16, seqs: 2, snapshots: 0, padding_pools: model.padding_pools() };
+            let sizing = KvSizing { tokens: 16, seqs: 2, snapshots: 0, padding_pools: model.padding_pools(), padding_lanes: 1 };
             let (mut manager, limits) = build(&ctx, model.cache_pools(), sizing, 1).unwrap();
             assert_eq!(limits[0], 4 + usize::from(pad_writes));
             let instance = ModelInstance::bind(&ctx, model, &manager).unwrap();
@@ -217,7 +237,7 @@ mod tests {
             request_slots: vec![RequestSlotSpec { pool: state, padding_slot: -1 }],
             padding_pages: vec![PoolId(0), PoolId(1)],
         };
-        let sizing = KvSizing { tokens: 32, seqs: 2, snapshots: 0, padding_pools: &[] };
+        let sizing = KvSizing { tokens: 32, seqs: 2, snapshots: 0, padding_pools: &[], padding_lanes: 0 };
         let (mut manager, _) = build(&ctx, model.cache_pools(), sizing, 1).unwrap();
         let instance = ModelInstance::bind(&ctx, model, &manager).unwrap();
         assert!(instance.reserve_attention_plans(&ctx, &exec, 8, 2, 32, &[]).unwrap().is_empty());
@@ -302,7 +322,7 @@ mod tests {
                 model.binder = Box::new(binder);
             }
             model.pools[id.0] = Arc::new(AppendCacheSpec { core });
-            let sizing = KvSizing { tokens: 3 * page_size, seqs: 1, snapshots: 0, padding_pools: model.padding_pools() };
+            let sizing = KvSizing { tokens: 3 * page_size, seqs: 1, snapshots: 0, padding_pools: model.padding_pools(), padding_lanes: 1 };
             let (mut kv, _) = build(&ctx, model.cache_pools(), sizing, 16).unwrap();
             let limits = StepLimits { max_tokens: page_size + 1, max_seqs: 1, max_context: 2 * page_size };
             let cfg = RunnerConfig { groups: Groups::default(), limits, strategies: StrategyConfig::for_mode(mode, limits) };

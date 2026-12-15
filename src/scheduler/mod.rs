@@ -1,8 +1,8 @@
 //! 调度层：请求/批次/预算的逻辑合同与 SchedulerCore。
 //!
-//! 本模块只依赖下层的两个接口，不依赖它们的实现：[`ContextCache`](crate::kv_cache::ContextCache)
-//! （按 token 坐标管理页表与前缀）和 [`StepRunner`](crate::runner::StepRunner)（一次执行一步）。
-//! 具体实现由各自的模块给出（`KvContext`、`ModelRunner`），本模块不引用 `nn` / `hal_api`。
+//! 调度器通过 [`ContextCache`](crate::kv_cache::ContextCache) 管理页表与前缀。
+//! 普通模式使用 [`StepRunner`](crate::runner::StepRunner)，单卡 PD 模式通过两个
+//! worker 在选定的 Stream 上执行。SM 分配策略位于 [`policy::pd`]。
 //! 详细语义见 `docs/scheduler-design.md`。
 //!
 //! 按参与方分模块，模块根放接口，实现放在子模块：
