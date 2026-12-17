@@ -509,6 +509,29 @@ fn real_worker_reuses_hybrid_prefix_and_isolates_namespaces() {
 }
 
 #[test]
+#[ignore = "requires a single CUDA GPU with Green Context support and a matching PD table"]
+fn green_context_pd_reuses_state_inside_a_prompt_that_fits_the_budget() {
+    assert!(runnable());
+    let mut cfg = EngineConfig::new(fixture());
+    cfg.pd = true;
+    cfg.mode = velos_infer::runner::ExecutionMode::Graph;
+    cfg.max_num_seqs = 4;
+    cfg.max_model_len = Some(64);
+    cfg.max_num_batched_tokens = 64;
+    cfg.prefix_state_interval = 32;
+    cfg.enable_prefix_caching = true;
+    let rig = rig(cfg);
+    let (cold, cold_work) = measured_request(&rig, 1, "a");
+    let (warm, warm_work) = measured_request(&rig, 2, "a");
+    let (isolated, isolated_work) = measured_request(&rig, 3, "b");
+    assert_eq!(cold, warm);
+    assert_eq!(cold, isolated);
+    // 40 prompt tokens plus 2 decode steps. Only the warm request skips 32.
+    assert_eq!((cold_work, warm_work, isolated_work), (42, 10, 42));
+    shutdown(rig);
+}
+
+#[test]
 fn zero_snapshot_budget_keeps_real_worker_running_without_false_hits() {
     if !runnable() {
         return;
