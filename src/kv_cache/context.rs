@@ -432,7 +432,7 @@ impl ContextCache for KvContext {
             state_checkpoint_alignment: (self.prefix_caching
                 && self.has_state
                 && self.max_snapshot_slots > 0)
-                .then_some(self.alignment),
+                .then_some(self.state_interval),
         }
     }
 
@@ -448,9 +448,11 @@ impl ContextCache for KvContext {
             .prefixes
             .find_prefix(&self.manager, namespace, tokens, max);
         let reused = matched.reuse_tokens();
-        let checkpoint_hint =
-            (self.has_state && self.max_snapshot_slots > 0 && matched.matched_tokens() > reused)
-                .then_some(matched.matched_tokens());
+        // Radix edges follow Append pages. Only a completed state interval can
+        // add a new joint restore point inside the matched prefix.
+        let checkpoint_hint = self.constraints().state_checkpoint_alignment
+            .map(|interval| matched.matched_tokens() / interval * interval)
+            .filter(|&depth| depth > reused);
         tracing::debug!(
             matched = matched.matched_tokens(),
             reused,
@@ -1270,6 +1272,7 @@ mod tests {
     #[test]
     fn state_snapshots_follow_the_interval() {
         let mut cache = cache(2, 4, 16).with_state_interval(40); // rounds up to 48
+        assert_eq!(cache.constraints().state_checkpoint_alignment, Some(48));
         let tokens: Vec<_> = (0..96).collect();
         for end in [16, 32, 48, 64, 80] {
             commit(&mut cache, 1, &tokens, end);
@@ -1277,6 +1280,46 @@ mod tests {
         assert_eq!(cache.manager.pools()[1].allocated(), 2); // the active state and the one at 48
         cache.release(1).unwrap();
         assert_eq!(cache.lookup(2, NS, &tokens, 95).tokens, 48);
+    }
+
+    #[test]
+    fn shared_prefix_hints_follow_state_interval_without_coarsening_radix_edges() {
+        let mut cache = cache(2, 4, 256).with_state_interval(512);
+        let constraints = cache.constraints();
+        assert_eq!(constraints.prefill_chunk_alignment, 16);
+        assert_eq!(constraints.state_checkpoint_alignment, Some(512));
+
+        let original: Vec<u32> = (0..1536).collect();
+        commit(&mut cache, 1, &original, 1536);
+        cache.release(1).unwrap();
+        for (common, expected) in [(511, None), (513, Some(512)), (800, Some(512)), (1024, Some(1024))] {
+            let mut branch = original.clone();
+            branch[common] += 1;
+            let hit = cache.lookup(2, NS, &branch, branch.len() - 1);
+            assert_eq!((hit.tokens, hit.checkpoint_hint), (0, expected));
+            let matched = cache.prefixes.find_prefix(&cache.manager, NS, &branch, branch.len() - 1);
+            assert_eq!(matched.matched_tokens(), common / 16 * 16);
+        }
+
+        // A checkpoint inserted inside an existing edge becomes usable on the next lookup.
+        commit(&mut cache, 2, &original, 512);
+        cache.release(2).unwrap();
+        let hit = cache.lookup(3, NS, &original, 800);
+        assert_eq!((hit.tokens, hit.checkpoint_hint), (512, None));
+        let hit = cache.lookup(3, NS, &original, 1025);
+        assert_eq!((hit.tokens, hit.checkpoint_hint), (512, Some(1024)));
+    }
+
+    #[test]
+    fn zero_snapshot_slots_disable_hints_but_preserve_append_matching() {
+        let mut cache = cache(1, 0, 64).with_state_interval(512);
+        let tokens: Vec<u32> = (0..800).collect();
+        commit(&mut cache, 1, &tokens, 800);
+        cache.release(1).unwrap();
+        assert_eq!(cache.constraints().state_checkpoint_alignment, None);
+        let hit = cache.lookup(2, NS, &tokens, 799);
+        assert_eq!((hit.tokens, hit.checkpoint_hint), (0, None));
+        assert_eq!(cache.prefixes.find_prefix(&cache.manager, NS, &tokens, 799).matched_tokens(), 784);
     }
 
     #[test]

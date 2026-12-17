@@ -301,12 +301,16 @@ fn decode_progresses_while_prefill_runs_and_cancel_holds_the_pages() {
             Vec::new(),
             move |job| {
                 let input = &job.batch.seqs[0];
-                assert_eq!(input.tokens.len(), if input.tokens[0] == 1 { 8 } else { 12 });
                 if input.tokens[0] == 2 {
+                    // Four tokens were already prefetched alongside request 1.
+                    assert_eq!(input.tokens.len(), 8);
+                    assert_eq!(input.table.tokens(), 12);
                     assert_eq!(job.target.layout, SMALL);
                     entered.send(()).unwrap();
                     blocked.recv_timeout(Duration::from_secs(5)).unwrap();
                 } else {
+                    assert_eq!(job.batch.seqs.iter().map(|s| s.tokens.len()).collect::<Vec<_>>(), [8, 4]);
+                    assert!(job.batch.seqs[1].sample.is_none());
                     assert_eq!(job.target.layout, LayoutId::Full);
                 }
                 output(job)
@@ -381,5 +385,50 @@ fn pd_token_budget_packs_short_prompts_and_chunks_long_ones() {
         r.finish(p);
     }
     assert!(r.d.try_recv().is_err());
+    assert!(r.cache.lock().unwrap().tables.is_empty());
+}
+
+#[test]
+fn pd_uses_remaining_prefill_budget_even_if_next_prompt_fits_a_fresh_batch() {
+    let [p, d] = token_budgets(16);
+    let mut r = Rig::new(p, d, 64);
+    r.add(1, 12, 1);
+    r.add(2, 8, 1);
+    assert!(r.step());
+    let first = r.p.try_recv().unwrap();
+    assert_eq!(first.batch.seqs.iter().map(|s| s.tokens.len()).collect::<Vec<_>>(), [12, 4]);
+    assert!(first.batch.seqs[1].sample.is_none());
+    r.finish(first);
+    assert!(r.step());
+    let second = r.p.try_recv().unwrap();
+    assert_eq!(second.batch.seqs.len(), 1);
+    assert_eq!(second.batch.seqs[0].tokens.len(), 4);
+    assert!(second.batch.seqs[0].sample.is_some());
+    r.finish(second);
+    assert!(r.cache.lock().unwrap().tables.is_empty());
+}
+
+#[test]
+fn pd_honors_checkpoint_hint_and_packs_another_prompt_in_the_same_step() {
+    let [p, d] = token_budgets(16);
+    let mut r = Rig::new(p, d, 64);
+    {
+        let mut cache = r.cache.lock().unwrap();
+        cache.state_checkpoint_alignment = Some(8);
+        cache.checkpoint_hints.insert(RequestId(1), 8);
+    }
+    r.add(1, 16, 1);
+    r.add(2, 8, 1);
+    assert!(r.step());
+    let first = r.p.try_recv().unwrap();
+    assert_eq!(first.batch.seqs.iter().map(|s| s.tokens.len()).collect::<Vec<_>>(), [8, 8]);
+    assert!(first.batch.seqs[0].sample.is_none());
+    r.finish(first);
+    assert!(r.step());
+    let second = r.p.try_recv().unwrap();
+    assert_eq!(second.batch.seqs.len(), 1);
+    assert_eq!(second.batch.seqs[0].tokens.len(), 8);
+    assert!(second.batch.seqs[0].sample.is_some());
+    r.finish(second);
     assert!(r.cache.lock().unwrap().tables.is_empty());
 }

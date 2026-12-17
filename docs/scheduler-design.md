@@ -29,7 +29,7 @@ KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCach
 [Engine](../src/server/engine/pd.rs) 创建整卡和各对分区 stream，校验驱动实际分配的 SM 数。
 [设备配置](../src/device_config.rs#L51) 集中定义整卡和分区。普通模式只展开 `full.unified`，PD 展开 `full.prefill`、`full.decode` 及每个分区的两个目标。每个目标的 `GraphPolicy` 分别声明 `full` 和 `piecewise`，支持 `Disabled`、`Auto` 或 `Explicit(&[...])`。当前 P 两项都禁用，D 只启用 Full Auto。每条可录图通道在相关 KV 池各预留一页，同通道各目标复用。
 
-每条通道独立调用 `SchedulingPolicy::budget` 和 `schedule`。P 和 D 各自以 `max_num_batched_tokens` 为每步 token 总预算，默认 16,384，可通过 `--max-num-batched-tokens` 覆盖。未开启 PD 时，Prefill 和 Decode 共享这份预算。PD 模式没有额外的每批请求数限制。P 可以合并多个不同长度的 prompt，单个 prompt 超出整步预算时按 KV 对齐分段。D 每请求消耗 1 token。两条通道各自最多一个在途批次。
+每条通道独立调用 `SchedulingPolicy::budget` 和 `schedule`。P 和 D 各自以 `max_num_batched_tokens` 为每步 token 总预算，默认 16,384，可通过 `--max-num-batched-tokens` 覆盖。未开启 PD 时，Prefill 和 Decode 共享这份预算。PD 模式没有额外的每批请求数限制。P 和普通模式按相同规则分块。P 可以把多个不同长度的 prompt 合在一起，下一条请求即使能独占一批完成，也可以按对齐要求使用当前批次的剩余预算。D 每请求消耗 1 token。两条通道各自最多一个在途批次。
 
 `max_model_len` 限制单请求上下文，`max_num_seqs` 限制两条通道合计的活跃 KV 表数。64 个 Decode 与一个 Prefill 并发时，需至少 65 个 KV 名额及至少 64 个 Decode token 的预算。[Runner 容量](../src/server/engine/pd.rs) 按 KV 名额和 token 数能达到的最大请求数预留。
 
@@ -329,8 +329,8 @@ struct CacheConstraints {
 
 prefill 对齐从 Append 池 token 粒度的 LCM 派生，值大于零；Core / Policy 不接触
 page_tokens 或 page ID。状态对齐为 None 时不增加 checkpoint 切分要求；Some(B) 时，
-B 必须为正且是 prefill 对齐的整数倍。当前 GDN 使用同一 block_size 作为 B，状态页仍然
-是一页一份完整状态，`RollingCacheSpec::checkpoint_gap = B`。
+B 必须为正且是 prefill 对齐的整数倍。GDN 的 B 取 `--prefix-state-interval`（默认 512）向上对齐到 Append 粒度的结果，
+与 `RollingCacheSpec::checkpoint_gap` 一致。Radix Tree 仍按 Append 粒度分叉，状态页仍然一页一份完整状态。
 Core 在 Budget 截短后，对 end < prompt_len 的 prefill 中间边界向下对齐。
 若对齐后 end <= start，本批跳过该候选；最终 prompt 尾段和 decode / 历史输出回放
 允许离格，ContextCacheManager 只在合法完整边界登记共享前缀，离格尾部保持私有。
@@ -343,7 +343,9 @@ Core 在 Budget 截短后，对 end < prompt_len 的 prefill 中间边界向下�
 prompt 恰好长 64 时，不强制额外停在 48；若此前没有更早 checkpoint，重复请求受
 `known_tokens - 1` 上限限制，可能无法采用 state@64。
 
-`PrefixHit.checkpoint_hint: Option<usize>` 可建议补存比 joint 更深的匹配末端。提示必须
+`PrefixHit.checkpoint_hint: Option<usize>` 取内容匹配长度向下对齐到 B 的结果，仅当该点深于 joint 时才建议补存。
+例如 Append 页长 16、B 为 512，共享 513 个 token 在 512 处分叉，共享 800 个则在 800 处分叉。
+两者在没有更深可复用状态时都可以提示 512，已经复用到 512 时不再提示该点。提示必须
 大于 `hit.tokens`、不超过 lookup 上限，并对齐状态 checkpoint 粒度；非法提示是 Cache
 合同错误。准入成功后 Core 保存提示，跨预算受限的步骤保留，实际执行到达后清除，抢占时
 重置。提示仅缩短候选范围，不突破预算或改变已计算数。例如 joint=2K、提示=3K，实际

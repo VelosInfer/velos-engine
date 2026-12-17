@@ -46,7 +46,6 @@ pub(super) struct StepBuilder<'a> {
     state: &'a mut CoreState,
     cache: &'a mut dyn ContextCache,
     left: BudgetLeft,
-    initial: Budget,
     align: usize,
     checkpoint_align: Option<usize>,
     max_draft_tokens: usize,
@@ -60,17 +59,10 @@ pub(super) struct StepBuilder<'a> {
     lane: Option<LaneFilter<'a>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChunkPolicy {
-    PreferWhole,
-    Chunked,
-}
-
 pub(super) struct LaneFilter<'a> {
     pub lane: Lane,
     pub inflight: &'a HashSet<RequestId>,
     pub reserved: &'a HashSet<RequestId>,
-    pub chunking: ChunkPolicy,
 }
 
 impl Lane {
@@ -95,7 +87,6 @@ impl<'a> StepBuilder<'a> {
             state,
             cache,
             left: BudgetLeft::new(budget),
-            initial: budget,
             align: constraints.prefill_chunk_alignment,
             checkpoint_align: constraints.state_checkpoint_alignment,
             max_draft_tokens,
@@ -292,17 +283,9 @@ impl BatchBuilder for StepBuilder<'_> {
         else {
             return ScheduleOutcome::NoBudget;
         };
-        // Preserve hard per-request limits even when the lane prefers whole prompts.
-        let prefer_whole = self.lane.as_ref().is_some_and(|f| f.chunking == ChunkPolicy::PreferWhole);
-        if prefer_whole && end < known && !self.out.planned.is_empty()
-            && BudgetLeft::new(self.initial).clamp_end(start, known, prompt, s.max_tokens, self.align) == Some(known)
-        {
-            return ScheduleOutcome::NoBudget;
-        }
-        let whole_prefill = prefer_whole && end == known;
         let end = match self.checkpoint_align {
-            Some(align) if !whole_prefill => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
-            _ => end,
+            Some(align) => checkpoint_end(start, end, known, prompt, align, checkpoint_hint),
+            None => end,
         };
         match self.cache.allocate(id.0, hit, end) {
             Err(e) => {

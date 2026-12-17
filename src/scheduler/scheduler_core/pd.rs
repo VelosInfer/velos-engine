@@ -13,7 +13,7 @@ use crate::scheduler::policy::{Budget, SchedulingPolicy};
 use crate::scheduler::types::{InterfaceResult, RequestId};
 use crate::target::{Lane, LayoutId, TargetId};
 
-use super::builder::{ChunkPolicy, LaneFilter, Planned};
+use super::builder::{LaneFilter, Planned};
 use super::core_loop::Flow;
 use super::execute::{prepare_batch, report};
 use super::step::work_item;
@@ -34,7 +34,6 @@ impl Lane {
 pub(crate) struct PdPolicies<'a> {
     pub(super) lanes: [Box<dyn SchedulingPolicy + 'a>; 2],
     pub(super) caps: [Budget; 2],
-    chunking: [ChunkPolicy; 2],
     splits: &'static [SplitSpec],
     transition: TransitionMode,
 }
@@ -44,7 +43,6 @@ impl PdPolicies<'_> {
         Self {
             lanes: caps.map(|b| Box::new(FcfsPolicy::new(b)) as Box<dyn SchedulingPolicy>),
             caps,
-            chunking: [ChunkPolicy::PreferWhole, ChunkPolicy::Chunked],
             splits,
             transition: TransitionMode::AllowDecodeTail,
         }
@@ -324,7 +322,6 @@ impl SchedulerCore<'_> {
         if route == RoundRoute::Wait {
             return Ok(false);
         }
-        let chunking = pd.chunking;
         let mut reserved = HashSet::new();
         let mut planned = [None, None];
         let mut progressed = false;
@@ -338,7 +335,6 @@ impl SchedulerCore<'_> {
                 lane,
                 inflight: &dispatch.inflight,
                 reserved: &reserved,
-                chunking: chunking[lane.index()],
             };
             let (plan, changed) = self.plan_lane(Some(filter), &mut stats, events)?;
             progressed |= changed;
