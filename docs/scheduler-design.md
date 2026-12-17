@@ -29,7 +29,7 @@ KV 接口按 vLLM V1 `KVCacheManager` 的分工对齐 `velos-engine` 的 `KvCach
 [Engine](../src/server/engine/pd.rs) 创建整卡和各对分区 stream，校验驱动实际分配的 SM 数。
 [设备配置](../src/device_config.rs#L51) 集中定义整卡和分区。普通模式只展开 `full.unified`，PD 展开 `full.prefill`、`full.decode` 及每个分区的两个目标。每个目标的 `GraphPolicy` 分别声明 `full` 和 `piecewise`，支持 `Disabled`、`Auto` 或 `Explicit(&[...])`。当前 P 两项都禁用，D 只启用 Full Auto。每条可录图通道在相关 KV 池各预留一页，同通道各目标复用。
 
-每条通道独立调用 `SchedulingPolicy::budget` 和 `schedule`。P 和 D 各自以 `max_num_batched_tokens` 为每步 token 总预算，没有额外的每批请求数限制。P 可以合并多个不同长度的 prompt，单个 prompt 超出整步预算时按 KV 对齐分段。D 每请求消耗 1 token。两条通道各自最多一个在途批次。
+每条通道独立调用 `SchedulingPolicy::budget` 和 `schedule`。P 和 D 各自以 `max_num_batched_tokens` 为每步 token 总预算，默认 16,384，可通过 `--max-num-batched-tokens` 覆盖。未开启 PD 时，Prefill 和 Decode 共享这份预算。PD 模式没有额外的每批请求数限制。P 可以合并多个不同长度的 prompt，单个 prompt 超出整步预算时按 KV 对齐分段。D 每请求消耗 1 token。两条通道各自最多一个在途批次。
 
 `max_model_len` 限制单请求上下文，`max_num_seqs` 限制两条通道合计的活跃 KV 表数。64 个 Decode 与一个 Prefill 并发时，需至少 65 个 KV 名额及至少 64 个 Decode token 的预算。[Runner 容量](../src/server/engine/pd.rs) 按 KV 名额和 token 数能达到的最大请求数预留。
 

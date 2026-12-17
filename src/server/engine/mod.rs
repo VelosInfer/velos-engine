@@ -131,7 +131,7 @@ impl EngineConfig {
             spec: ParallelSpec::single(),
             max_model_len: None,
             max_num_seqs: 1024,
-            max_num_batched_tokens: 8192,
+            max_num_batched_tokens: 16_384,
             kv_cache_tokens: None,
             gpu_memory_utilization: 0.9,
             kv_premap_fraction: 0.02,
