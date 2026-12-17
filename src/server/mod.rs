@@ -733,6 +733,14 @@ mod tests {
     }
 
     #[test]
+    fn batched_token_budget_defaults_to_16k_and_accepts_an_override() {
+        let parse = |args: &[&str]| ServerConfig::from_args(args.iter().map(|s| s.to_string())).unwrap().engine();
+        assert_eq!(parse(&["m"]).max_num_batched_tokens, 16_384);
+        assert_eq!(parse(&["m", "--pd"]).max_num_batched_tokens, 16_384);
+        assert_eq!(parse(&["m", "--pd", "--max-num-batched-tokens", "1024"]).max_num_batched_tokens, 1024);
+    }
+
+    #[test]
     fn from_args_parses_green_context_pd() {
         let parse = |args: &[&str]| ServerConfig::from_args(args.iter().map(|s| s.to_string()));
         assert!(!parse(&["m"]).unwrap().engine().pd);
