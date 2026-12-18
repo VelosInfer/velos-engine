@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 416" width="940" height="416" role="img" aria-label="TTFT savings by request"><rect width="940" height="416" fill="#fff"/><g font-family="Arial, sans-serif" fill="#223447">
+<text x="30" y="31" font-size="21" text-anchor="start" fill="#223447">TTFT savings per request (ms)</text>
+<text x="30" y="55" font-size="14" text-anchor="start" fill="#223447">Default minus two-request limit  /  mean of 3 replays  /  positive means faster with the limit</text>
+<rect x="31" y="74.00" width="12" height="12.00" fill="#087b74"><title></title></rect>
+<text x="52" y="85" font-size="14" text-anchor="start" fill="#223447">Split across steps by default (13)</text>
+<rect x="331" y="74.00" width="12" height="12.00" fill="#8292ac"><title></title></rect>
+<text x="352" y="85" font-size="14" text-anchor="start" fill="#223447">Single step by default (51)</text>
+<rect x="64" y="348.00" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="353.0" font-size="13" text-anchor="end" fill="#223447">-600</text>
+<rect x="64" y="313.86" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="318.8571428571429" font-size="13" text-anchor="end" fill="#223447">-400</text>
+<rect x="64" y="279.71" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="284.7142857142857" font-size="13" text-anchor="end" fill="#223447">-200</text>
+<rect x="64" y="245.57" width="847" height="1.00" fill="#445566"><title></title></rect>
+<text x="54" y="250.57142857142858" font-size="13" text-anchor="end" fill="#223447">0</text>
+<rect x="64" y="211.43" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="216.42857142857144" font-size="13" text-anchor="end" fill="#223447">200</text>
+<rect x="64" y="177.29" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="182.28571428571428" font-size="13" text-anchor="end" fill="#223447">400</text>
+<rect x="64" y="143.14" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="148.14285714285714" font-size="13" text-anchor="end" fill="#223447">600</text>
+<rect x="64" y="109.00" width="847" height="1.00" fill="#e3e9ee"><title></title></rect>
+<text x="54" y="114.0" font-size="13" text-anchor="end" fill="#223447">800</text>
+<rect x="67.0" y="245.56" width="9" height="0.01" fill="#8292ac"><title>64  +0.1 ms</title></rect>
+<text x="71.5" y="371" font-size="13" text-anchor="middle" fill="#223447">64</text>
+<rect x="80.2" y="245.57" width="9" height="0.07" fill="#8292ac"><title>65  -0.4 ms</title></rect>
+<rect x="93.4" y="245.50" width="9" height="0.07" fill="#8292ac"><title>66  +0.4 ms</title></rect>
+<rect x="106.6" y="245.57" width="9" height="0.05" fill="#8292ac"><title>67  -0.3 ms</title></rect>
+<rect x="119.8" y="245.57" width="9" height="0.20" fill="#8292ac"><title>68  -1.2 ms</title></rect>
+<text x="124.3" y="371" font-size="13" text-anchor="middle" fill="#223447">68</text>
+<rect x="133.0" y="245.57" width="9" height="0.39" fill="#8292ac"><title>69  -2.3 ms</title></rect>
+<rect x="146.2" y="245.57" width="9" height="0.04" fill="#8292ac"><title>70  -0.2 ms</title></rect>
+<rect x="159.39999999999998" y="245.57" width="9" height="0.05" fill="#8292ac"><title>71  -0.3 ms</title></rect>
+<rect x="172.6" y="245.57" width="9" height="0.16" fill="#8292ac"><title>72  -0.9 ms</title></rect>
+<text x="177.1" y="371" font-size="13" text-anchor="middle" fill="#223447">72</text>
+<rect x="185.8" y="245.20" width="9" height="0.37" fill="#8292ac"><title>73  +2.2 ms</title></rect>
+<rect x="199.0" y="245.57" width="9" height="0.12" fill="#8292ac"><title>74  -0.7 ms</title></rect>
+<rect x="212.2" y="245.57" width="9" height="0.09" fill="#8292ac"><title>75  -0.6 ms</title></rect>
+<rect x="225.39999999999998" y="245.57" width="9" height="0.01" fill="#8292ac"><title>76  -0.0 ms</title></rect>
+<text x="229.89999999999998" y="371" font-size="13" text-anchor="middle" fill="#223447">76</text>
+<rect x="238.6" y="245.35" width="9" height="0.22" fill="#8292ac"><title>77  +1.3 ms</title></rect>
+<rect x="251.79999999999998" y="245.39" width="9" height="0.18" fill="#8292ac"><title>78  +1.0 ms</title></rect>
+<rect x="265.0" y="199.52" width="9" height="46.05" fill="#8292ac"><title>79  +269.7 ms</title></rect>
+<rect x="278.2" y="199.51" width="9" height="46.07" fill="#8292ac"><title>80  +269.8 ms</title></rect>
+<text x="282.7" y="371" font-size="13" text-anchor="middle" fill="#223447">80</text>
+<rect x="291.4" y="245.57" width="9" height="50.50" fill="#8292ac"><title>81  -295.8 ms</title></rect>
+<rect x="304.6" y="204.58" width="9" height="40.99" fill="#087b74"><title>82  +240.1 ms</title></rect>
+<rect x="317.79999999999995" y="245.57" width="9" height="46.59" fill="#8292ac"><title>83  -272.9 ms</title></rect>
+<rect x="331.0" y="140.77" width="9" height="104.80" fill="#8292ac"><title>84  +613.9 ms</title></rect>
+<text x="335.5" y="371" font-size="13" text-anchor="middle" fill="#223447">84</text>
+<rect x="344.2" y="240.97" width="9" height="4.60" fill="#8292ac"><title>85  +26.9 ms</title></rect>
+<rect x="357.4" y="241.00" width="9" height="4.58" fill="#8292ac"><title>86  +26.8 ms</title></rect>
+<rect x="370.59999999999997" y="208.53" width="9" height="37.05" fill="#087b74"><title>87  +217.0 ms</title></rect>
+<rect x="383.79999999999995" y="208.43" width="9" height="37.14" fill="#8292ac"><title>88  +217.6 ms</title></rect>
+<text x="388.29999999999995" y="371" font-size="13" text-anchor="middle" fill="#223447">88</text>
+<rect x="397.0" y="193.63" width="9" height="51.94" fill="#087b74"><title>89  +304.3 ms</title></rect>
+<rect x="410.2" y="193.63" width="9" height="51.94" fill="#8292ac"><title>90  +304.3 ms</title></rect>
+<rect x="423.4" y="245.57" width="9" height="61.08" fill="#8292ac"><title>91  -357.8 ms</title></rect>
+<rect x="436.59999999999997" y="157.48" width="9" height="88.09" fill="#087b74"><title>92  +516.0 ms</title></rect>
+<text x="441.09999999999997" y="371" font-size="13" text-anchor="middle" fill="#223447">92</text>
+<rect x="449.79999999999995" y="245.57" width="9" height="30.72" fill="#8292ac"><title>93  -179.9 ms</title></rect>
+<rect x="463.0" y="126.84" width="9" height="118.73" fill="#087b74"><title>94  +695.5 ms</title></rect>
+<rect x="476.2" y="228.82" width="9" height="16.75" fill="#8292ac"><title>95  +98.1 ms</title></rect>
+<rect x="489.4" y="228.95" width="9" height="16.62" fill="#8292ac"><title>96  +97.4 ms</title></rect>
+<text x="493.9" y="371" font-size="13" text-anchor="middle" fill="#223447">96</text>
+<rect x="502.59999999999997" y="189.16" width="9" height="56.41" fill="#087b74"><title>97  +330.4 ms</title></rect>
+<rect x="515.8" y="189.10" width="9" height="56.47" fill="#8292ac"><title>98  +330.8 ms</title></rect>
+<rect x="529.0" y="245.57" width="9" height="44.03" fill="#8292ac"><title>99  -257.9 ms</title></rect>
+<rect x="542.2" y="142.24" width="9" height="103.33" fill="#087b74"><title>100  +605.3 ms</title></rect>
+<text x="546.7" y="371" font-size="13" text-anchor="middle" fill="#223447">100</text>
+<rect x="555.4" y="235.56" width="9" height="10.01" fill="#8292ac"><title>101  +58.7 ms</title></rect>
+<rect x="568.5999999999999" y="235.66" width="9" height="9.92" fill="#8292ac"><title>102  +58.1 ms</title></rect>
+<rect x="581.8" y="207.70" width="9" height="37.87" fill="#087b74"><title>103  +221.8 ms</title></rect>
+<rect x="595.0" y="207.67" width="9" height="37.90" fill="#8292ac"><title>104  +222.0 ms</title></rect>
+<text x="599.5" y="371" font-size="13" text-anchor="middle" fill="#223447">104</text>
+<rect x="608.1999999999999" y="245.57" width="9" height="50.98" fill="#8292ac"><title>105  -298.6 ms</title></rect>
+<rect x="621.4" y="149.21" width="9" height="96.36" fill="#087b74"><title>106  +564.5 ms</title></rect>
+<rect x="634.6" y="237.90" width="9" height="7.67" fill="#8292ac"><title>107  +44.9 ms</title></rect>
+<rect x="647.8" y="237.77" width="9" height="7.80" fill="#8292ac"><title>108  +45.7 ms</title></rect>
+<text x="652.3" y="371" font-size="13" text-anchor="middle" fill="#223447">108</text>
+<rect x="661.0" y="245.57" width="9" height="29.10" fill="#087b74"><title>109  -170.5 ms</title></rect>
+<rect x="674.1999999999999" y="245.57" width="9" height="29.13" fill="#8292ac"><title>110  -170.7 ms</title></rect>
+<rect x="687.4" y="245.57" width="9" height="29.26" fill="#8292ac"><title>111  -171.4 ms</title></rect>
+<rect x="700.5999999999999" y="245.57" width="9" height="29.34" fill="#8292ac"><title>112  -171.9 ms</title></rect>
+<text x="705.0999999999999" y="371" font-size="13" text-anchor="middle" fill="#223447">112</text>
+<rect x="713.8" y="245.57" width="9" height="27.98" fill="#8292ac"><title>113  -163.9 ms</title></rect>
+<rect x="727.0" y="245.57" width="9" height="27.91" fill="#8292ac"><title>114  -163.5 ms</title></rect>
+<rect x="740.1999999999999" y="220.03" width="9" height="25.54" fill="#8292ac"><title>115  +149.6 ms</title></rect>
+<rect x="753.4" y="220.09" width="9" height="25.48" fill="#8292ac"><title>116  +149.3 ms</title></rect>
+<text x="757.9" y="371" font-size="13" text-anchor="middle" fill="#223447">116</text>
+<rect x="766.5999999999999" y="245.57" width="9" height="85.45" fill="#8292ac"><title>117  -500.5 ms</title></rect>
+<rect x="779.8" y="183.35" width="9" height="62.22" fill="#8292ac"><title>118  +364.5 ms</title></rect>
+<rect x="793.0" y="245.57" width="9" height="50.18" fill="#8292ac"><title>119  -293.9 ms</title></rect>
+<rect x="806.1999999999999" y="146.77" width="9" height="98.81" fill="#087b74"><title>120  +578.8 ms</title></rect>
+<text x="810.6999999999999" y="371" font-size="13" text-anchor="middle" fill="#223447">120</text>
+<rect x="819.4" y="245.57" width="9" height="12.60" fill="#8292ac"><title>121  -73.8 ms</title></rect>
+<rect x="832.5999999999999" y="245.57" width="9" height="12.68" fill="#8292ac"><title>122  -74.3 ms</title></rect>
+<rect x="845.8" y="208.66" width="9" height="36.92" fill="#087b74"><title>123  +216.2 ms</title></rect>
+<rect x="859.0" y="208.82" width="9" height="36.75" fill="#8292ac"><title>124  +215.3 ms</title></rect>
+<text x="863.5" y="371" font-size="13" text-anchor="middle" fill="#223447">124</text>
+<rect x="872.1999999999999" y="216.07" width="9" height="29.50" fill="#087b74"><title>125  +172.8 ms</title></rect>
+<rect x="885.4" y="215.98" width="9" height="29.59" fill="#8292ac"><title>126  +173.3 ms</title></rect>
+<rect x="898.5999999999999" y="245.57" width="9" height="33.87" fill="#8292ac"><title>127  -198.4 ms</title></rect>
+<text x="903.0999999999999" y="371" font-size="13" text-anchor="middle" fill="#223447">127</text>
+<text x="486" y="400" font-size="14" text-anchor="middle" fill="#223447">BFCL replay index</text>
+</g></svg>
